@@ -1,0 +1,22 @@
+{
+  "name": "Travel Itinerary",
+  "short_name": "Itinerary",
+  "description": "Keep track of active travel plans, flights, and accommodations.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#080c10",
+  "theme_color": "#0a1f1c",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/static/images/icon-192.png",
+      "type": "image/png",
+      "sizes": "192x192"
+    },
+    {
+      "src": "/static/images/icon-512.png",
+      "type": "image/png",
+      "sizes": "512x512"
+    }
+  ]
+}

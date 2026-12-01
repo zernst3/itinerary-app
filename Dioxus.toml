@@ -1,0 +1,13 @@
+[application]
+name = "itinerary-app"
+default_platform = "web"
+
+[web.app]
+title = "Travel Itinerary"
+
+[web.watcher]
+watch_path = ["src", "assets"]
+
+[web.resource]
+assets = "assets"
+style = ["styles/index.css"]

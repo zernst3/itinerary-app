@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Travel Itinerary</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="description" content="Travel Itinerary PWA - Track flights, stays, and active schedules." />
+    <meta name="theme-color" content="#0a1f1c" />
+    <link rel="manifest" href="/manifest.json" />
+    
+    <!-- Mobile PWA meta tags -->
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Itinerary" />
+    <link rel="apple-touch-icon" href="/static/images/icon-192.png" />
+  </head>
+  <body>
+    <div id="main"></div>
+    
+    <!-- Register PWA Service Worker -->
+    <script>
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('/assets/service-worker.js')
+            .then(reg => console.log('ServiceWorker registered:', reg.scope))
+            .catch(err => console.warn('ServiceWorker registration failed:', err));
+        });
+      }
+    </script>
+  </body>
+</html>

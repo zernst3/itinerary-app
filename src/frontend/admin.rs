@@ -1,0 +1,887 @@
+use chorale_core::{CellValue, ColumnDef, ColumnId, RowId, TableState};
+use chorale_dioxus::{use_table, Table, UseTableHandle};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use dioxus::prelude::*;
+use serde::Deserialize;
+
+use crate::frontend::api;
+use crate::frontend::login::{clear_auth, get_token};
+use crate::models::{
+    ChatMessage, ChatResponse, EventType, InboxScanResponse, ItineraryEvent, PublishResponse,
+    TripNotes,
+};
+use crate::routes::Route;
+
+#[derive(Deserialize)]
+struct AuthModeResp {
+    local_dev: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventFilter {
+    All,
+    NeedsAttention,
+    Transport,
+    Stays,
+    Experiences,
+}
+
+impl EventFilter {
+    fn matches(self, ev: &ItineraryEvent) -> bool {
+        match self {
+            Self::All => true,
+            Self::NeedsAttention => ev.missing_info().has_critical(),
+            Self::Transport => matches!(
+                ev.event_type,
+                EventType::Flight | EventType::Train | EventType::Car | EventType::Transit
+            ),
+            Self::Stays => ev.event_type == EventType::Accommodation,
+            Self::Experiences => matches!(
+                ev.event_type,
+                EventType::Dining | EventType::Experience | EventType::Activity
+            ),
+        }
+    }
+}
+
+/// Row model for the unified Chorale events table (one table per panel).
+#[derive(Clone, PartialEq)]
+struct EventTableRow {
+    event: ItineraryEvent,
+    status_label: String,
+    type_label: String,
+    when_label: String,
+    where_label: String,
+}
+
+impl EventTableRow {
+    fn from_event(ev: ItineraryEvent) -> Self {
+        let missing = ev.missing_info();
+        let status_label = missing.summary();
+        let type_label = ev.event_type.label().to_owned();
+        let when_label = ev
+            .start_time
+            .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_else(|| "MISSING DATE".to_owned());
+        let where_label = ev.display_place();
+        Self {
+            event: ev,
+            status_label,
+            type_label,
+            when_label,
+            where_label,
+        }
+    }
+}
+
+fn event_columns() -> Vec<ColumnDef<EventTableRow>> {
+    vec![
+        ColumnDef::new(ColumnId("status"), "Status", |r: &EventTableRow| {
+            CellValue::Text(r.status_label.clone())
+        })
+        .sortable()
+        .initial_width(150.0),
+        ColumnDef::new(ColumnId("type"), "Type", |r: &EventTableRow| {
+            CellValue::Text(r.type_label.clone())
+        })
+        .sortable()
+        .initial_width(105.0),
+        ColumnDef::new(ColumnId("title"), "What", |r: &EventTableRow| {
+            CellValue::Text(r.event.title.clone())
+        })
+        .sortable()
+        .initial_width(210.0),
+        ColumnDef::new(ColumnId("when"), "When (UTC)", |r: &EventTableRow| {
+            CellValue::Text(r.when_label.clone())
+        })
+        .sortable()
+        .initial_width(155.0),
+        ColumnDef::new(ColumnId("where"), "Where", |r: &EventTableRow| {
+            CellValue::Text(r.where_label.clone())
+        })
+        .sortable()
+        .initial_width(180.0),
+        ColumnDef::new(ColumnId("who"), "Who", |r: &EventTableRow| {
+            CellValue::Text(r.event.who.clone())
+        })
+        .initial_width(140.0),
+    ]
+}
+
+fn parse_utc_input(raw: &str) -> Option<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M") {
+        return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M") {
+        return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
+    }
+    None
+}
+
+fn format_utc_for_input(dt: Option<DateTime<Utc>>) -> String {
+    dt.map(|d| d.format("%Y-%m-%dT%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+#[component]
+pub fn Admin() -> Element {
+    let mut chat_input = use_signal(String::new);
+    let mut chat_history = use_signal(|| {
+        vec![ChatMessage {
+            role: "assistant".to_owned(),
+            content: "Paste any flight, train, hotel, car rental, or follow-up check-in email. Incomplete info is fine — missing dates will be flagged for you, and follow-up emails automatically fill in blanks.".to_owned(),
+        }]
+    });
+    let mut events = use_signal(Vec::<ItineraryEvent>::new);
+    let mut active_filter = use_signal(|| EventFilter::All);
+    let mut loading_events = use_signal(|| false);
+    let mut sending_chat = use_signal(|| false);
+    let mut scanning_inbox = use_signal(|| false);
+    let mut publishing = use_signal(|| false);
+    let mut error_msg = use_signal(|| Option::<String>::None);
+    let mut status_msg = use_signal(|| Option::<String>::None);
+    let mut trip_notes = use_signal(String::new);
+    let mut saving_notes = use_signal(|| false);
+
+    // Manual Add / Edit form state
+    let mut show_form = use_signal(|| false);
+    let mut edit_id = use_signal(String::new);
+    let mut form_title = use_signal(String::new);
+    let mut form_type = use_signal(|| "accommodation".to_owned());
+    let mut form_start = use_signal(String::new);
+    let mut form_end = use_signal(String::new);
+    let mut form_tz = use_signal(String::new);
+    let mut form_location = use_signal(String::new);
+    let mut form_city = use_signal(String::new);
+    let mut form_address = use_signal(String::new);
+    let mut form_who = use_signal(String::new);
+    let mut form_ref = use_signal(String::new);
+    let mut form_details = use_signal(String::new);
+    let mut saving_form = use_signal(|| false);
+
+    let navigator = use_navigator();
+
+    // Auth guard: allow seamless access in LOCAL_DEV=true; otherwise require JWT.
+    use_effect(move || {
+        if get_token().is_some() {
+            return;
+        }
+        spawn(async move {
+            match api::get_json::<AuthModeResp>("/api/auth/mode").await {
+                Ok(m) if m.local_dev => {}
+                Ok(_) => {
+                    navigator.push(Route::Login {});
+                }
+                Err(_) => {}
+            }
+        });
+    });
+
+    let fetch_admin_events = move || async move {
+        loading_events.set(true);
+        let tok = get_token();
+        match api::get_json_authed::<Vec<ItineraryEvent>>("/api/events", tok.as_deref()).await {
+            Ok(list) => events.set(list),
+            Err(e) if e == "SSR skip" => {}
+            Err(e) => error_msg.set(Some(e)),
+        }
+        if let Ok(n) = api::get_json_authed::<TripNotes>("/api/notes", tok.as_deref()).await {
+            trip_notes.set(n.notes);
+        }
+        loading_events.set(false);
+    };
+
+    let _initial_load = use_resource(fetch_admin_events);
+
+    let mut load_event_into_form = move |ev: ItineraryEvent| {
+        edit_id.set(ev.id);
+        form_title.set(ev.title);
+        form_type.set(ev.event_type.to_string());
+        form_start.set(format_utc_for_input(ev.start_time));
+        form_end.set(format_utc_for_input(ev.end_time));
+        form_tz.set(ev.timezone);
+        form_location.set(ev.location_name);
+        form_city.set(ev.city);
+        form_address.set(ev.address);
+        form_who.set(ev.who);
+        form_ref.set(ev.booking_ref);
+        form_details.set(ev.details);
+        show_form.set(true);
+    };
+
+    let mut reset_form = move || {
+        edit_id.set(String::new());
+        form_title.set(String::new());
+        form_type.set("accommodation".to_owned());
+        form_start.set(String::new());
+        form_end.set(String::new());
+        form_tz.set(String::new());
+        form_location.set(String::new());
+        form_city.set(String::new());
+        form_address.set(String::new());
+        form_who.set(String::new());
+        form_ref.set(String::new());
+        form_details.set(String::new());
+        show_form.set(true);
+    };
+
+    let on_send_chat = move |()| async move {
+        let text = chat_input.read().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        chat_input.set(String::new());
+        sending_chat.set(true);
+        error_msg.set(None);
+        status_msg.set(None);
+
+        chat_history.write().push(ChatMessage {
+            role: "user".to_owned(),
+            content: text.clone(),
+        });
+
+        let payload = serde_json::json!({
+            "message": text,
+            "history": chat_history.read().clone()
+        });
+        let tok = get_token();
+        match api::post_json::<_, ChatResponse>("/api/chat", tok.as_deref(), &payload).await {
+            Ok(data) => {
+                chat_history.write().push(ChatMessage {
+                    role: "assistant".to_owned(),
+                    content: data.reply,
+                });
+                fetch_admin_events().await;
+            }
+            Err(e) => error_msg.set(Some(e)),
+        }
+        sending_chat.set(false);
+    };
+
+    let on_scan_inbox = move |_| async move {
+        scanning_inbox.set(true);
+        error_msg.set(None);
+        status_msg.set(None);
+        let tok = get_token();
+        match api::post_empty::<InboxScanResponse>("/api/inbox/scan", tok.as_deref()).await {
+            Ok(res) => {
+                let mut msg = format!(
+                    "Inbox scan complete: {} file(s) processed ({} added, {} updated).",
+                    res.files_processed, res.added, res.updated
+                );
+                if !res.flagged_critical.is_empty() {
+                    msg.push_str(&format!(
+                        " Needs attention: {}.",
+                        res.flagged_critical.join("; ")
+                    ));
+                }
+                if !res.errors.is_empty() {
+                    error_msg.set(Some(res.errors.join(" | ")));
+                }
+                status_msg.set(Some(msg));
+                fetch_admin_events().await;
+            }
+            Err(e) => error_msg.set(Some(e)),
+        }
+        scanning_inbox.set(false);
+    };
+
+    let on_publish_local = move |_| async move {
+        publishing.set(true);
+        error_msg.set(None);
+        status_msg.set(None);
+        let tok = get_token();
+        match api::post_empty::<PublishResponse>("/api/publish", tok.as_deref()).await {
+            Ok(res) => {
+                let mut msg = format!(
+                    "Encrypted {} event(s) to {} (skipped {} undated draft(s)). Click 'Preview Live Page' to test with the time simulator.",
+                    res.event_count, res.output_path, res.undated_skipped_count
+                );
+                if let Some(bk) = res.backup_path {
+                    msg.push_str(&format!(" Backup saved to {bk}."));
+                }
+                status_msg.set(Some(msg));
+            }
+            Err(e) => error_msg.set(Some(e)),
+        }
+        publishing.set(false);
+    };
+
+    let on_publish_push = move |_| async move {
+        publishing.set(true);
+        error_msg.set(None);
+        status_msg.set(None);
+        let tok = get_token();
+        match api::post_empty::<PublishResponse>("/api/publish/push", tok.as_deref()).await {
+            Ok(res) => {
+                let mut msg = format!(
+                    "Encrypted {} event(s) to {} (skipped {} undated draft(s)).",
+                    res.event_count, res.output_path, res.undated_skipped_count
+                );
+                if let Some(push_msg) = res.push_message {
+                    msg.push_str(&format!(" {push_msg}"));
+                }
+                if let Some(bk) = res.backup_path {
+                    msg.push_str(&format!(" Backup saved to {bk}."));
+                }
+                if res.pushed {
+                    status_msg.set(Some(msg));
+                } else {
+                    error_msg.set(Some(msg));
+                }
+            }
+            Err(e) => error_msg.set(Some(e)),
+        }
+        publishing.set(false);
+    };
+
+    let on_save_manual = move |_| async move {
+        let title = form_title.read().trim().to_owned();
+        if title.is_empty() {
+            error_msg.set(Some("Please enter a title for the event.".to_owned()));
+            return;
+        }
+        let start_raw = form_start.read().trim().to_owned();
+        let start_time = if start_raw.is_empty() {
+            None
+        } else {
+            match parse_utc_input(&start_raw) {
+                Some(dt) => Some(dt),
+                None => {
+                    error_msg.set(Some(
+                        "Invalid start time format. Use YYYY-MM-DDTHH:MM (UTC) or RFC3339."
+                            .to_owned(),
+                    ));
+                    return;
+                }
+            }
+        };
+        let end_raw = form_end.read().trim().to_owned();
+        let end_time = if end_raw.is_empty() {
+            None
+        } else {
+            match parse_utc_input(&end_raw) {
+                Some(dt) => Some(dt),
+                None => {
+                    error_msg.set(Some(
+                        "Invalid end time format. Use YYYY-MM-DDTHH:MM (UTC) or RFC3339."
+                            .to_owned(),
+                    ));
+                    return;
+                }
+            }
+        };
+        if let (Some(s), Some(e)) = (start_time, end_time) {
+            if e < s {
+                error_msg.set(Some(
+                    "End time cannot be earlier than start time.".to_owned(),
+                ));
+                return;
+            }
+        }
+        saving_form.set(true);
+        error_msg.set(None);
+        status_msg.set(None);
+
+        let ev = ItineraryEvent {
+            id: edit_id.read().trim().to_owned(),
+            title,
+            start_time,
+            end_time,
+            timezone: form_tz.read().trim().to_owned(),
+            location_name: form_location.read().trim().to_owned(),
+            address: form_address.read().trim().to_owned(),
+            city: form_city.read().trim().to_owned(),
+            who: form_who.read().trim().to_owned(),
+            booking_ref: form_ref.read().trim().to_owned(),
+            details: form_details.read().trim().to_owned(),
+            event_type: EventType::from_wire(&form_type.read()),
+            source: "manual".to_owned(),
+        };
+
+        let tok = get_token();
+        match api::post_json::<_, ItineraryEvent>("/api/events", tok.as_deref(), &ev).await {
+            Ok(_) => {
+                show_form.set(false);
+                status_msg.set(Some("Event saved.".to_owned()));
+                fetch_admin_events().await;
+            }
+            Err(e) => error_msg.set(Some(e)),
+        }
+        saving_form.set(false);
+    };
+
+    let on_save_notes = move |_| async move {
+        saving_notes.set(true);
+        error_msg.set(None);
+        status_msg.set(None);
+        let payload = TripNotes {
+            notes: trip_notes.read().clone(),
+        };
+        let tok = get_token();
+        match api::post_json::<_, TripNotes>("/api/notes", tok.as_deref(), &payload).await {
+            Ok(_) => status_msg.set(Some(
+                "Custom trip notes saved. Click Publish to include them on the live page."
+                    .to_owned(),
+            )),
+            Err(e) => error_msg.set(Some(e)),
+        }
+        saving_notes.set(false);
+    };
+
+    let on_delete_event = move |id: String| async move {
+        error_msg.set(None);
+        let tok = get_token();
+        match api::delete_req(&format!("/api/events/{id}"), tok.as_deref()).await {
+            Ok(()) => {
+                status_msg.set(Some("Event deleted.".to_owned()));
+                fetch_admin_events().await;
+            }
+            Err(e) => error_msg.set(Some(e)),
+        }
+    };
+
+    let all_events = events.read().clone();
+    let critical_events: Vec<ItineraryEvent> = all_events
+        .iter()
+        .filter(|e| e.missing_info().has_critical())
+        .cloned()
+        .collect();
+    let current_filter = *active_filter.read();
+    let filtered_events: Vec<ItineraryEvent> = all_events
+        .iter()
+        .filter(|e| current_filter.matches(e))
+        .cloned()
+        .collect();
+
+    rsx! {
+        div { class: "container container-wide",
+            div { class: "nav-header",
+                Link { to: Route::Timeline {}, class: "nav-link", "← View Timeline" }
+                button {
+                    class: "btn btn-secondary btn-sm",
+                    onclick: move |_| {
+                        clear_auth();
+                        navigator.push(Route::Timeline {});
+                    },
+                    "Exit Admin"
+                }
+            }
+
+            h1 { "Itinerary Admin Console" }
+            p { class: "muted-line", style: "margin-bottom: 1.25rem;",
+                "Parse emails with Gemini, drop files into ./inbox/, add manual stays (friends' apartments, dinners), and publish an encrypted snapshot to GitHub Pages."
+            }
+
+            // Action Bar
+            div { class: "action-bar",
+                button {
+                    class: "btn",
+                    onclick: move |_| reset_form(),
+                    "+ Add Manual Event"
+                }
+                button {
+                    class: "btn btn-secondary",
+                    disabled: *scanning_inbox.read(),
+                    onclick: on_scan_inbox,
+                    if *scanning_inbox.read() { "Scanning ./inbox/..." } else { "Scan ./inbox/ Folder" }
+                }
+                button {
+                    class: "btn btn-secondary",
+                    disabled: *publishing.read(),
+                    onclick: on_publish_local,
+                    if *publishing.read() { "Encrypting..." } else { "Build Preview Snapshot" }
+                }
+                a {
+                    href: "/preview/index.html?preview=1",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    class: "btn btn-secondary",
+                    style: "text-decoration: none;",
+                    "Preview Live Page ↗"
+                }
+                button {
+                    class: "btn",
+                    disabled: *publishing.read(),
+                    onclick: on_publish_push,
+                    if *publishing.read() { "Publishing..." } else { "Publish & Push to GitHub" }
+                }
+            }
+
+            if let Some(err) = error_msg.read().clone() {
+                div { class: "alert-box alert-error", "{err}" }
+            }
+            if let Some(ok) = status_msg.read().clone() {
+                div { class: "alert-box alert-ok", "{ok}" }
+            }
+
+            // Critical Missing-Info Attention Panel
+            if !critical_events.is_empty() {
+                div { class: "alert-box alert-warn",
+                    strong { "Needs Your Attention ({critical_events.len()} item(s) missing critical details):" }
+                    div { class: "attention-list",
+                        for ev in critical_events {
+                            {
+                                let key_id = ev.id.clone();
+                                let summary = ev.missing_info().summary();
+                                let display_title = if ev.title.trim().is_empty() {
+                                    "Untitled event".to_owned()
+                                } else {
+                                    ev.title.clone()
+                                };
+                                let ev_for_edit = ev.clone();
+                                rsx! {
+                                    div { key: "{key_id}", class: "attention-row",
+                                        span {
+                                            strong { "{display_title}" }
+                                            " — {summary}"
+                                        }
+                                        button {
+                                            class: "btn btn-sm",
+                                            onclick: move |_| load_event_into_form(ev_for_edit.clone()),
+                                            "Fill In"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Manual Add / Edit Form
+            if *show_form.read() {
+                div { class: "card", style: "margin-bottom: 1.5rem;",
+                    h2 { style: "margin-bottom: 1rem;",
+                        if edit_id.read().is_empty() { "Add Manual Event" } else { "Edit Event" }
+                    }
+                    div { class: "form-grid",
+                        div { class: "input-group",
+                            label { class: "input-label", "Title (What) *" }
+                            input {
+                                class: "input-field",
+                                placeholder: "e.g. Stay at Alex's Apartment",
+                                value: "{form_title}",
+                                oninput: move |e| form_title.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "Category" }
+                            select {
+                                class: "input-field",
+                                value: "{form_type}",
+                                onchange: move |e| form_type.set(e.value()),
+                                for ty in EventType::ALL {
+                                    option { key: "{ty}", value: "{ty}", "{ty.label()}" }
+                                }
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "Start Time (UTC: YYYY-MM-DDTHH:MM) *" }
+                            input {
+                                class: "input-field mono",
+                                placeholder: "2026-10-12T15:00",
+                                value: "{form_start}",
+                                oninput: move |e| form_start.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "End Time (UTC: YYYY-MM-DDTHH:MM)" }
+                            input {
+                                class: "input-field mono",
+                                placeholder: "2026-10-15T11:00",
+                                value: "{form_end}",
+                                oninput: move |e| form_end.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "Local IANA Timezone" }
+                            input {
+                                class: "input-field mono",
+                                placeholder: "Europe/Lisbon or America/New_York",
+                                value: "{form_tz}",
+                                oninput: move |e| form_tz.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "Location Name (Where) *" }
+                            input {
+                                class: "input-field",
+                                placeholder: "Airport, Hotel, or Friend's Apartment",
+                                value: "{form_location}",
+                                oninput: move |e| form_location.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "City / Country" }
+                            input {
+                                class: "input-field",
+                                placeholder: "Lisbon, Portugal",
+                                value: "{form_city}",
+                                oninput: move |e| form_city.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "Street Address" }
+                            input {
+                                class: "input-field",
+                                placeholder: "Full street address (for Google Maps)",
+                                value: "{form_address}",
+                                oninput: move |e| form_address.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "Who (Host, Airline, Companion, Phone)" }
+                            input {
+                                class: "input-field",
+                                placeholder: "Host: Maria (+351 ...)",
+                                value: "{form_who}",
+                                oninput: move |e| form_who.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "Booking / Confirmation Ref" }
+                            input {
+                                class: "input-field mono",
+                                placeholder: "PNR / Confirmation #",
+                                value: "{form_ref}",
+                                oninput: move |e| form_ref.set(e.value()),
+                            }
+                        }
+                    }
+                    div { class: "input-group", style: "margin-top: 0.75rem;",
+                        label { class: "input-label", "Notes / Details (check-in rules, lockbox, gate, seat)" }
+                        textarea {
+                            class: "input-field",
+                            rows: "3",
+                            value: "{form_details}",
+                            oninput: move |e| form_details.set(e.value()),
+                        }
+                    }
+                    div { class: "action-bar", style: "margin-top: 1rem;",
+                        button {
+                            class: "btn",
+                            disabled: *saving_form.read(),
+                            onclick: on_save_manual,
+                            if *saving_form.read() { "Saving..." } else { "Save Event" }
+                        }
+                        button {
+                            class: "btn btn-secondary",
+                            onclick: move |_| show_form.set(false),
+                            "Cancel"
+                        }
+                    }
+                }
+            }
+
+            // Section 1: AI Parser Chat
+            div { style: "margin-bottom: 2rem;",
+                h2 { style: "margin-bottom: 0.75rem;", "AI Email & Note Parser (Gemini)" }
+                div { class: "chat-container",
+                    div { class: "chat-history",
+                        for (idx, msg) in chat_history.read().iter().enumerate() {
+                            {
+                                let cls = if msg.role == "user" { "chat-msg user" } else { "chat-msg assistant" };
+                                rsx! {
+                                    div { key: "msg-{idx}", class: cls, "{msg.content}" }
+                                }
+                            }
+                        }
+                        if *sending_chat.read() {
+                            div { class: "chat-msg assistant", "Gemini is extracting and merging details..." }
+                        }
+                    }
+                    div { class: "chat-input-area",
+                        textarea {
+                            class: "chat-input",
+                            rows: "2",
+                            placeholder: "Paste a booking confirmation, follow-up host message, or quick trip note...",
+                            value: "{chat_input}",
+                            oninput: move |e| chat_input.set(e.value()),
+                        }
+                        button {
+                            class: "btn",
+                            onclick: move |_| { spawn(on_send_chat(())); },
+                            disabled: *sending_chat.read(),
+                            "Parse"
+                        }
+                    }
+                }
+            }
+
+            // Section 1b: Custom Trip Notes (shown prominently on Timeline & deployed page)
+            div { class: "card", style: "margin-bottom: 2rem;",
+                div { class: "section-header", style: "margin-bottom: 0.5rem;",
+                    h2 { "Custom Trip Notes" }
+                    button {
+                        class: "btn btn-sm",
+                        disabled: *saving_notes.read(),
+                        onclick: on_save_notes,
+                        if *saving_notes.read() { "Saving..." } else { "Save Notes" }
+                    }
+                }
+                p { class: "muted-line", style: "margin-bottom: 0.6rem;",
+                    "Add general trip info for viewers (emergency contacts, international phone/WhatsApp number, travel insurance, general reminders)."
+                }
+                textarea {
+                    class: "input-field",
+                    rows: "4",
+                    placeholder: "e.g. Best way to reach me is WhatsApp +1-555-... | Travel insurance policy #...",
+                    value: "{trip_notes}",
+                    oninput: move |e| trip_notes.set(e.value()),
+                }
+            }
+
+            // Section 2: Unified Chorale Events Table (one table per panel)
+            div {
+                div { class: "section-header",
+                    h2 { "All Itinerary Events ({filtered_events.len()})" }
+                    div { class: "filter-bar",
+                        button {
+                            class: if current_filter == EventFilter::All { "btn btn-sm" } else { "btn btn-secondary btn-sm" },
+                            onclick: move |_| active_filter.set(EventFilter::All),
+                            "All"
+                        }
+                        button {
+                            class: if current_filter == EventFilter::NeedsAttention { "btn btn-sm" } else { "btn btn-secondary btn-sm" },
+                            onclick: move |_| active_filter.set(EventFilter::NeedsAttention),
+                            "Needs Attention"
+                        }
+                        button {
+                            class: if current_filter == EventFilter::Transport { "btn btn-sm" } else { "btn btn-secondary btn-sm" },
+                            onclick: move |_| active_filter.set(EventFilter::Transport),
+                            "Transport"
+                        }
+                        button {
+                            class: if current_filter == EventFilter::Stays { "btn btn-sm" } else { "btn btn-secondary btn-sm" },
+                            onclick: move |_| active_filter.set(EventFilter::Stays),
+                            "Stays"
+                        }
+                        button {
+                            class: if current_filter == EventFilter::Experiences { "btn btn-sm" } else { "btn btn-secondary btn-sm" },
+                            onclick: move |_| active_filter.set(EventFilter::Experiences),
+                            "Experiences"
+                        }
+                    }
+                }
+
+                if *loading_events.read() {
+                    p { "Loading events..." }
+                } else if filtered_events.is_empty() {
+                    p { class: "muted-line", "No events match this filter." }
+                } else {
+                    {
+                        let table_key = format!(
+                            "{}-{}",
+                            current_filter as u8,
+                            serde_json::to_string(&filtered_events).unwrap_or_default()
+                        );
+                        rsx! {
+                            ChoraleEventsPanel {
+                                key: "{table_key}",
+                                events: filtered_events,
+                                on_edit: move |ev: ItineraryEvent| load_event_into_form(ev),
+                                on_delete: move |id: String| {
+                                    spawn(on_delete_event(id));
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dedicated Chorale table panel (keyed re-mount when filtered rows change).
+#[component]
+fn ChoraleEventsPanel(
+    events: Vec<ItineraryEvent>,
+    on_edit: EventHandler<ItineraryEvent>,
+    on_delete: EventHandler<String>,
+) -> Element {
+    let rows: Vec<(RowId, EventTableRow)> = events
+        .into_iter()
+        .map(|ev| (RowId::new(), EventTableRow::from_event(ev)))
+        .collect();
+    let count = rows.len().max(1);
+
+    let table: UseTableHandle<EventTableRow> = use_table(move || {
+        let mut state = TableState::new(rows.clone(), event_columns());
+        state.page_size = count.max(25);
+        state
+    });
+
+    rsx! {
+        div { class: "table-wrap",
+            Table {
+                handle: table,
+                sort_enabled: true,
+                detail_renderer: Callback::new(move |row: EventTableRow| {
+                    let ev = row.event.clone();
+                    let ev_edit = ev.clone();
+                    let ev_id = ev.id.clone();
+                    let maps_url = ev.google_maps_url();
+                    rsx! {
+                        div { class: "detail-drawer",
+                            div { class: "detail-grid",
+                                if !ev.address.is_empty() {
+                                    div {
+                                        strong { "Address: " }
+                                        "{ev.address} "
+                                        if let Some(url) = maps_url {
+                                            a {
+                                                href: "{url}",
+                                                target: "_blank",
+                                                rel: "noopener noreferrer",
+                                                class: "nav-link",
+                                                "(Open in Maps ↗)"
+                                            }
+                                        }
+                                    }
+                                }
+                                if !ev.booking_ref.is_empty() {
+                                    div {
+                                        strong { "Booking Ref: " }
+                                        span { class: "mono", "{ev.booking_ref}" }
+                                    }
+                                }
+                                if !ev.timezone.is_empty() {
+                                    div {
+                                        strong { "Timezone: " }
+                                        span { class: "mono", "{ev.timezone}" }
+                                    }
+                                }
+                                if !ev.details.is_empty() {
+                                    div {
+                                        strong { "Notes: " }
+                                        "{ev.details}"
+                                    }
+                                }
+                            }
+                            div { class: "action-bar", style: "margin-top: 0.75rem;",
+                                button {
+                                    class: "btn btn-sm",
+                                    onclick: move |_| on_edit.call(ev_edit.clone()),
+                                    "Edit Details"
+                                }
+                                button {
+                                    class: "btn btn-secondary btn-sm btn-danger",
+                                    onclick: move |_| on_delete.call(ev_id.clone()),
+                                    "Delete"
+                                }
+                            }
+                        }
+                    }
+                }),
+            }
+        }
+    }
+}

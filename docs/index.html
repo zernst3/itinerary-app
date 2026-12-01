@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Live Travel Itinerary</title>
+  <meta name="theme-color" content="#0a1f1c" />
+  <style>
+    :root {
+      --bg-primary: #0b1015;
+      --bg-secondary: #141a22;
+      --bg-active: #102a27;
+      --text-primary: #ecf1f6;
+      --text-secondary: #a4b2c1;
+      --text-muted: #708090;
+      --accent-teal: #1dc9a8;
+      --accent-teal-glow: rgba(29, 201, 168, 0.16);
+      --accent-amber: #f2a93b;
+      --accent-coral: #e8623a;
+      --border: #25303d;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      line-height: 1.5;
+      overflow-x: hidden;
+    }
+    .container {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 1.5rem 1rem 5rem;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-bottom: 1.5rem;
+    }
+    h1 {
+      font-size: clamp(1.5rem, 4vw, 2.1rem);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+    .mono { font-family: var(--font-mono); font-size: 0.85rem; }
+    .muted { color: var(--text-secondary); font-size: 0.9rem; }
+    .card {
+      background: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .card.live {
+      background: var(--bg-active);
+      border-color: var(--accent-teal);
+      box-shadow: 0 4px 20px var(--accent-teal-glow);
+    }
+    .eyebrow {
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent-teal);
+      margin-bottom: 0.25rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .pulse {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent-teal);
+      display: inline-block;
+      box-shadow: 0 0 0 0 rgba(29, 201, 168, 0.7);
+      animation: pulse 2s infinite;
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(29, 201, 168, 0.7); }
+      70% { box-shadow: 0 0 0 10px rgba(29, 201, 168, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(29, 201, 168, 0); }
+    }
+    .btn {
+      background: var(--accent-teal);
+      color: #06211c;
+      border: none;
+      border-radius: 8px;
+      padding: 0.55rem 1rem;
+      font-weight: 700;
+      font-size: 0.9rem;
+      cursor: pointer;
+    }
+    .btn:hover { filter: brightness(1.08); }
+    .btn-secondary {
+      background: transparent;
+      color: var(--text-primary);
+      border: 1px solid var(--border);
+    }
+    .btn-sm { padding: 0.35rem 0.7rem; font-size: 0.8rem; }
+    .input {
+      width: 100%;
+      padding: 0.65rem 0.85rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      font-size: 1rem;
+      margin: 0.5rem 0 0.75rem;
+    }
+    .filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin: 1.25rem 0;
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: rgba(29, 201, 168, 0.15);
+      color: var(--accent-teal);
+    }
+    .badge.stay { background: rgba(242, 169, 59, 0.16); color: var(--accent-amber); }
+    .badge.exp { background: rgba(232, 98, 58, 0.16); color: var(--accent-coral); }
+    .row-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.4rem;
+    }
+    .title { font-size: 1.15rem; font-weight: 700; margin-bottom: 0.35rem; }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 0.4rem 1rem;
+      margin-top: 0.5rem;
+      font-size: 0.9rem;
+    }
+    .meta-label { color: var(--text-muted); font-weight: 600; margin-right: 0.3rem; }
+    .notes {
+      margin-top: 0.65rem;
+      padding-top: 0.65rem;
+      border-top: 1px solid var(--border);
+      white-space: pre-wrap;
+      font-size: 0.88rem;
+      color: var(--text-secondary);
+    }
+    a.maps-link {
+      color: var(--accent-teal);
+      text-decoration: underline;
+      font-weight: 600;
+    }
+    .error-box {
+      background: rgba(232, 98, 58, 0.15);
+      border: 1px solid var(--accent-coral);
+      border-radius: 8px;
+      padding: 0.75rem;
+      margin-bottom: 1rem;
+      font-size: 0.9rem;
+    }
+    .hidden { display: none; }
+    .gate-card { max-width: 420px; margin: 4rem auto; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Passphrase Unlock Gate -->
+    <div id="gate" class="card gate-card">
+      <h1 style="margin-bottom: 0.4rem;">Travel Itinerary</h1>
+      <p class="muted" style="margin-bottom: 1rem;">
+        This live itinerary is end-to-end encrypted. Enter the shared passphrase to view.
+      </p>
+      <div id="gate-error" class="error-box hidden"></div>
+      <form id="unlock-form">
+        <label for="passphrase" class="muted">Shared Passphrase</label>
+        <input id="passphrase" class="input" type="password" autocomplete="current-password" placeholder="Enter passphrase" required />
+        <button id="unlock-btn" class="btn" type="submit" style="width: 100%;">Unlock Itinerary</button>
+      </form>
+    </div>
+
+    <!-- Decrypted Live App -->
+    <div id="app" class="hidden">
+      <div class="header">
+        <div>
+          <h1 id="page-title">Live Travel Itinerary</h1>
+          <div id="updated-line" class="muted"></div>
+        </div>
+        <button id="lock-btn" class="btn btn-secondary btn-sm" type="button">Lock</button>
+      </div>
+
+      <!-- Preview-only Time Simulator (shown on localhost or ?preview=1) -->
+      <div id="preview-bar" class="card hidden" style="border-color: var(--accent-amber); background: rgba(242, 169, 59, 0.08);">
+        <div class="eyebrow" style="color: var(--accent-amber);">Preview Time Simulator</div>
+        <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; margin-top:0.4rem;">
+          <input id="sim-dt" type="datetime-local" class="input" style="width:auto; min-width:210px; margin:0; padding:0.4rem 0.6rem; font-size:0.88rem;" />
+          <button id="sim-now" class="btn btn-secondary btn-sm" type="button">Live Now</button>
+          <button id="sim-start" class="btn btn-secondary btn-sm" type="button">Trip Start</button>
+          <button id="sim-next" class="btn btn-secondary btn-sm" type="button">Next Event</button>
+        </div>
+        <div id="sim-status" class="muted" style="margin-top:0.35rem; font-size:0.82rem;">Showing real current time.</div>
+      </div>
+
+      <div id="hero-slot"></div>
+      <div id="next-slot"></div>
+      <div id="notes-slot"></div>
+
+      <div class="filters" id="filter-bar">
+        <button class="btn btn-sm" data-filter="all" type="button">All</button>
+        <button class="btn btn-secondary btn-sm" data-filter="upcoming" type="button">Upcoming</button>
+        <button class="btn btn-secondary btn-sm" data-filter="transport" type="button">Transport</button>
+        <button class="btn btn-secondary btn-sm" data-filter="stays" type="button">Stays</button>
+        <button class="btn btn-secondary btn-sm" data-filter="experiences" type="button">Experiences</button>
+      </div>
+
+      <div id="timeline-list"></div>
+    </div>
+  </div>
+
+  <script>
+    const STORAGE_KEY = 'itinerary_viewer_passphrase';
+    let decryptedPayload = null;
+    let currentFilter = 'all';
+    let simulatedNowMs = null;
+    const isPreviewMode =
+      new URLSearchParams(window.location.search).get('preview') === '1' ||
+      ['localhost', '127.0.0.1'].includes(window.location.hostname);
+
+    function effectiveNowMs() {
+      return simulatedNowMs !== null ? simulatedNowMs : Date.now();
+    }
+
+    function toDateTimeLocalValue(ms) {
+      const d = new Date(ms);
+      const pad = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function setSimulatedTime(ms) {
+      simulatedNowMs = ms;
+      const input = document.getElementById('sim-dt');
+      const status = document.getElementById('sim-status');
+      if (ms === null) {
+        input.value = toDateTimeLocalValue(Date.now());
+        status.textContent = 'Showing real current time.';
+      } else {
+        input.value = toDateTimeLocalValue(ms);
+        status.textContent = 'Simulating: ' + formatTime(new Date(ms).toISOString(), '');
+      }
+      renderAll();
+    }
+
+    function b64ToBytes(b64) {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    async function decryptEnvelope(env, passphrase) {
+      const enc = new TextEncoder();
+      const baseKey = await crypto.subtle.importKey(
+        'raw',
+        enc.encode(passphrase),
+        'PBKDF2',
+        false,
+        ['deriveKey']
+      );
+      const aesKey = await crypto.subtle.deriveKey(
+        {
+          name: 'PBKDF2',
+          salt: b64ToBytes(env.salt_b64),
+          iterations: env.iterations,
+          hash: 'SHA-256'
+        },
+        baseKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['decrypt']
+      );
+      const plainBuf = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: b64ToBytes(env.iv_b64) },
+        aesKey,
+        b64ToBytes(env.ciphertext_b64)
+      );
+      return JSON.parse(new TextDecoder().decode(plainBuf));
+    }
+
+    function escapeHtml(s) {
+      return String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function mapsUrl(ev) {
+      const q = (ev.address || '').trim() || (ev.location_name || '').trim();
+      if (!q) return null;
+      return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q);
+    }
+
+    function formatTime(iso, tz) {
+      if (!iso) return 'Date TBD';
+      const d = new Date(iso);
+      const viewerStr = new Intl.DateTimeFormat(undefined, {
+        weekday: 'short', month: 'short', day: 'numeric',
+        hour: 'numeric', minute: '2-digit', timeZoneName: 'short'
+      }).format(d);
+      if (tz && tz.trim()) {
+        try {
+          const localStr = new Intl.DateTimeFormat(undefined, {
+            weekday: 'short', month: 'short', day: 'numeric',
+            hour: 'numeric', minute: '2-digit', timeZone: tz.trim(), timeZoneName: 'short'
+          }).format(d);
+          if (localStr !== viewerStr) {
+            return `${localStr}  (Your time: ${viewerStr})`;
+          }
+          return localStr;
+        } catch (_) {}
+      }
+      return viewerStr;
+    }
+
+    function placeText(ev) {
+      const loc = (ev.location_name || '').trim();
+      const city = (ev.city || '').trim();
+      if (loc && city && !loc.toLowerCase().includes(city.toLowerCase())) return `${loc} (${city})`;
+      return loc || city || 'Location TBD';
+    }
+
+    function badgeInfo(type) {
+      const t = (type || 'activity').toLowerCase();
+      if (t === 'accommodation') return { cls: 'badge stay', label: 'Stay' };
+      if (['flight', 'train', 'car', 'transit'].includes(t)) return { cls: 'badge', label: t };
+      return { cls: 'badge exp', label: t };
+    }
+
+    function matchesFilter(ev, filter, nowMs) {
+      const t = (ev.event_type || '').toLowerCase();
+      if (filter === 'upcoming') {
+        const endMs = ev.end_time ? Date.parse(ev.end_time) : (Date.parse(ev.start_time) + 7200000);
+        return endMs >= nowMs;
+      }
+      if (filter === 'transport') return ['flight', 'train', 'car', 'transit'].includes(t);
+      if (filter === 'stays') return t === 'accommodation';
+      if (filter === 'experiences') return ['dining', 'experience', 'activity'].includes(t);
+      return true;
+    }
+
+    function renderEventCard(ev, isLive) {
+      const b = badgeInfo(ev.event_type);
+      const url = mapsUrl(ev);
+      const place = placeText(ev);
+      return `
+        <div class="card ${isLive ? 'live' : ''}">
+          <div class="row-top">
+            <div class="muted">${escapeHtml(formatTime(ev.start_time, ev.timezone))}</div>
+            <span class="${b.cls}">${escapeHtml(b.label)}</span>
+          </div>
+          <div class="title">${escapeHtml(ev.title)}</div>
+          ${ev.end_time ? `<div class="muted" style="margin-bottom:0.35rem;">Ends: ${escapeHtml(formatTime(ev.end_time, ev.timezone))}</div>` : ''}
+          <div class="meta-grid">
+            <div><span class="meta-label">Where:</span>${escapeHtml(place)}</div>
+            ${ev.who ? `<div><span class="meta-label">Who:</span>${escapeHtml(ev.who)}</div>` : ''}
+            ${ev.booking_ref ? `<div><span class="meta-label">Ref:</span><span class="mono">${escapeHtml(ev.booking_ref)}</span></div>` : ''}
+            ${ev.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(ev.address)} ${url ? `<a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Maps ↗</a>` : ''}</div>` : (url ? `<div><a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Open in Google Maps ↗</a></div>` : '')}
+          </div>
+          ${ev.details ? `<div class="notes">${escapeHtml(ev.details)}</div>` : ''}
+        </div>
+      `;
+    }
+
+    function renderAll() {
+      if (!decryptedPayload) return;
+      const nowMs = effectiveNowMs();
+      const name = decryptedPayload.traveler_name || 'Zach';
+      document.getElementById('page-title').textContent = `${name}'s Live Itinerary`;
+      document.getElementById('updated-line').textContent =
+        `Last updated: ${formatTime(decryptedPayload.updated_at, '')}`;
+
+      const events = (decryptedPayload.events || []).filter(e => e.start_time);
+      const activeMatches = events.filter(e => {
+        const s = Date.parse(e.start_time);
+        const end = e.end_time ? Date.parse(e.end_time) : (s + 7200000);
+        return s <= nowMs && nowMs <= end;
+      });
+      // Prefer the shortest/most specific overlapping event (e.g. a dinner or
+      // flight during a multi-day hotel stay) so stays don't shadow activities.
+      activeMatches.sort((a, b) => {
+        const durA = (a.end_time ? Date.parse(a.end_time) : Date.parse(a.start_time) + 7200000) - Date.parse(a.start_time);
+        const durB = (b.end_time ? Date.parse(b.end_time) : Date.parse(b.start_time) + 7200000) - Date.parse(b.start_time);
+        return durA - durB;
+      });
+      const active = activeMatches[0] || null;
+      const next = events.find(e => Date.parse(e.start_time) > nowMs);
+
+      const heroEl = document.getElementById('hero-slot');
+      if (active) {
+        const url = mapsUrl(active);
+        heroEl.innerHTML = `
+          <div class="card live">
+            <div class="eyebrow"><span class="pulse"></span> Right Now</div>
+            <div class="title">${escapeHtml(name)} is at ${escapeHtml(placeText(active))}</div>
+            <div class="muted" style="margin-bottom:0.4rem;">${escapeHtml(active.title)}</div>
+            <div class="meta-grid">
+              ${active.who ? `<div><span class="meta-label">Who:</span>${escapeHtml(active.who)}</div>` : ''}
+              ${active.end_time ? `<div><span class="meta-label">Until:</span>${escapeHtml(formatTime(active.end_time, active.timezone))}</div>` : ''}
+              ${active.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(active.address)}</div>` : ''}
+            </div>
+            ${url ? `<div style="margin-top:0.6rem;"><a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Open location in Google Maps ↗</a></div>` : ''}
+          </div>
+        `;
+      } else {
+        heroEl.innerHTML = '';
+      }
+
+      const nextEl = document.getElementById('next-slot');
+      if (next) {
+        nextEl.innerHTML = `
+          <div class="card">
+            <div class="eyebrow" style="color: var(--accent-amber);">Up Next</div>
+            <div class="title">${escapeHtml(next.title)}</div>
+            <div class="muted">${escapeHtml(formatTime(next.start_time, next.timezone))} · ${escapeHtml(placeText(next))}</div>
+          </div>
+        `;
+      } else {
+        nextEl.innerHTML = '';
+      }
+
+      const notesEl = document.getElementById('notes-slot');
+      const tripNotes = (decryptedPayload.notes || '').trim();
+      if (tripNotes) {
+        notesEl.innerHTML = `
+          <div class="card">
+            <div class="eyebrow">Trip Notes &amp; Important Info</div>
+            <div class="notes" style="margin-top:0.35rem; padding-top:0; border-top:none; color:var(--text-primary);">${escapeHtml(tripNotes)}</div>
+          </div>
+        `;
+      } else {
+        notesEl.innerHTML = '';
+      }
+
+      const visible = events.filter(e => matchesFilter(e, currentFilter, nowMs));
+      const listEl = document.getElementById('timeline-list');
+      listEl.innerHTML = visible.length
+        ? visible.map(e => renderEventCard(e, active && active.id === e.id)).join('')
+        : '<div class="card muted">No events match this filter.</div>';
+    }
+
+    async function tryUnlock(rawPassphrase) {
+      const passphrase = String(rawPassphrase || '').trim();
+      const errEl = document.getElementById('gate-error');
+      const btn = document.getElementById('unlock-btn');
+      errEl.classList.add('hidden');
+      btn.disabled = true;
+      btn.textContent = 'Decrypting...';
+      try {
+        const res = await fetch('./itinerary.enc.json?t=' + Date.now());
+        if (!res.ok) throw new Error('No published itinerary found yet (itinerary.enc.json missing).');
+        const env = await res.json();
+        decryptedPayload = await decryptEnvelope(env, passphrase);
+        localStorage.setItem(STORAGE_KEY, passphrase);
+        document.getElementById('gate').classList.add('hidden');
+        document.getElementById('app').classList.remove('hidden');
+        if (isPreviewMode) {
+          document.getElementById('preview-bar').classList.remove('hidden');
+          document.getElementById('sim-dt').value = toDateTimeLocalValue(effectiveNowMs());
+        }
+        renderAll();
+      } catch (e) {
+        localStorage.removeItem(STORAGE_KEY);
+        errEl.textContent = e.message && e.message.includes('itinerary.enc.json')
+          ? e.message
+          : 'Incorrect passphrase or corrupted snapshot. Please try again.';
+        errEl.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Unlock Itinerary';
+      }
+    }
+
+    document.getElementById('unlock-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      tryUnlock(document.getElementById('passphrase').value);
+    });
+
+    document.getElementById('lock-btn').addEventListener('click', () => {
+      localStorage.removeItem(STORAGE_KEY);
+      decryptedPayload = null;
+      document.getElementById('app').classList.add('hidden');
+      document.getElementById('gate').classList.remove('hidden');
+      document.getElementById('passphrase').value = '';
+    });
+
+    document.getElementById('filter-bar').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-filter]');
+      if (!btn) return;
+      currentFilter = btn.dataset.filter;
+      document.querySelectorAll('#filter-bar button').forEach(b => {
+        b.className = b === btn ? 'btn btn-sm' : 'btn btn-secondary btn-sm';
+      });
+      renderAll();
+    });
+
+    document.getElementById('sim-dt').addEventListener('change', (e) => {
+      if (!e.target.value) { setSimulatedTime(null); return; }
+      const parsed = Date.parse(e.target.value);
+      if (!Number.isNaN(parsed)) setSimulatedTime(parsed);
+    });
+    document.getElementById('sim-now').addEventListener('click', () => setSimulatedTime(null));
+    document.getElementById('sim-start').addEventListener('click', () => {
+      const evs = (decryptedPayload && decryptedPayload.events || []).filter(e => e.start_time);
+      if (evs.length) setSimulatedTime(Date.parse(evs[0].start_time) + 60000);
+    });
+    document.getElementById('sim-next').addEventListener('click', () => {
+      const evs = (decryptedPayload && decryptedPayload.events || []).filter(e => e.start_time);
+      const cur = effectiveNowMs();
+      const next = evs.find(e => Date.parse(e.start_time) > cur);
+      if (next) setSimulatedTime(Date.parse(next.start_time) + 60000);
+    });
+
+    // Support 1-tap `#pass=...` share link (immediately stripped from URL bar) or saved passphrase.
+    (function init() {
+      const hash = window.location.hash || '';
+      if (hash.startsWith('#pass=')) {
+        let fromHash = '';
+        try { fromHash = decodeURIComponent(hash.slice(6)); } catch (_) {}
+        history.replaceState(null, '', window.location.pathname + window.location.search);
+        if (fromHash) { tryUnlock(fromHash); return; }
+      }
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) tryUnlock(saved);
+      setInterval(() => { if (decryptedPayload) renderAll(); }, 60000);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Secrets & local runtime state (NEVER commit plaintext trip data or keys)
+.env
+.env.*
+!.env.example
+local_db.json
+inbox/
+backups/
+
+# Terraform local state
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+
+# OS
+.DS_Store
