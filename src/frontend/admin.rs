@@ -5,6 +5,7 @@ use dioxus::prelude::*;
 use serde::Deserialize;
 
 use crate::frontend::api;
+use crate::frontend::backup_panel::BackupPanel;
 use crate::frontend::login::{clear_auth, get_token};
 use crate::models::{
     ChatMessage, ChatResponse, EventType, InboxScanResponse, ItineraryEvent, PublishResponse,
@@ -321,13 +322,16 @@ pub fn Admin() -> Element {
         match api::post_empty::<PublishResponse>("/api/publish", tok.as_deref()).await {
             Ok(res) => {
                 let mut msg = format!(
-                    "Encrypted {} event(s) to {} (skipped {} undated draft(s)). Click 'Preview Live Page' to test with the time simulator.",
+                    "Encrypted {} event(s) to {} (skipped {} undated draft(s)). Opening preview...",
                     res.event_count, res.output_path, res.undated_skipped_count
                 );
                 if let Some(bk) = res.backup_path {
                     msg.push_str(&format!(" Backup saved to {bk}."));
                 }
                 status_msg.set(Some(msg));
+                let _ = dioxus::document::eval(
+                    "window.open('/preview/index.html?preview=1', '_blank', 'noopener,noreferrer');",
+                );
             }
             Err(e) => error_msg.set(Some(e)),
         }
@@ -521,7 +525,7 @@ pub fn Admin() -> Element {
                     class: "btn btn-secondary",
                     disabled: *publishing.read(),
                     onclick: on_publish_local,
-                    if *publishing.read() { "Encrypting..." } else { "Build Preview Snapshot" }
+                    if *publishing.read() { "Encrypting..." } else { "Build & Open Preview ↗" }
                 }
                 a {
                     href: "/preview/index.html?preview=1",
@@ -529,7 +533,7 @@ pub fn Admin() -> Element {
                     rel: "noopener noreferrer",
                     class: "btn btn-secondary",
                     style: "text-decoration: none;",
-                    "Preview Live Page ↗"
+                    "Open Preview ↗"
                 }
                 button {
                     class: "btn",
@@ -856,6 +860,9 @@ pub fn Admin() -> Element {
                     }
                 }
             }
+
+            // Section 3: Change-Detected Automatic Backups (Google Drive)
+            BackupPanel {}
         }
     }
 }

@@ -1,6 +1,7 @@
 pub mod ai;
 pub mod auth;
 pub mod auth_handlers;
+pub mod backup;
 pub mod database;
 pub mod inbox;
 pub mod mailgun;

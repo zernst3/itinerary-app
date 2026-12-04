@@ -38,6 +38,7 @@ pub mod server {
 
     use crate::backend::ai_client::parse_text_to_events;
     use crate::backend::auth::auth_service::{is_local_dev, verify_jwt};
+    use crate::backend::backup::{BackupConfig, BackupManager, BackupRunOutcome};
     use crate::backend::database::server_db::{ItineraryDb, LocalJsonDb};
     use crate::backend::inbox::{
         archive_processed_file, list_pending_files, read_confirmation_text,
@@ -477,9 +478,48 @@ pub mod server {
         Ok("Committed and pushed to GitHub Pages.".to_owned())
     }
 
+    async fn backup_status_handler(
+        axum::Extension(backup): axum::Extension<Arc<BackupManager>>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        Json(backup.status().await).into_response()
+    }
+
+    async fn backup_now_handler(
+        axum::Extension(backup): axum::Extension<Arc<BackupManager>>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        match backup.run_backup(true).await {
+            Ok(BackupRunOutcome::Created(res)) => Json(res).into_response(),
+            Ok(BackupRunOutcome::SkippedUnchanged) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "manual backup unexpectedly skipped",
+            )
+                .into_response(),
+            Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+        }
+    }
+
     /// Build the `/api/*` router (Axum 0.8 `{id}` syntax). Factored out so
     /// tests verify all routes without needing `dx`'s `public/` directory.
     pub fn build_api_router(db: Arc<dyn ItineraryDb>) -> Router {
+        let db_path = db
+            .local_file_path()
+            .unwrap_or_else(|| PathBuf::from("local_db.json"));
+        let backup = Arc::new(BackupManager::new(BackupConfig::from_env(db_path)));
+        build_api_router_with_backup(db, backup)
+    }
+
+    fn build_api_router_with_backup(
+        db: Arc<dyn ItineraryDb>,
+        backup: Arc<BackupManager>,
+    ) -> Router {
         Router::new()
             .route("/api/auth/mode", get(auth_mode_handler))
             .route(
@@ -503,10 +543,13 @@ pub mod server {
             .route("/api/inbox/scan", post(scan_inbox_handler))
             .route("/api/publish", post(publish_handler))
             .route("/api/publish/push", post(publish_and_push_handler))
+            .route("/api/backup/status", get(backup_status_handler))
+            .route("/api/backup/now", post(backup_now_handler))
             .route(
                 "/api/ingest",
                 post(crate::backend::mailgun_webhook::handle_inbound_email),
             )
+            .layer(axum::Extension(backup))
             .with_state(db)
     }
 
@@ -515,10 +558,14 @@ pub mod server {
         let db_path =
             std::env::var("ITINERARY_DB_PATH").unwrap_or_else(|_| "local_db.json".to_owned());
         tracing::info!("Initializing LocalJsonDb at {db_path}");
+        let backup = Arc::new(BackupManager::new(BackupConfig::from_env(PathBuf::from(
+            &db_path,
+        ))));
+        Arc::clone(&backup).spawn_background_loop();
         let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(db_path));
 
         let state = FullstackState::new(ServeConfig::new(), App);
-        let api_router = build_api_router(db);
+        let api_router = build_api_router_with_backup(db, backup);
 
         let router: Router<FullstackState> = Router::new()
             .nest_service("/static", ServeDir::new("assets"))

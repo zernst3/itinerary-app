@@ -336,6 +336,34 @@ pub struct InboxScanResponse {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupFileDto {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub modified_utc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackupStatusDto {
+    pub backup_dir: String,
+    pub interval_secs: u64,
+    pub keep_count: usize,
+    pub last_backup_at: Option<String>,
+    pub last_filename: Option<String>,
+    pub last_size_bytes: Option<u64>,
+    pub last_outcome: String,
+    pub last_error: Option<String>,
+    pub recent_files: Vec<BackupFileDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManualBackupResultDto {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+    pub pruned: usize,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

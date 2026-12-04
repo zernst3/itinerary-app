@@ -52,8 +52,22 @@ pub mod server_db {
                 if let Ok(mut file) = File::open(&file_path) {
                     let mut content = String::new();
                     if file.read_to_string(&mut content).is_ok() {
-                        if let Ok(data) = serde_json::from_str::<LocalData>(&content) {
-                            initial_data = data;
+                        match serde_json::from_str::<LocalData>(&content) {
+                            Ok(data) => initial_data = data,
+                            Err(err) => {
+                                // Corrupt-JSON safety guard: preserve the unparseable file
+                                // under a timestamped `.corrupt-*` copy and log loudly so
+                                // real travel data is never silently lost.
+                                let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+                                let corrupt_copy =
+                                    file_path.with_extension(format!("corrupt-{ts}.json"));
+                                let _ = std::fs::copy(&file_path, &corrupt_copy);
+                                tracing::error!(
+                                    error = %err,
+                                    backup = %corrupt_copy.display(),
+                                    "Failed to parse local_db.json; preserved corrupt copy instead of silently losing it"
+                                );
+                            }
                         }
                     }
                 }
@@ -77,8 +91,15 @@ pub mod server_db {
                     std::fs::create_dir_all(parent)?;
                 }
             }
-            let mut file = File::create(&self.file_path)?;
-            file.write_all(content.as_bytes())?;
+            // Atomic write (.tmp -> rename) so an interrupted save or cloud sync
+            // never leaves a half-written JSON file.
+            let tmp_path = self.file_path.with_extension("json.tmp");
+            {
+                let mut file = File::create(&tmp_path)?;
+                file.write_all(content.as_bytes())?;
+                file.sync_all()?;
+            }
+            std::fs::rename(&tmp_path, &self.file_path)?;
             Ok(())
         }
     }
