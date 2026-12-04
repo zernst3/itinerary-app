@@ -956,13 +956,16 @@ pub mod mailgun_webhook {
             .await
             .unwrap_or(None);
 
-        // Prefer Mailgun's quote-stripped reply text when continuing a thread so
-        // Gemini focuses strictly on Zach's new answer rather than quoted history.
-        let email_body = if active_thread.is_some() && !stripped_text.trim().is_empty() {
-            stripped_text.clone()
-        } else {
-            select_email_body(&body_plain, &stripped_text, &body_html, &stripped_html)
-        };
+        // Prefer Mailgun's quote-stripped reply text whenever this is a reply
+        // (matched active thread OR subject starts with "Re:") so Gemini reads
+        // only Zach's fresh message instead of quoted email history.
+        let is_reply_subject = subject.trim().to_ascii_lowercase().starts_with("re:");
+        let email_body =
+            if (active_thread.is_some() || is_reply_subject) && !stripped_text.trim().is_empty() {
+                stripped_text.clone()
+            } else {
+                select_email_body(&body_plain, &stripped_text, &body_html, &stripped_html)
+            };
         if email_body.trim().is_empty() {
             tracing::warn!(sender = %clean_sender, "Rejected inbound email with empty body");
             return (StatusCode::BAD_REQUEST, "Empty email body").into_response();
@@ -1110,9 +1113,19 @@ pub mod mailgun_webhook {
         {
             Ok(outcome) => {
                 let conflicts = detect_policy_conflicts(&existing, &outcome.items);
-                if outcome.confidence != "high"
-                    || !outcome.questions.is_empty()
-                    || !conflicts.is_empty()
+                let is_pure_trip_metadata_update = outcome.confidence == "high"
+                    && outcome.items.is_empty()
+                    && conflicts.is_empty()
+                    && outcome.trip_decision.as_ref().is_some_and(|td| {
+                        !td.rename_to.is_empty()
+                            || !td.ai_context_update.is_empty()
+                            || !td.start_date.is_empty()
+                            || !td.end_date.is_empty()
+                    });
+                if !is_pure_trip_metadata_update
+                    && (outcome.confidence != "high"
+                        || !outcome.questions.is_empty()
+                        || !conflicts.is_empty())
                 {
                     let mut notes = outcome.questions;
                     notes.extend(conflicts);

@@ -239,7 +239,17 @@ pub mod ai_client {
                             "description": "Ordered runner-up possibilities if another interpretation is plausible (e.g. ['Create new trip: Warsaw — March 2027']). Empty array when obvious."
                         }
                     },
-                    "required": ["action", "trip_name", "reason"]
+                    "required": [
+                        "action",
+                        "trip_id",
+                        "trip_name",
+                        "start_date",
+                        "end_date",
+                        "rename_to",
+                        "ai_context_update",
+                        "reason",
+                        "alternatives"
+                    ]
                 },
                 "events": {
                     "type": "ARRAY",
@@ -331,7 +341,7 @@ pub mod ai_client {
                     }
                 }
             },
-            "required": ["confidence", "questions", "events"]
+            "required": ["confidence", "questions", "trip_decision", "events"]
         })
     }
 
@@ -414,7 +424,7 @@ pub mod ai_client {
                 - Same-trip continuity: if existing events ALREADY bridge the dates between an earlier leg and this booking (e.g. hotels/accommodations, stays, or connecting transit between a one-way flight to Rome and a later one-way flight home from Warsaw), treat it as the same existing trip with confidence='high' (assuming event details are clear).\n\
                 - Ambiguous gap or possible new trip: if there is an unbridged gap (e.g. a one-way flight to Rome and a later one-way return from Warsaw with NO room & board / stays bridging the time in between), OR the dates fall well outside every existing trip's dates, OR only an empty placeholder trip named 'Upcoming Trip' exists, do NOT silently guess — set confidence='medium', put your #1 best guess in 'trip_decision', list the other plausible option(s) in 'trip_decision.alternatives', and ask 1 concise question in 'questions' stating what you think #1 is so the traveler can reply 'yes' or give specifics.\n\
                 - Clarification follow-ups: if the conversation history shows the traveler already confirmed or specified which trip to use (or requested a new trip name), apply their choice in 'trip_decision' and set confidence='high' unless event details themselves are still ambiguous.\n\
-                - Trip renames & private planning context: if the traveler asks to rename a trip, set trip_decision.rename_to (and leave events=[] if no bookings were added). If the traveler shares high-level trip intentions (e.g. 'I plan to be in Europe until March 1'), set trip_decision.ai_context_update to a concise amalgamated summary combining the trip's existing context with the new details, update start_date/end_date if mentioned, and use each trip's saved context when judging whether future emails belong to that trip.\n\
+                - Trip renames & private planning context: if the traveler asks to rename a trip, set trip_decision.rename_to (and leave events=[] if no bookings were added). If the traveler shares high-level trip intentions (e.g. 'I plan to be in Europe until March 1'), set trip_decision.ai_context_update to a concise amalgamated summary combining the trip's existing context with the new details, update start_date/end_date if mentioned, and use each trip's saved context when judging whether future emails belong to that trip. Whenever confidence='high' (including pure trip renames or TBD planning context notes), set questions=[] — NEVER add chatty follow-up questions about TBD cities or future plans.\n\
              9. Duplicate prevention: ALWAYS check EXISTING EVENTS before emitting action='add'. If the email describes a booking that already exists (same booking_ref, same flight/train number & date, or same start time + provider/city) and supplies NO new missing fields, do NOT emit a duplicate — return events=[] (or action='update' with updates_event_id ONLY if filling blank fields).\n"
         );
 
@@ -1316,6 +1326,22 @@ pub mod ai_client {
             assert!(!is_transient_ai_error(&anyhow::anyhow!(
                 "Gemini API HTTP 400 Bad Request: invalid schema"
             )));
+        }
+
+        #[test]
+        fn response_schema_requires_trip_decision_and_metadata_fields() {
+            let schema = response_schema();
+            let top_req = schema["required"].as_array().unwrap();
+            assert!(top_req.iter().any(|v| v == "trip_decision"));
+            let td_req = schema["properties"]["trip_decision"]["required"]
+                .as_array()
+                .unwrap();
+            for field in ["rename_to", "ai_context_update", "start_date", "end_date"] {
+                assert!(
+                    td_req.iter().any(|v| v == field),
+                    "trip_decision.required must include {field}"
+                );
+            }
         }
     }
 }
