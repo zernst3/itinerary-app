@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.83"
 authors = ["Zachary Ernst <zernst3@live.com>"]
-license = "MIT"
+license-file = "LICENSE"
+publish = false
 repository = "https://github.com/zernst3/itinerary-app"
 
 [lints.rust]

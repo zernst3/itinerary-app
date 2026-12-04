@@ -32,3 +32,7 @@ Share your GitHub Pages URL + passphrase (or a 1-tap `#pass=<passphrase>` link) 
 ```bash
 ./scripts/gate.sh
 ```
+
+## License
+
+Copyright (c) 2026 Cantus Works (Zachary Ernst). All rights reserved. See [LICENSE](LICENSE).
