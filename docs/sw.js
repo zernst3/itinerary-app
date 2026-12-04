@@ -1,4 +1,4 @@
-const CACHE_NAME = 'itinerary-viewer-v1';
+const CACHE_NAME = 'itinerary-viewer-v2';
 const ASSETS = [
   './',
   './index.html',

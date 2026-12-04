@@ -635,12 +635,26 @@ h2 {
   }
 }
 
+.time-pair {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.2rem 0.45rem;
+  max-width: 100%;
+}
+
 .your-time {
-  display: block;
+  display: inline-block;
   color: #f2a93b;
-  font-weight: 700;
-  font-size: 0.86rem;
-  margin-top: 0.15rem;
+  background: rgba(242, 169, 59, 0.12);
+  border: 1px solid rgba(242, 169, 59, 0.34);
+  border-radius: 999px;
+  padding: 0.06rem 0.5rem;
+  font-weight: 600;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .trip-bar {

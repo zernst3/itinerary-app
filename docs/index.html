@@ -52,12 +52,25 @@
     }
     .mono { font-family: var(--font-mono); font-size: 0.85rem; }
     .muted { color: var(--text-secondary); font-size: 0.9rem; }
+    .time-pair {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.2rem 0.45rem;
+      max-width: 100%;
+    }
     .your-time {
-      display: block;
+      display: inline-block;
       color: var(--accent-amber);
-      font-weight: 700;
-      font-size: 0.86rem;
-      margin-top: 0.15rem;
+      background: rgba(242, 169, 59, 0.12);
+      border: 1px solid rgba(242, 169, 59, 0.34);
+      border-radius: 999px;
+      padding: 0.06rem 0.5rem;
+      font-weight: 600;
+      font-size: 0.78rem;
+      line-height: 1.35;
+      max-width: 100%;
+      overflow-wrap: anywhere;
     }
     .card {
       background: var(--bg-secondary);
@@ -396,7 +409,10 @@
 
     function formatTimeHtml(iso, tz) {
       const p = formatTimeParts(iso, tz);
-      return `${escapeHtml(p.primary)}${p.viewer ? `<span class="your-time">${escapeHtml(p.viewer)}</span>` : ''}`;
+      if (!p.viewer) {
+        return escapeHtml(p.primary);
+      }
+      return `<span class="time-pair"><span>${escapeHtml(p.primary)}</span><span class="your-time">${escapeHtml(p.viewer)}</span></span>`;
     }
 
     function arrivalTimezone(ev) {

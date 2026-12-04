@@ -22,6 +22,7 @@ enum TimelineRow {
 
 fn format_event_time_parts(dt: DateTime<Utc>, tz_name: &str) -> (String, Option<String>) {
     let local_dt: DateTime<Local> = DateTime::from(dt);
+    let viewer_fmt = format!("{}", local_dt.format("%a %b %d, %I:%M %p %Z"));
     if let Ok(event_tz) = tz_name.trim().parse::<Tz>() {
         let in_event_tz = dt.with_timezone(&event_tz);
         let primary = format!(
@@ -29,8 +30,11 @@ fn format_event_time_parts(dt: DateTime<Utc>, tz_name: &str) -> (String, Option<
             in_event_tz.format("%a %b %d, %I:%M %p"),
             in_event_tz.format("%Z"),
         );
-        let viewer = format!("Your time: {}", local_dt.format("%a %b %d, %I:%M %p %Z"));
-        return (primary, Some(viewer));
+        // Omit redundant "Your time" when viewer is already in the same local time.
+        if primary == viewer_fmt || in_event_tz.naive_local() == local_dt.naive_local() {
+            return (primary, None);
+        }
+        return (primary, Some(format!("Your time: {viewer_fmt}")));
     }
     (
         format!(
@@ -233,9 +237,14 @@ pub fn Timeline() -> Element {
                                         span { "UP NEXT" }
                                         span { "{next.title}" }
                                     }
-                                    p { class: "muted-line", "{next_primary} · {next.display_place()}" }
-                                    if let Some(yt) = next_yours {
-                                        div { class: "your-time", "{yt}" }
+                                    p { class: "muted-line",
+                                        span { class: "time-pair",
+                                            span { "{next_primary}" }
+                                            if let Some(yt) = next_yours {
+                                                span { class: "your-time", "{yt}" }
+                                            }
+                                        }
+                                        " · {next.display_place()}"
                                     }
                                 }
                             }
@@ -293,10 +302,10 @@ pub fn Timeline() -> Element {
                                         div { class: "timeline-dot" }
                                         div { class: if is_active { "card active" } else { "card" },
                                             div { class: "event-time",
-                                                div {
+                                                span { class: "time-pair",
                                                     span { "{time_primary}" }
                                                     if let Some(yt) = time_yours {
-                                                        div { class: "your-time", "{yt}" }
+                                                        span { class: "your-time", "{yt}" }
                                                     }
                                                 }
                                                 span { class: "{badge_class}", "{type_label}" }
@@ -307,9 +316,12 @@ pub fn Timeline() -> Element {
                                             }
                                             if let Some((end_p, end_y)) = end_parts {
                                                 div { class: "muted-line",
-                                                    "Ends: {end_p}"
-                                                    if let Some(ey) = end_y {
-                                                        div { class: "your-time", "{ey}" }
+                                                    "Ends: "
+                                                    span { class: "time-pair",
+                                                        span { "{end_p}" }
+                                                        if let Some(ey) = end_y {
+                                                            span { class: "your-time", "{ey}" }
+                                                        }
                                                     }
                                                 }
                                             }
