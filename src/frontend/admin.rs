@@ -166,6 +166,7 @@ pub fn Admin() -> Element {
     let mut form_start = use_signal(String::new);
     let mut form_end = use_signal(String::new);
     let mut form_tz = use_signal(String::new);
+    let mut form_end_tz = use_signal(String::new);
     let mut form_location = use_signal(String::new);
     let mut form_city = use_signal(String::new);
     let mut form_address = use_signal(String::new);
@@ -218,6 +219,7 @@ pub fn Admin() -> Element {
         form_start.set(format_utc_for_input(ev.start_time));
         form_end.set(format_utc_for_input(ev.end_time));
         form_tz.set(ev.timezone);
+        form_end_tz.set(ev.end_timezone);
         form_location.set(ev.location_name);
         form_city.set(ev.city);
         form_address.set(ev.address);
@@ -237,6 +239,7 @@ pub fn Admin() -> Element {
         form_start.set(String::new());
         form_end.set(String::new());
         form_tz.set(String::new());
+        form_end_tz.set(String::new());
         form_location.set(String::new());
         form_city.set(String::new());
         form_address.set(String::new());
@@ -413,6 +416,7 @@ pub fn Admin() -> Element {
             start_time,
             end_time,
             timezone: form_tz.read().trim().to_owned(),
+            end_timezone: form_end_tz.read().trim().to_owned(),
             location_name: form_location.read().trim().to_owned(),
             address: form_address.read().trim().to_owned(),
             city: form_city.read().trim().to_owned(),
@@ -622,12 +626,21 @@ pub fn Admin() -> Element {
                             }
                         }
                         div { class: "input-group",
-                            label { class: "input-label", "Local IANA Timezone" }
+                            label { class: "input-label", "Departure / Start Timezone (IANA)" }
                             input {
                                 class: "input-field mono",
-                                placeholder: "Europe/Lisbon or America/New_York",
+                                placeholder: "America/New_York",
                                 value: "{form_tz}",
                                 oninput: move |e| form_tz.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "Arrival / End Timezone (if different)" }
+                            input {
+                                class: "input-field mono",
+                                placeholder: "Europe/Rome (blank if same)",
+                                value: "{form_end_tz}",
+                                oninput: move |e| form_end_tz.set(e.value()),
                             }
                         }
                         div { class: "input-group",

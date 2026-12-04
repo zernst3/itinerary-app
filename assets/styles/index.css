@@ -625,3 +625,11 @@ h2 {
     font-size: 1.65rem;
   }
 }
+
+.your-time {
+  display: block;
+  color: #f2a93b;
+  font-weight: 700;
+  font-size: 0.86rem;
+  margin-top: 0.15rem;
+}

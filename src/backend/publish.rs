@@ -15,6 +15,7 @@ use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
+use crate::backend::scrub::strip_sensitive_travel_pii;
 use crate::models::{ItineraryEvent, PublishResponse};
 
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
@@ -134,6 +135,20 @@ pub fn decrypt_envelope(
     Ok(payload)
 }
 
+/// Sanitize an event before publishing to the family-facing encrypted snapshot:
+/// - Always strips `booking_ref` (airline PNR + name allows modifying/canceling bookings;
+///   stays in local `/admin` only).
+/// - Scrubs any frequent-flyer, card, passport, or secret tokens from text fields.
+#[must_use]
+pub fn sanitize_event_for_publish(event: &ItineraryEvent) -> ItineraryEvent {
+    let mut clean = event.clone();
+    clean.booking_ref.clear();
+    clean.details = strip_sensitive_travel_pii(&clean.details);
+    clean.who = strip_sensitive_travel_pii(&clean.who);
+    clean.provider = strip_sensitive_travel_pii(&clean.provider);
+    clean
+}
+
 /// Publish dated events to `docs/itinerary.enc.json` (encrypted with
 /// `ITINERARY_VIEWER_PASSPHRASE`) and optionally copy `local_db.json` to
 /// `BACKUP_DIR` (e.g. a Google Drive synced folder).
@@ -149,7 +164,7 @@ pub fn publish_encrypted_snapshot(
     let mut dated: Vec<ItineraryEvent> = events
         .iter()
         .filter(|e| e.start_time.is_some())
-        .cloned()
+        .map(sanitize_event_for_publish)
         .collect();
     dated.sort_by_key(|e| e.start_time);
     let undated_skipped_count = events.len().saturating_sub(dated.len());
@@ -158,7 +173,7 @@ pub fn publish_encrypted_snapshot(
     let payload = PublishedPayload {
         traveler_name: traveler_name.to_owned(),
         updated_at: updated_at.clone(),
-        notes: notes.trim().to_owned(),
+        notes: strip_sensitive_travel_pii(notes.trim()),
         events: dated.clone(),
     };
 
@@ -208,6 +223,7 @@ mod tests {
             start_time: Some(Utc.with_ymd_and_hms(2026, 10, 1, 15, 0, 0).unwrap()),
             end_time: Some(Utc.with_ymd_and_hms(2026, 10, 3, 11, 0, 0).unwrap()),
             timezone: "Europe/Paris".to_owned(),
+            end_timezone: String::new(),
             location_name: "Hotel Lumiere".to_owned(),
             address: "123 Rue Secret, 75001 Paris".to_owned(),
             city: "Paris, France".to_owned(),
@@ -216,15 +232,26 @@ mod tests {
             booking_ref: "CONF998877".to_owned(),
             tracking_number: String::new(),
             tracking_url: String::new(),
-            details: "Lockbox 9482".to_owned(),
+            details: "Lockbox 9482 | SkyMiles: 9876543210".to_owned(),
             event_type: EventType::Accommodation,
             source: "manual".to_owned(),
         };
+        let sanitized = sanitize_event_for_publish(&ev);
+        assert!(
+            sanitized.booking_ref.is_empty(),
+            "booking_ref must be stripped from public family snapshot"
+        );
+        assert!(
+            !sanitized.details.contains("9876543210"),
+            "frequent flyer numbers must be stripped from public family snapshot"
+        );
+        assert!(sanitized.details.contains("Lockbox 9482"));
+
         let payload = PublishedPayload {
             traveler_name: "Zach".to_owned(),
             updated_at: "2026-10-01T00:00:00Z".to_owned(),
             notes: "Emergency contact: Mom +1-555-0100".to_owned(),
-            events: vec![ev],
+            events: vec![sanitized],
         };
 
         let env = encrypt_payload(&payload, "family-pass-2026").unwrap();
@@ -235,10 +262,12 @@ mod tests {
         assert!(!serialized.contains("Rue Secret"));
         assert!(!serialized.contains("Lockbox 9482"));
 
-        // Correct passphrase decrypts cleanly.
+        // Correct passphrase decrypts cleanly — and booking_ref + frequent flyer # remain stripped.
         let decoded = decrypt_envelope(&env, "family-pass-2026").unwrap();
         assert_eq!(decoded.events.len(), 1);
-        assert_eq!(decoded.events[0].booking_ref, "CONF998877");
+        assert!(decoded.events[0].booking_ref.is_empty());
+        assert_eq!(decoded.events[0].title, "Secret Hotel");
+        assert!(!decoded.events[0].details.contains("9876543210"));
 
         // Wrong passphrase fails.
         assert!(decrypt_envelope(&env, "wrong-pass").is_err());

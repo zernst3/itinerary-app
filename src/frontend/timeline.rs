@@ -16,21 +16,25 @@ enum TimelineRow {
     },
 }
 
-fn format_event_time(dt: DateTime<Utc>, tz_name: &str) -> String {
+fn format_event_time_parts(dt: DateTime<Utc>, tz_name: &str) -> (String, Option<String>) {
     let local_dt: DateTime<Local> = DateTime::from(dt);
     if let Ok(event_tz) = tz_name.trim().parse::<Tz>() {
         let in_event_tz = dt.with_timezone(&event_tz);
-        return format!(
-            "{} {}  (Your time: {})",
+        let primary = format!(
+            "{} {}",
             in_event_tz.format("%a %b %d, %I:%M %p"),
             in_event_tz.format("%Z"),
-            local_dt.format("%b %d %I:%M %p"),
         );
+        let viewer = format!("Your time: {}", local_dt.format("%a %b %d, %I:%M %p %Z"));
+        return (primary, Some(viewer));
     }
-    format!(
-        "{} (UTC {})",
-        local_dt.format("%a %b %d, %I:%M %p"),
-        dt.format("%H:%M")
+    (
+        format!(
+            "{} (UTC {})",
+            local_dt.format("%a %b %d, %I:%M %p"),
+            dt.format("%H:%M")
+        ),
+        None,
     )
 }
 
@@ -182,12 +186,21 @@ pub fn Timeline() -> Element {
                     }
                 } else if let Some(next) = next_event {
                     if let Some(st) = next.start_time {
-                        div { class: "planning-card", style: "margin-bottom: 1.5rem;",
-                            div { class: "planning-card-header",
-                                span { "UP NEXT" }
-                                span { "{next.title}" }
+                        {
+                            let (next_primary, next_yours) =
+                                format_event_time_parts(st, &next.timezone);
+                            rsx! {
+                                div { class: "planning-card", style: "margin-bottom: 1.5rem;",
+                                    div { class: "planning-card-header",
+                                        span { "UP NEXT" }
+                                        span { "{next.title}" }
+                                    }
+                                    p { class: "muted-line", "{next_primary} · {next.display_place()}" }
+                                    if let Some(yt) = next_yours {
+                                        div { class: "your-time", "{yt}" }
+                                    }
+                                }
                             }
-                            p { class: "muted-line", "{format_event_time(st, &next.timezone)} · {next.display_place()}" }
                         }
                     }
                 }
@@ -212,13 +225,18 @@ pub fn Timeline() -> Element {
                                 let is_active = event.is_active_at(current_time);
                                 let badge_class = event.event_type.badge_class();
                                 let type_label = event.event_type.label();
-                                let time_str = event
+                                let (time_primary, time_yours) = event
                                     .start_time
-                                    .map(|st| format_event_time(st, &event.timezone))
-                                    .unwrap_or_else(|| "Date TBD".to_owned());
-                                let end_str = event
+                                    .map(|st| format_event_time_parts(st, &event.timezone))
+                                    .unwrap_or_else(|| ("Date TBD".to_owned(), None));
+                                let end_tz = if event.end_timezone.trim().is_empty() {
+                                    event.timezone.as_str()
+                                } else {
+                                    event.end_timezone.as_str()
+                                };
+                                let end_parts = event
                                     .end_time
-                                    .map(|et| format_event_time(et, &event.timezone));
+                                    .map(|et| format_event_time_parts(et, end_tz));
                                 let maps_url = event.google_maps_url();
                                 let place = event.display_place();
                                 let key_id = event.id.clone();
@@ -230,12 +248,22 @@ pub fn Timeline() -> Element {
                                         div { class: "timeline-dot" }
                                         div { class: if is_active { "card active" } else { "card" },
                                             div { class: "event-time",
-                                                span { "{time_str}" }
+                                                div {
+                                                    span { "{time_primary}" }
+                                                    if let Some(yt) = time_yours {
+                                                        div { class: "your-time", "{yt}" }
+                                                    }
+                                                }
                                                 span { class: "{badge_class}", "{type_label}" }
                                             }
                                             div { class: "event-title", "{event.title}" }
-                                            if let Some(end_s) = end_str {
-                                                div { class: "muted-line", "Ends: {end_s}" }
+                                            if let Some((end_p, end_y)) = end_parts {
+                                                div { class: "muted-line",
+                                                    "Ends: {end_p}"
+                                                    if let Some(ey) = end_y {
+                                                        div { class: "your-time", "{ey}" }
+                                                    }
+                                                }
                                             }
                                             div { class: "event-meta",
                                                 span { "Where: {place}" }

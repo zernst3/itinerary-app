@@ -6,6 +6,7 @@ pub mod inbox;
 pub mod mailgun;
 pub mod merge;
 pub mod publish;
+pub mod scrub;
 
 pub use ai::ai_client;
 pub use auth::auth_service;

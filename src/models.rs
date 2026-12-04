@@ -97,10 +97,14 @@ pub struct ItineraryEvent {
     pub start_time: Option<DateTime<Utc>>,
     #[serde(default)]
     pub end_time: Option<DateTime<Utc>>,
-    /// Optional IANA timezone (e.g. `"Europe/Riga"`, `"America/New_York"`)
-    /// so viewers see the local time where Zach actually is.
+    /// Optional IANA timezone where the event starts / departs
+    /// (e.g. `"America/New_York"` for a JFK departure).
     #[serde(default)]
     pub timezone: String,
+    /// Optional IANA timezone where the event ends / arrives when different
+    /// from `timezone` (e.g. `"Europe/Rome"` for an FCO arrival).
+    #[serde(default)]
+    pub end_timezone: String,
     #[serde(default)]
     pub location_name: String,
     #[serde(default)]
@@ -346,6 +350,7 @@ mod tests {
             start_time: Some(Utc.with_ymd_and_hms(2026, 9, 10, 14, 0, 0).unwrap()),
             end_time: Some(Utc.with_ymd_and_hms(2026, 9, 10, 18, 0, 0).unwrap()),
             timezone: "America/New_York".to_owned(),
+            end_timezone: String::new(),
             location_name: "Penn Station".to_owned(),
             address: "234 W 31st St, New York, NY".to_owned(),
             city: "New York, NY".to_owned(),

@@ -50,6 +50,13 @@
     }
     .mono { font-family: var(--font-mono); font-size: 0.85rem; }
     .muted { color: var(--text-secondary); font-size: 0.9rem; }
+    .your-time {
+      display: block;
+      color: var(--accent-amber);
+      font-weight: 700;
+      font-size: 0.86rem;
+      margin-top: 0.15rem;
+    }
     .card {
       background: var(--bg-secondary);
       border: 1px solid var(--border);
@@ -237,9 +244,9 @@
     let showHeroNotes = false;
     let lastHeroEventId = null;
     let revealedPastCount = 0;
-    const isPreviewMode =
-      new URLSearchParams(window.location.search).get('preview') === '1' ||
-      ['localhost', '127.0.0.1'].includes(window.location.hostname);
+    // Only enable the Preview Time Simulator on localhost / 127.0.0.1 so family
+    // viewing the live GitHub Pages site NEVER see simulator controls.
+    const isPreviewMode = ['localhost', '127.0.0.1'].includes(window.location.hostname);
 
     function effectiveNowMs() {
       return simulatedNowMs !== null ? simulatedNowMs : Date.now();
@@ -316,8 +323,8 @@
       return 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(q);
     }
 
-    function formatTime(iso, tz) {
-      if (!iso) return 'Date TBD';
+    function formatTimeParts(iso, tz) {
+      if (!iso) return { primary: 'Date TBD', viewer: null };
       const d = new Date(iso);
       const viewerStr = new Intl.DateTimeFormat(undefined, {
         weekday: 'short', month: 'short', day: 'numeric',
@@ -330,12 +337,26 @@
             hour: 'numeric', minute: '2-digit', timeZone: tz.trim(), timeZoneName: 'short'
           }).format(d);
           if (localStr !== viewerStr) {
-            return `${localStr}  (Your time: ${viewerStr})`;
+            return { primary: localStr, viewer: `Your time: ${viewerStr}` };
           }
-          return localStr;
+          return { primary: localStr, viewer: null };
         } catch (_) {}
       }
-      return viewerStr;
+      return { primary: viewerStr, viewer: null };
+    }
+
+    function formatTime(iso, tz) {
+      const p = formatTimeParts(iso, tz);
+      return p.viewer ? `${p.primary} (${p.viewer})` : p.primary;
+    }
+
+    function formatTimeHtml(iso, tz) {
+      const p = formatTimeParts(iso, tz);
+      return `${escapeHtml(p.primary)}${p.viewer ? `<span class="your-time">${escapeHtml(p.viewer)}</span>` : ''}`;
+    }
+
+    function arrivalTimezone(ev) {
+      return (ev.end_timezone || '').trim() || (ev.timezone || '').trim();
     }
 
     function placeText(ev) {
@@ -458,17 +479,16 @@
       return `
         <div class="card ${isLive ? 'live' : ''}" style="${pastStyle}">
           <div class="row-top">
-            <div class="muted">${escapeHtml(formatTime(ev.start_time, ev.timezone))}${isPast ? ' · Completed' : ''}</div>
+            <div class="muted">${formatTimeHtml(ev.start_time, ev.timezone)}${isPast ? ' · Completed' : ''}</div>
             <span class="${b.cls}">${escapeHtml(b.label)}</span>
           </div>
           <div class="title">${escapeHtml(ev.title)}</div>
-          ${ev.end_time ? `<div class="muted" style="margin-bottom:0.35rem;">Ends: ${escapeHtml(formatTime(ev.end_time, ev.timezone))}</div>` : ''}
+          ${ev.end_time ? `<div class="muted" style="margin-bottom:0.35rem;">Ends: ${formatTimeHtml(ev.end_time, arrivalTimezone(ev))}</div>` : ''}
           <div class="meta-grid">
             <div><span class="meta-label">Where:</span>${escapeHtml(place)}</div>
             ${ev.provider ? `<div><span class="meta-label">Provider:</span>${escapeHtml(ev.provider)}</div>` : ''}
             ${ev.who ? `<div><span class="meta-label">With:</span>${escapeHtml(ev.who)}</div>` : ''}
             ${ev.tracking_number ? `<div><span class="meta-label">Tracking #:</span><span class="mono">${escapeHtml(ev.tracking_number)}</span></div>` : ''}
-            ${ev.booking_ref ? `<div><span class="meta-label">Ref:</span><span class="mono">${escapeHtml(ev.booking_ref)}</span></div>` : ''}
             ${ev.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(ev.address)} ${url ? `<a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Maps ↗</a>` : ''}</div>` : (url ? `<div><a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Open in Google Maps ↗</a></div>` : '')}
             ${tracker ? `<div><a class="maps-link" href="${tracker.url}" target="_blank" rel="noopener noreferrer">${escapeHtml(tracker.label)}</a></div>` : ''}
           </div>
@@ -519,7 +539,7 @@
               ${active.provider ? `<div><span class="meta-label">Provider:</span>${escapeHtml(active.provider)}</div>` : ''}
               ${active.who ? `<div><span class="meta-label">With:</span>${escapeHtml(active.who)}</div>` : ''}
               ${active.tracking_number ? `<div><span class="meta-label">Tracking #:</span><span class="mono">${escapeHtml(active.tracking_number)}</span></div>` : ''}
-              ${active.end_time ? `<div><span class="meta-label">Until:</span>${escapeHtml(formatTime(active.end_time, active.timezone))}</div>` : ''}
+              ${active.end_time ? `<div><span class="meta-label">Until:</span>${formatTimeHtml(active.end_time, arrivalTimezone(active))}</div>` : ''}
               ${active.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(active.address)}</div>` : ''}
             </div>
             ${(url || tracker || hasNotes) ? `<div style="margin-top:0.65rem; display:flex; flex-wrap:wrap; align-items:center; gap:0.75rem 0.9rem;">
@@ -549,7 +569,8 @@
           <div class="card">
             <div class="eyebrow" style="color: var(--accent-amber);">Up Next</div>
             <div class="title">${escapeHtml(next.title)}</div>
-            <div class="muted">${escapeHtml(formatTime(next.start_time, next.timezone))} · ${escapeHtml(placeText(next))}</div>
+            <div class="muted">${formatTimeHtml(next.start_time, next.timezone)}</div>
+            <div class="muted" style="margin-top:0.2rem;">${escapeHtml(placeText(next))}</div>
           </div>
         `;
       } else {

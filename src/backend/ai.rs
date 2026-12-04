@@ -15,6 +15,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ai_client {
     use crate::backend::merge::IncomingEvent;
+    use crate::backend::scrub::strip_sensitive_travel_pii;
     use crate::models::{EventType, ItineraryEvent};
     use chrono::{DateTime, Utc};
     use serde::{Deserialize, Serialize};
@@ -98,6 +99,8 @@ pub mod ai_client {
         #[serde(default)]
         timezone: String,
         #[serde(default)]
+        end_timezone: String,
+        #[serde(default)]
         location_name: String,
         #[serde(default)]
         address: String,
@@ -151,7 +154,11 @@ pub mod ai_client {
                             },
                             "timezone": {
                                 "type": "STRING",
-                                "description": "IANA timezone where this event starts (e.g. 'America/New_York', 'Europe/Lisbon'). Empty string if unknown."
+                                "description": "IANA timezone where this event STARTS / DEPARTS (e.g. 'America/New_York' for a JFK departure, NOT the arrival timezone). Empty string if unknown."
+                            },
+                            "end_timezone": {
+                                "type": "STRING",
+                                "description": "IANA timezone where this event ENDS / ARRIVES when different from departure timezone (e.g. 'Europe/Rome' for an FCO arrival after a JFK departure). Empty string when same as 'timezone' or unknown."
                             },
                             "location_name": {
                                 "type": "STRING",
@@ -207,7 +214,7 @@ pub mod ai_client {
              1. Transportation types: use 'flight' for planes, 'train' for rail, 'car' for car rentals/drives, 'transit' for buses/ferries/shuttles/taxis.\n\
              2. Room & board: use 'accommodation' for hotels/Airbnbs/apartments/stays, 'dining' for restaurants/meals.\n\
              3. Experiences: use 'experience' for tours/museums/tickets/concerts, 'activity' for everything else.\n\
-             4. Timezones & UTC: convert all local event times to accurate ISO-8601 UTC ('...Z'), accounting for DST on the event date, and set 'timezone' to the event's IANA timezone (e.g. 'Europe/Paris'). If the year is omitted, assume {reference_year} unless context indicates otherwise.\n\
+             4. Timezones & UTC: convert all local event times to accurate ISO-8601 UTC ('...Z'), accounting for DST on the event date. Set 'timezone' to the DEPARTURE/START IANA timezone (e.g. 'America/New_York' for a JFK flight departure) and set 'end_timezone' to the ARRIVAL/END IANA timezone whenever the trip crosses timezones (e.g. 'Europe/Rome' for an FCO landing). Never use the arrival timezone for the departure time! If the year is omitted, assume {reference_year} unless context indicates otherwise.\n\
              5. Incomplete information: NEVER fail and NEVER invent missing details. If a date/time is missing or ambiguous, set start_time_iso/end_time_iso to null. If an address, host, or booking ref is absent, leave it as an empty string.\n\
              6. Transportation tracking & provider vs companions: put external airlines/operators/hotels/hosts in 'provider', and ONLY personal travel companions/friends in 'who' (empty if solo). For flights, trains, buses, and ferries, put the flight/train/bus number in 'tracking_number' (e.g. 'DL 412', 'FlixBus 042', 'PKP IC 1300'), and any live-tracking https:// URL from the email (or the carrier's official live tracker if known with high confidence) in 'tracking_url'. Leave 'tracking_url' empty if unsure.\n\
              7. Follow-up updates: check the EXISTING EVENTS list below. If the new message provides additional details (such as a street address, lockbox code, seat, updated time, or host contact) for an existing event, set 'updates_event_id' to that event's exact id.\n"
@@ -307,6 +314,7 @@ pub mod ai_client {
                 start_time,
                 end_time,
                 timezone: raw.timezone.trim().to_owned(),
+                end_timezone: raw.end_timezone.trim().to_owned(),
                 location_name: raw.location_name.trim().to_owned(),
                 address: raw.address.trim().to_owned(),
                 city: raw.city.trim().to_owned(),
@@ -361,9 +369,12 @@ pub mod ai_client {
         existing: &[ItineraryEvent],
         source: &str,
     ) -> anyhow::Result<Vec<IncomingEvent>> {
+        // Mechanical PII & credential scrub BEFORE any text reaches Gemini or mock parser.
+        let scrubbed_text = strip_sensitive_travel_pii(raw_text);
+
         if std::env::var("AI_MODE").as_deref() == Ok("mock") {
             tracing::warn!("AI_MODE=mock — returning deterministic local mock extraction");
-            return Ok(mock_extract(raw_text, source));
+            return Ok(mock_extract(&scrubbed_text, source));
         }
 
         let api_key = std::env::var("GEMINI_API_KEY")
@@ -393,7 +404,7 @@ pub mod ai_client {
             },
             contents: vec![RequestContent {
                 parts: vec![RequestPart {
-                    text: raw_text.to_owned(),
+                    text: scrubbed_text,
                 }],
             }],
             generation_config: GenerationConfig {
@@ -449,6 +460,7 @@ pub mod ai_client {
                 start_time: None,
                 end_time: None,
                 timezone: String::new(),
+                end_timezone: String::new(),
                 location_name: String::new(),
                 address: String::new(),
                 city: String::new(),

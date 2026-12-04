@@ -127,6 +127,7 @@ pub fn merge_two(base: &ItineraryEvent, patch: &ItineraryEvent) -> ItineraryEven
         merged.end_time = Some(end);
     }
     merged.timezone = pick_filled(&merged.timezone, &patch.timezone);
+    merged.end_timezone = pick_filled(&merged.end_timezone, &patch.end_timezone);
     merged.location_name = pick_filled(&merged.location_name, &patch.location_name);
     merged.address = pick_filled(&merged.address, &patch.address);
     merged.city = pick_filled(&merged.city, &patch.city);
@@ -198,6 +199,7 @@ mod tests {
             start_time: Some(Utc.with_ymd_and_hms(2026, 10, 1, 14, 0, 0).unwrap()),
             end_time: Some(Utc.with_ymd_and_hms(2026, 10, 5, 10, 0, 0).unwrap()),
             timezone: "Europe/Lisbon".to_owned(),
+            end_timezone: String::new(),
             location_name: "Alfama Flat".to_owned(),
             address: String::new(), // missing initially!
             city: "Lisbon, Portugal".to_owned(),
@@ -219,6 +221,7 @@ mod tests {
                 start_time: None,
                 end_time: None,
                 timezone: String::new(),
+                end_timezone: String::new(),
                 location_name: String::new(),
                 address: "Rua das Escolas Gerais 42, 1100-213 Lisboa".to_owned(),
                 city: String::new(),
@@ -257,6 +260,7 @@ mod tests {
                 start_time: None,
                 end_time: None,
                 timezone: String::new(),
+                end_timezone: String::new(),
                 location_name: "Downtown Bistro".to_owned(),
                 address: String::new(),
                 city: "Lisbon".to_owned(),
@@ -285,6 +289,7 @@ mod tests {
             start_time: Some(Utc.with_ymd_and_hms(2026, 10, 1, 22, 0, 0).unwrap()),
             end_time: Some(Utc.with_ymd_and_hms(2026, 10, 2, 5, 0, 0).unwrap()),
             timezone: "America/New_York".to_owned(),
+            end_timezone: "Europe/Lisbon".to_owned(),
             location_name: "JFK Airport".to_owned(),
             address: String::new(),
             city: "New York".to_owned(),
@@ -305,6 +310,7 @@ mod tests {
                 start_time: Some(Utc.with_ymd_and_hms(2026, 10, 10, 11, 0, 0).unwrap()),
                 end_time: Some(Utc.with_ymd_and_hms(2026, 10, 10, 19, 0, 0).unwrap()),
                 timezone: "Europe/Lisbon".to_owned(),
+                end_timezone: "America/New_York".to_owned(),
                 location_name: "Lisbon Airport".to_owned(),
                 address: String::new(),
                 city: "Lisbon".to_owned(),
