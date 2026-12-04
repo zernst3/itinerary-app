@@ -477,6 +477,90 @@ pub struct ManualBackupResultDto {
     pub pruned: usize,
 }
 
+/// Role for a Web Push subscription (`admin` receives check-in reminder pings;
+/// `family` receives live arrival/delay/change notifications).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PushSubscriptionRole {
+    #[default]
+    Family,
+    Admin,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushSubscriptionRecord {
+    pub id: String,
+    pub role: PushSubscriptionRole,
+    pub endpoint: String,
+    #[serde(default)]
+    pub p256dh: String,
+    #[serde(default)]
+    pub auth: String,
+    #[serde(default)]
+    pub label: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushSubscribeRequest {
+    #[serde(default)]
+    pub role: PushSubscriptionRole,
+    pub endpoint: String,
+    #[serde(default)]
+    pub p256dh: String,
+    #[serde(default)]
+    pub auth: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VapidKeyResponse {
+    pub configured: bool,
+    pub public_key: String,
+}
+
+/// 1-tap traveler check-in action from mobile `/admin`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckInAction {
+    Arrived,
+    Delayed,
+    Changed,
+    Canceled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckInRequest {
+    pub action: CheckInAction,
+    #[serde(default)]
+    pub new_eta: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub note: String,
+    /// Only used when `action == Changed`: if true, sends `note` to Gemini
+    /// with edit/cancel enabled to adjust the itinerary; otherwise attaches
+    /// a plain status note visible to family.
+    #[serde(default)]
+    pub send_to_ai: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckInResponse {
+    pub event: ItineraryEvent,
+    pub family_notified: usize,
+    pub ai_reply: Option<String>,
+    pub published: bool,
+    pub push_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CronCheckInSummary {
+    pub checked_events: usize,
+    pub due_reminders: usize,
+    pub admin_pings_sent: usize,
+    pub snoozed_max_reached: usize,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

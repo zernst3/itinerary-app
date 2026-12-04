@@ -147,6 +147,8 @@ h2 {
   transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
   position: relative;
   overflow: hidden;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .card:hover {
@@ -179,6 +181,8 @@ h2 {
   margin-bottom: 0.25rem;
   display: flex;
   justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.5rem;
 }
 
 .card.active .event-time {
@@ -436,6 +440,8 @@ h2 {
   border-radius: 4px;
   font-family: var(--font-mono);
   font-weight: bold;
+  align-self: flex-start;
+  flex-shrink: 0;
 }
 
 .status-badge.flight { background-color: #1e3a8a; color: #93c5fd; }
@@ -489,6 +495,8 @@ h2 {
   border-radius: 10px;
   margin-bottom: 1.25rem;
   font-size: 0.92rem;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .alert-error {
@@ -561,6 +569,7 @@ h2 {
 /* Theme Chorale table cleanly to match the dark Admin UI */
 .table-wrap,
 .table-wrap > div,
+.table-wrap > div > div,
 .table-wrap .chorale-table,
 .table-wrap table {
   background: var(--bg-secondary) !important;
@@ -683,7 +692,12 @@ h2 {
 }
 
 .status-note-pill {
-  display: inline-block;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   padding: 0.3rem 0.65rem;
   border-radius: 6px;
   background: var(--accent-amber-glow);
@@ -717,4 +731,27 @@ h2 {
   flex: 1;
   height: 1px;
   background: var(--border-color);
+}
+
+.checkin-card {
+  margin-bottom: 1.25rem;
+  border-color: var(--border-glow);
+}
+
+.checkin-btn-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 0.6rem;
+}
+
+.checkin-btn {
+  min-height: 46px;
+  padding: 0.65rem 0.9rem;
+  font-size: 0.92rem;
+}
+
+.checkin-drawer {
+  margin-top: 0.9rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border-color);
 }

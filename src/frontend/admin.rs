@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use crate::frontend::api;
 use crate::frontend::backup_panel::BackupPanel;
+use crate::frontend::checkin_panel::CheckInPanel;
 use crate::frontend::login::{clear_auth, get_token};
 use crate::frontend::trip_bar::TripBar;
 use crate::models::{
@@ -624,6 +625,14 @@ pub fn Admin() -> Element {
                 on_created: move |created: Trip| {
                     selected_trip_id.set(created.id.clone());
                     status_msg.set(Some(format!("Created trip '{}'.", created.name)));
+                    spawn(fetch_admin_events());
+                },
+            }
+
+            CheckInPanel {
+                events: scoped_events.clone(),
+                on_updated: move |msg: String| {
+                    status_msg.set(Some(msg));
                     spawn(fetch_admin_events());
                 },
             }

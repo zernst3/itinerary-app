@@ -6,6 +6,8 @@
   <meta name="robots" content="noindex, nofollow" />
   <title>Live Travel Itinerary</title>
   <meta name="theme-color" content="#0a1f1c" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
   <style>
     :root {
       --bg-primary: #0b1015;
@@ -180,6 +182,10 @@
     }
     .status-note-pill {
       display: inline-block;
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      word-break: break-word;
       padding: 0.3rem 0.65rem;
       border-radius: 6px;
       background: rgba(242, 169, 59, 0.16);
@@ -234,8 +240,12 @@
           <h1 id="page-title">Live Travel Itinerary</h1>
           <div id="updated-line" class="muted"></div>
         </div>
-        <button id="lock-btn" class="btn btn-secondary btn-sm" type="button">Lock</button>
+        <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center;">
+          <button id="notify-btn" class="btn btn-secondary btn-sm hidden" type="button">Notify me of updates</button>
+          <button id="lock-btn" class="btn btn-secondary btn-sm" type="button">Lock</button>
+        </div>
       </div>
+      <div id="notify-status" class="muted hidden" style="margin-bottom:0.85rem;"></div>
 
       <!-- Preview-only Time Simulator (shown on localhost or ?preview=1) -->
       <div id="preview-bar" class="card hidden" style="border-color: var(--accent-amber); background: rgba(242, 169, 59, 0.08);">
@@ -775,7 +785,61 @@
     });
 
     // Support 1-tap `#pass=...` share link (immediately stripped from URL bar) or saved passphrase.
+    let activeVapidPublicKey = '';
+    async function initPushOptIn() {
+      if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+      try {
+        await navigator.serviceWorker.register('./sw.js');
+        const res = await fetch('/api/push/vapid-key');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.configured && data.public_key) {
+          activeVapidPublicKey = data.public_key;
+          document.getElementById('notify-btn').classList.remove('hidden');
+        }
+      } catch (_) {}
+    }
+
+    document.getElementById('notify-btn').addEventListener('click', async () => {
+      const statusEl = document.getElementById('notify-status');
+      statusEl.classList.remove('hidden');
+      try {
+        const perm = await Notification.requestPermission();
+        if (perm !== 'granted') {
+          statusEl.textContent = 'Notifications were not enabled.';
+          return;
+        }
+        const reg = await navigator.serviceWorker.ready;
+        const b64 = activeVapidPublicKey.replace(/-/g, '+').replace(/_/g, '/');
+        const pad = '='.repeat((4 - b64.length % 4) % 4);
+        const raw = atob(b64 + pad);
+        const keyBytes = Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
+        const sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: keyBytes
+        });
+        const j = sub.toJSON();
+        const resp = await fetch('/api/push/subscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            role: 'family',
+            endpoint: sub.endpoint,
+            p256dh: (j.keys && j.keys.p256dh) || '',
+            auth: (j.keys && j.keys.auth) || '',
+            label: 'family-viewer'
+          })
+        });
+        statusEl.textContent = resp.ok
+          ? 'Live update notifications enabled on this device!'
+          : 'Could not enable notifications right now.';
+      } catch (_) {
+        statusEl.textContent = 'Could not enable notifications on this browser.';
+      }
+    });
+
     (function init() {
+      initPushOptIn();
       const hash = window.location.hash || '';
       if (hash.startsWith('#pass=')) {
         let fromHash = '';

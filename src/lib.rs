@@ -9,11 +9,23 @@ pub mod backend;
 use dioxus::prelude::*;
 use routes::Route;
 
-/// Root App component rendering the Dioxus Router.
+/// Root App component rendering the Dioxus Router + PWA metadata.
 #[component]
 pub fn App() -> Element {
+    use_effect(move || {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = dioxus::document::eval(
+                "if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/static/service-worker.js').catch(() => {}); }",
+            );
+        }
+    });
+
     rsx! {
         document::Stylesheet { href: "/static/styles/index.css" }
+        document::Link { rel: "manifest", href: "/static/manifest.json" }
+        document::Link { rel: "apple-touch-icon", href: "/static/icons/apple-touch-icon.png" }
+        document::Meta { name: "theme-color", content: "#0a1f1c" }
         Router::<Route> {}
     }
 }
@@ -39,7 +51,11 @@ pub mod server {
     use crate::backend::ai_client::{parse_chat_turn, parse_text_to_events};
     use crate::backend::auth::auth_service::{is_local_dev, verify_jwt};
     use crate::backend::backup::{BackupConfig, BackupManager, BackupRunOutcome};
+    use crate::backend::checkin_push::{
+        dispatch_web_pushes, evaluate_checkin_reminders, ReminderPolicy, VapidConfig,
+    };
     use crate::backend::database::server_db::{ItineraryDb, LocalJsonDb, DEFAULT_TRIP_ID};
+    use crate::backend::github_sync::{push_encrypted_snapshot_to_github, GitHubSyncConfig};
     use crate::backend::inbox::{
         archive_processed_file, list_pending_files, read_confirmation_text,
     };
@@ -49,8 +65,10 @@ pub mod server {
     };
     use crate::backend::publish::publish_encrypted_snapshot;
     use crate::models::{
-        ChatRequest, ChatResponse, EventStatusUpdateRequest, InboxScanResponse, ItineraryEvent,
-        PendingDraftItem, PublishResponse, Trip, TripNotes,
+        ChatRequest, ChatResponse, CheckInAction, CheckInRequest, CheckInResponse, CheckInStatus,
+        CronCheckInSummary, EventStatus, EventStatusUpdateRequest, InboxScanResponse,
+        ItineraryEvent, PendingDraftItem, PublishResponse, PushSubscribeRequest,
+        PushSubscriptionRecord, PushSubscriptionRole, Trip, TripNotes,
     };
     use crate::App;
 
@@ -643,7 +661,12 @@ pub mod server {
         ) {
             Ok(mut res) => {
                 if do_push {
-                    match git_commit_and_push_docs().await {
+                    let push_result = if let Some(gh_cfg) = GitHubSyncConfig::from_env() {
+                        push_encrypted_snapshot_to_github(&gh_cfg, &output_path).await
+                    } else {
+                        git_commit_and_push_docs().await
+                    };
+                    match push_result {
                         Ok(msg) => {
                             res.pushed = true;
                             res.push_message = Some(msg);
@@ -651,7 +674,7 @@ pub mod server {
                         Err(e) => {
                             res.pushed = false;
                             res.push_message =
-                                Some(format!("Snapshot saved, but git push failed: {e}"));
+                                Some(format!("Snapshot saved, but remote publish failed: {e}"));
                         }
                     }
                 }
@@ -724,6 +747,315 @@ pub mod server {
         Ok("Committed and pushed to GitHub Pages.".to_owned())
     }
 
+    async fn vapid_key_handler() -> impl IntoResponse {
+        Json(VapidConfig::public_response())
+    }
+
+    async fn push_subscribe_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Json(req): Json<PushSubscribeRequest>,
+    ) -> axum::response::Response {
+        if req.role == PushSubscriptionRole::Admin {
+            if let Err(status) = authorize_admin(&headers) {
+                return status.into_response();
+            }
+        }
+        let endpoint = req.endpoint.trim();
+        if !endpoint.starts_with("https://") {
+            return (StatusCode::BAD_REQUEST, "Push endpoint must be https://").into_response();
+        }
+        let record = PushSubscriptionRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: req.role,
+            endpoint: endpoint.to_owned(),
+            p256dh: req.p256dh.trim().to_owned(),
+            auth: req.auth.trim().to_owned(),
+            label: req.label.trim().to_owned(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        match db.save_push_subscription(record.clone()).await {
+            Ok(()) => (StatusCode::OK, Json(record)).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to store push subscription: {e}"),
+            )
+                .into_response(),
+        }
+    }
+
+    async fn checkin_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Path(id): Path<String>,
+        Json(req): Json<CheckInRequest>,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let all_events = match db.get_events().await {
+            Ok(ev) => ev,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Database error: {e}"),
+                )
+                    .into_response();
+            }
+        };
+        let Some(mut ev) = all_events.iter().find(|e| e.id == id).cloned() else {
+            return (StatusCode::NOT_FOUND, "Event not found").into_response();
+        };
+
+        let trimmed_note = req.note.trim().to_owned();
+        let now = chrono::Utc::now();
+        ev.reminder_count = 0;
+        ev.last_reminded_at = Some(now);
+
+        match req.action {
+            CheckInAction::Arrived => {
+                ev.check_in_status = CheckInStatus::Arrived;
+                ev.check_in_eta = None;
+                ev.status = EventStatus::Scheduled;
+                ev.status_note = if trimmed_note.is_empty() {
+                    format!("Arrived / checked in ({})", now.format("%H:%M UTC"))
+                } else {
+                    trimmed_note.clone()
+                };
+            }
+            CheckInAction::Delayed => {
+                ev.check_in_status = CheckInStatus::Delayed;
+                ev.check_in_eta = req.new_eta;
+                ev.status = EventStatus::Scheduled;
+                ev.status_note = match (req.new_eta, trimmed_note.is_empty()) {
+                    (Some(eta), true) => {
+                        format!("Delayed — expected {}", eta.format("%b %d %H:%M UTC"))
+                    }
+                    (Some(eta), false) => {
+                        format!(
+                            "Delayed (ETA {}): {trimmed_note}",
+                            eta.format("%b %d %H:%M UTC")
+                        )
+                    }
+                    (None, true) => "Delayed — no expected time yet".to_owned(),
+                    (None, false) => format!("Delayed: {trimmed_note}"),
+                };
+            }
+            CheckInAction::Changed => {
+                ev.check_in_status = CheckInStatus::Changed;
+                ev.check_in_eta = req.new_eta;
+                ev.status_note = if trimmed_note.is_empty() {
+                    "Plans changed — updated on itinerary".to_owned()
+                } else {
+                    trimmed_note.clone()
+                };
+            }
+            CheckInAction::Canceled => {
+                ev.check_in_status = CheckInStatus::Canceled;
+                ev.check_in_eta = None;
+                ev.status = EventStatus::Canceled;
+                ev.status_note = if trimmed_note.is_empty() {
+                    "Canceled by traveler".to_owned()
+                } else {
+                    trimmed_note.clone()
+                };
+            }
+        }
+
+        if let Err(e) = db.save_event(ev.clone()).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to save check-in: {e}"),
+            )
+                .into_response();
+        }
+
+        // Optional AI adjustment when `action == Changed` and `send_to_ai == true`.
+        let mut ai_reply = None;
+        if req.action == CheckInAction::Changed && req.send_to_ai && !trimmed_note.is_empty() {
+            let refreshed = db.get_events().await.unwrap_or_default();
+            let trips = db.get_trips().await.unwrap_or_default();
+            let trip_name = trips
+                .iter()
+                .find(|t| t.id == ev.trip_id)
+                .map_or_else(|| "Upcoming Trip".to_owned(), |t| t.name.clone());
+            let prompt = format!(
+                "Update itinerary for existing event '{}' (id={}): {}",
+                ev.title, ev.id, trimmed_note
+            );
+            match parse_chat_turn(&prompt, &[], &[], &refreshed, &trip_name, &[], true, "ai").await
+            {
+                Ok(outcome) => {
+                    let report = apply_incoming_events_with_policy(
+                        &refreshed,
+                        outcome.items,
+                        &ev.trip_id,
+                        true,
+                    );
+                    for saved in &report.saved_events {
+                        let _ = db.save_event(saved.clone()).await;
+                    }
+                    ai_reply = Some(format!(
+                        "Gemini adjusted itinerary: {} added, {} updated, {} canceled.",
+                        report.added, report.updated, report.canceled
+                    ));
+                }
+                Err(e) => {
+                    ai_reply = Some(format!("Note saved, but Gemini adjustment failed: {e}"));
+                }
+            }
+        }
+
+        // Auto-republish encrypted snapshot when passphrase is set (and sync via GitHub API if configured).
+        let mut published = false;
+        let mut push_message = None;
+        if let Ok(passphrase) = std::env::var("ITINERARY_VIEWER_PASSPHRASE") {
+            if passphrase.trim().len() >= 6 {
+                let events_now = db.get_events().await.unwrap_or_default();
+                let trips_now = db.get_trips().await.unwrap_or_default();
+                let notes_now = db.get_notes().await.unwrap_or_default();
+                let traveler_name =
+                    std::env::var("ITINERARY_TRAVELER_NAME").unwrap_or_else(|_| "Zach".to_owned());
+                let output_path = PathBuf::from(
+                    std::env::var("ITINERARY_PUBLISH_PATH")
+                        .unwrap_or_else(|_| "docs/itinerary.enc.json".to_owned()),
+                );
+                if publish_encrypted_snapshot(
+                    &events_now,
+                    &trips_now,
+                    &notes_now,
+                    &output_path,
+                    passphrase.trim(),
+                    &traveler_name,
+                    None,
+                    None,
+                )
+                .is_ok()
+                {
+                    published = true;
+                    if let Some(gh_cfg) = GitHubSyncConfig::from_env() {
+                        match push_encrypted_snapshot_to_github(&gh_cfg, &output_path).await {
+                            Ok(m) => push_message = Some(m),
+                            Err(e) => push_message = Some(format!("GitHub sync failed: {e}")),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Notify subscribed family devices via Web Push.
+        let family_subs: Vec<PushSubscriptionRecord> = db
+            .get_push_subscriptions()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.role == PushSubscriptionRole::Family)
+            .collect();
+        let (family_notified, expired) =
+            dispatch_web_pushes(&family_subs, &format!("checkin:{:?}", req.action)).await;
+        for dead in expired {
+            let _ = db.remove_push_subscription(&dead).await;
+        }
+
+        (
+            StatusCode::OK,
+            Json(CheckInResponse {
+                event: ev,
+                family_notified,
+                ai_reply,
+                published,
+                push_message,
+            }),
+        )
+            .into_response()
+    }
+
+    fn authorize_cron(headers: &axum::http::HeaderMap) -> Result<(), StatusCode> {
+        let configured = std::env::var("CRON_SECRET")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let Some(secret) = configured else {
+            return if is_local_dev() {
+                Ok(())
+            } else {
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            };
+        };
+        let header_val = headers
+            .get("x-cron-secret")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .or_else(|| {
+                headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("Bearer "))
+                    .map(str::trim)
+            });
+        match header_val {
+            Some(v) if v == secret => Ok(()),
+            _ => Err(StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    async fn cron_checkins_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_cron(&headers) {
+            return status.into_response();
+        }
+        let now = chrono::Utc::now();
+        let events = match db.get_events().await {
+            Ok(ev) => ev,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Database error: {e}"),
+                )
+                    .into_response();
+            }
+        };
+
+        let eval = evaluate_checkin_reminders(&events, now, ReminderPolicy::default());
+        let mut admin_pings_sent = 0usize;
+
+        if !eval.due.is_empty() {
+            let admin_subs: Vec<PushSubscriptionRecord> = db
+                .get_push_subscriptions()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.role == PushSubscriptionRole::Admin)
+                .collect();
+
+            for due in &eval.due {
+                let (sent, expired) = dispatch_web_pushes(&admin_subs, &due.prompt).await;
+                admin_pings_sent += sent;
+                for dead in expired {
+                    let _ = db.remove_push_subscription(&dead).await;
+                }
+                if let Some(mut ev) = events.iter().find(|e| e.id == due.event_id).cloned() {
+                    ev.last_reminded_at = Some(now);
+                    ev.reminder_count = ev.reminder_count.saturating_add(1);
+                    let _ = db.save_event(ev).await;
+                }
+            }
+        }
+
+        (
+            StatusCode::OK,
+            Json(CronCheckInSummary {
+                checked_events: eval.checked_events,
+                due_reminders: eval.due.len(),
+                admin_pings_sent,
+                snoozed_max_reached: eval.snoozed_max_reached,
+            }),
+        )
+            .into_response()
+    }
+
     async fn backup_status_handler(
         axum::Extension(backup): axum::Extension<Arc<BackupManager>>,
         headers: axum::http::HeaderMap,
@@ -794,6 +1126,10 @@ pub mod server {
             .route("/api/inbox/scan", post(scan_inbox_handler))
             .route("/api/publish", post(publish_handler))
             .route("/api/publish/push", post(publish_and_push_handler))
+            .route("/api/push/vapid-key", get(vapid_key_handler))
+            .route("/api/push/subscribe", post(push_subscribe_handler))
+            .route("/api/checkin/{id}", post(checkin_handler))
+            .route("/api/cron/checkins", post(cron_checkins_handler))
             .route("/api/backup/status", get(backup_status_handler))
             .route("/api/backup/now", post(backup_now_handler))
             .route(

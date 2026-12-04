@@ -1,8 +1,10 @@
-const CACHE_NAME = 'itinerary-cache-v2';
+const CACHE_NAME = 'itinerary-cache-v3';
 const ASSETS = [
   '/',
   '/static/styles/index.css',
-  '/static/manifest.json'
+  '/static/manifest.json',
+  '/static/icons/icon-192.png',
+  '/static/icons/icon-512.png'
 ];
 
 self.addEventListener('install', event => {
@@ -32,15 +34,13 @@ self.addEventListener('activate', event => {
 });
 
 self.addEventListener('fetch', event => {
-  // Pass-through for API requests
   if (event.request.url.includes('/api/')) {
     return;
   }
-  
+
   event.respondWith(
     caches.match(event.request).then(cachedResponse => {
       if (cachedResponse) {
-        // Fetch fresh in background and update cache
         fetch(event.request).then(networkResponse => {
           if (networkResponse.status === 200) {
             caches.open(CACHE_NAME).then(cache => cache.put(event.request, networkResponse));
@@ -49,6 +49,52 @@ self.addEventListener('fetch', event => {
         return cachedResponse;
       }
       return fetch(event.request);
+    })
+  );
+});
+
+self.addEventListener('push', event => {
+  let payload = {
+    title: 'Travel Check-In',
+    body: 'Have you arrived yet? Tap to update your itinerary status.',
+    url: '/admin#checkin',
+    tag: 'itinerary-checkin'
+  };
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      payload = Object.assign(payload, parsed);
+    } catch (_) {
+      const text = event.data.text();
+      if (text) payload.body = text;
+    }
+  }
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: '/static/icons/icon-192.png',
+      badge: '/static/icons/icon-192.png',
+      tag: payload.tag || 'itinerary-checkin',
+      renotify: true,
+      data: { url: payload.url || '/admin#checkin' }
+    })
+  );
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/admin#checkin';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
+      for (const client of clientList) {
+        if ('focus' in client) {
+          client.navigate(targetUrl).catch(() => {});
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
     })
   );
 });

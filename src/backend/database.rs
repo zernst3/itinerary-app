@@ -5,7 +5,9 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server_db {
-    use crate::models::{EventStatus, ItineraryEvent, Trip, WhitelistEmail};
+    use crate::models::{
+        EventStatus, ItineraryEvent, PushSubscriptionRecord, Trip, WhitelistEmail,
+    };
     use std::fs::File;
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
@@ -27,6 +29,9 @@ pub mod server_db {
         ) -> anyhow::Result<Option<ItineraryEvent>>;
         async fn get_trips(&self) -> anyhow::Result<Vec<Trip>>;
         async fn save_trip(&self, trip: Trip) -> anyhow::Result<()>;
+        async fn get_push_subscriptions(&self) -> anyhow::Result<Vec<PushSubscriptionRecord>>;
+        async fn save_push_subscription(&self, sub: PushSubscriptionRecord) -> anyhow::Result<()>;
+        async fn remove_push_subscription(&self, endpoint: &str) -> anyhow::Result<()>;
         async fn is_whitelisted(&self, email: &str) -> anyhow::Result<Option<String>>;
         async fn add_whitelist(&self, email: &str, role: &str) -> anyhow::Result<()>;
         async fn get_notes(&self) -> anyhow::Result<String>;
@@ -44,6 +49,8 @@ pub mod server_db {
         whitelist: Vec<WhitelistEmail>,
         #[serde(default)]
         notes: String,
+        #[serde(default)]
+        push_subscriptions: Vec<PushSubscriptionRecord>,
     }
 
     pub struct LocalJsonDb {
@@ -59,6 +66,7 @@ pub mod server_db {
                 events: Vec::new(),
                 whitelist: Vec::new(),
                 notes: String::new(),
+                push_subscriptions: Vec::new(),
             };
 
             if file_path.exists() {
@@ -183,11 +191,16 @@ pub mod server_db {
             let Some(ev) = data.events.iter_mut().find(|e| e.id == id) else {
                 return Ok(None);
             };
+            let was_canceled = ev.status == EventStatus::Canceled;
             ev.status = status;
             if let Some(note) = status_note {
                 ev.status_note = note.trim().to_owned();
-            } else if status == EventStatus::Scheduled {
-                // Keep any custom note unless cleared explicitly; do nothing.
+            } else if was_canceled && status == EventStatus::Scheduled {
+                // Restoring a canceled event clears the old cancellation note & check-in state.
+                ev.status_note.clear();
+                if ev.check_in_status == crate::models::CheckInStatus::Canceled {
+                    ev.check_in_status = crate::models::CheckInStatus::Pending;
+                }
             }
             let updated = ev.clone();
             drop(data);
@@ -220,6 +233,33 @@ pub mod server_db {
             data.trips.push(trip);
             drop(data);
             self.save().await?;
+            Ok(())
+        }
+
+        async fn get_push_subscriptions(&self) -> anyhow::Result<Vec<PushSubscriptionRecord>> {
+            let data = self.state.read().await;
+            Ok(data.push_subscriptions.clone())
+        }
+
+        async fn save_push_subscription(&self, sub: PushSubscriptionRecord) -> anyhow::Result<()> {
+            let mut data = self.state.write().await;
+            data.push_subscriptions
+                .retain(|s| s.endpoint != sub.endpoint);
+            data.push_subscriptions.push(sub);
+            drop(data);
+            self.save().await?;
+            Ok(())
+        }
+
+        async fn remove_push_subscription(&self, endpoint: &str) -> anyhow::Result<()> {
+            let mut data = self.state.write().await;
+            let before = data.push_subscriptions.len();
+            data.push_subscriptions.retain(|s| s.endpoint != endpoint);
+            let changed = data.push_subscriptions.len() != before;
+            drop(data);
+            if changed {
+                self.save().await?;
+            }
             Ok(())
         }
 
@@ -316,6 +356,15 @@ pub mod server_db {
                 .unwrap();
             assert_eq!(updated.status, EventStatus::Canceled);
             assert_eq!(updated.status_note, "Rebooked next day");
+
+            // Restoring a canceled event clears the stale cancellation note.
+            let restored = db
+                .set_event_status("ev-legacy", EventStatus::Scheduled, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.status, EventStatus::Scheduled);
+            assert!(restored.status_note.is_empty());
 
             let _ = std::fs::remove_file(&tmp);
         }

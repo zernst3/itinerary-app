@@ -1,0 +1,19 @@
+name: Traveler Check-In Reminder Ping (15m)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/15 * * * *'
+
+jobs:
+  ping-checkins:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger /api/cron/checkins on Azure Container App
+        if: ${{ secrets.AZURE_APP_URL != '' && secrets.CRON_SECRET != '' }}
+        run: |
+          curl --fail --silent --show-error \
+            -X POST \
+            -H "X-Cron-Secret: ${{ secrets.CRON_SECRET }}" \
+            "${{ secrets.AZURE_APP_URL }}/api/cron/checkins"
+          echo ""

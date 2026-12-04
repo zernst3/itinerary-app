@@ -1,0 +1,9 @@
+target/
+.git/
+.env
+local_db.json
+local_db.corrupt-*.json
+docs/itinerary.enc.json
+backups/
+inbox/
+.DS_Store

@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod api;
 pub mod backup_panel;
+pub mod checkin_panel;
 pub mod login;
 pub mod timeline;
 pub mod trip_bar;
