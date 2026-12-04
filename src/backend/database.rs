@@ -1,14 +1,11 @@
 //! Local JSON persistence for `itinerary-app` (simple, zero cloud DB cost).
 //!
-//! Stores events and whitelist entries in a single human-readable JSON file
-//! (`local_db.json`, gitignored). When `local_db.json` does not yet exist,
-//! seeds anonymized demo events so the timeline works out of the box on first
-//! launch without leaking personal travel history into git.
+//! Stores events, trip notes, and whitelist entries in a single human-readable
+//! JSON file (`local_db.json`, gitignored). Starts cleanly empty on first run.
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server_db {
-    use crate::models::{EventType, ItineraryEvent, WhitelistEmail};
-    use chrono::{TimeZone, Utc};
+    use crate::models::{ItineraryEvent, WhitelistEmail};
     use std::fs::File;
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
@@ -60,25 +57,9 @@ pub mod server_db {
                         }
                     }
                 }
-            } else {
-                // Anonymized sample trip seeded only into local_db.json (gitignored).
-                initial_data.whitelist = vec![
-                    WhitelistEmail {
-                        email: "admin@example.com".to_owned(),
-                        role: "admin".to_owned(),
-                    },
-                    WhitelistEmail {
-                        email: "family@example.com".to_owned(),
-                        role: "viewer".to_owned(),
-                    },
-                ];
-
-                initial_data.events = demo_seed_events();
-
-                if let Ok(content) = serde_json::to_string_pretty(&initial_data) {
-                    if let Ok(mut file) = File::create(&file_path) {
-                        let _ = file.write_all(content.as_bytes());
-                    }
+            } else if let Ok(content) = serde_json::to_string_pretty(&initial_data) {
+                if let Ok(mut file) = File::create(&file_path) {
+                    let _ = file.write_all(content.as_bytes());
                 }
             }
 
@@ -100,42 +81,6 @@ pub mod server_db {
             file.write_all(content.as_bytes())?;
             Ok(())
         }
-    }
-
-    fn demo_seed_events() -> Vec<ItineraryEvent> {
-        vec![
-            ItineraryEvent {
-                id: "demo-flight-1".to_owned(),
-                title: "Outbound Flight (JFK -> LIS)".to_owned(),
-                start_time: Utc.with_ymd_and_hms(2026, 10, 10, 22, 30, 0).single(),
-                end_time: Utc.with_ymd_and_hms(2026, 10, 11, 5, 45, 0).single(),
-                timezone: "America/New_York".to_owned(),
-                location_name: "JFK Terminal 5".to_owned(),
-                address: "JFK Access Rd, Queens, NY 11430".to_owned(),
-                city: "New York, NY".to_owned(),
-                who: "Sample Air SA101".to_owned(),
-                booking_ref: "DEMO01".to_owned(),
-                details: "Sample demo flight. Delete or replace with your real confirmations."
-                    .to_owned(),
-                event_type: EventType::Flight,
-                source: "demo".to_owned(),
-            },
-            ItineraryEvent {
-                id: "demo-stay-1".to_owned(),
-                title: "Stay at Sample Guesthouse".to_owned(),
-                start_time: Utc.with_ymd_and_hms(2026, 10, 11, 14, 0, 0).single(),
-                end_time: Utc.with_ymd_and_hms(2026, 10, 15, 10, 0, 0).single(),
-                timezone: "Europe/Lisbon".to_owned(),
-                location_name: "Sample Guesthouse".to_owned(),
-                address: "Rua Exemplo 10, 1100-001 Lisboa".to_owned(),
-                city: "Lisbon, Portugal".to_owned(),
-                who: "Host: Demo Host".to_owned(),
-                booking_ref: "STAYDEMO".to_owned(),
-                details: "Check-in after 3:00 PM local time.".to_owned(),
-                event_type: EventType::Accommodation,
-                source: "demo".to_owned(),
-            },
-        ]
     }
 
     #[async_trait::async_trait]
