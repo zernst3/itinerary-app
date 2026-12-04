@@ -16,7 +16,9 @@
 pub mod ai_client {
     use crate::backend::merge::IncomingEvent;
     use crate::backend::scrub::strip_sensitive_travel_pii;
-    use crate::models::{EventType, ItineraryEvent};
+    use crate::models::{
+        ChatMessage, CheckInStatus, EventStatus, EventType, ItineraryEvent, PendingDraftItem, Trip,
+    };
     use chrono::{DateTime, Utc};
     use serde::{Deserialize, Serialize};
     use serde_json::json;
@@ -24,6 +26,40 @@ pub mod ai_client {
 
     const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
     pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
+
+    /// Explicit carrier / live-tracker domain allow-list so a prompt-injected
+    /// email can never plant phishing URLs into the family viewer.
+    const ALLOWED_TRACKING_DOMAINS: &[&str] = &[
+        "flightaware.com",
+        "flightradar24.com",
+        "flixbus.com",
+        "amtrak.com",
+        "portalpasazera.pl",
+        "intercity.pl",
+        "luxexpress.eu",
+        "oebb.at",
+        "sbb.ch",
+        "eurostar.com",
+        "bahn.de",
+        "trenitalia.com",
+        "italotreno.it",
+        "renfe.com",
+        "sncf-connect.com",
+        "cp.pt",
+        "ns.nl",
+        "nationalrail.co.uk",
+        "gobrightline.com",
+        "google.com",
+    ];
+
+    /// Structured outcome of a single Gemini extraction / clarification turn.
+    #[derive(Debug, Clone)]
+    pub struct AiParseOutcome {
+        /// `"high"`, `"medium"`, or `"low"`.
+        pub confidence: String,
+        pub questions: Vec<String>,
+        pub items: Vec<IncomingEvent>,
+    }
 
     #[derive(Debug, Serialize)]
     struct GeminiRequest {
@@ -36,6 +72,8 @@ pub mod ai_client {
 
     #[derive(Debug, Serialize)]
     struct RequestContent {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
         parts: Vec<RequestPart>,
     }
 
@@ -80,14 +118,32 @@ pub mod ai_client {
 
     #[derive(Debug, Deserialize)]
     struct ExtractedWrapper {
+        #[serde(default = "default_confidence")]
+        confidence: String,
+        #[serde(default)]
+        questions: Vec<String>,
         #[serde(default)]
         events: Vec<ExtractedEvent>,
     }
 
+    fn default_confidence() -> String {
+        "high".to_owned()
+    }
+
+    fn default_action() -> String {
+        "add".to_owned()
+    }
+
     #[derive(Debug, Deserialize)]
     struct ExtractedEvent {
+        #[serde(default = "default_action")]
+        action: String,
         #[serde(default)]
         updates_event_id: Option<String>,
+        #[serde(default)]
+        cancel_reason: String,
+        #[serde(default)]
+        status_note: String,
         #[serde(default)]
         title: String,
         #[serde(default)]
@@ -124,15 +180,38 @@ pub mod ai_client {
         json!({
             "type": "OBJECT",
             "properties": {
+                "confidence": {
+                    "type": "STRING",
+                    "enum": ["high", "medium", "low"],
+                    "description": "Use 'high' only when all extracted actions, dates, and target trip are clear and unambiguous. Use 'medium' or 'low' if dates appear to belong to a different trip, if it is unclear which existing event to update/cancel, or if critical details are ambiguous."
+                },
+                "questions": {
+                    "type": "ARRAY",
+                    "items": { "type": "STRING" },
+                    "description": "Concise, plain-language clarifying questions for the traveler when confidence is 'medium' or 'low'. Empty array when confidence is 'high'."
+                },
                 "events": {
                     "type": "ARRAY",
                     "items": {
                         "type": "OBJECT",
                         "properties": {
+                            "action": {
+                                "type": "STRING",
+                                "enum": ["add", "update", "cancel"],
+                                "description": "'add' for a new event, 'update' to fill blanks or revise an existing event (set updates_event_id), 'cancel' ONLY when an existing booking is explicitly canceled (soft-cancel, never delete)."
+                            },
                             "updates_event_id": {
                                 "type": "STRING",
                                 "nullable": true,
-                                "description": "If this message updates or fills in missing details for an EXISTING event listed in the prompt, put that event's exact id here; otherwise null."
+                                "description": "If this message updates, fills in missing details for, or cancels an EXISTING event listed in the prompt, put that event's exact id here; otherwise null."
+                            },
+                            "cancel_reason": {
+                                "type": "STRING",
+                                "description": "Short reason if action is 'cancel' (e.g. 'Flight rebooked', 'Bus canceled due to strike'). Empty string otherwise."
+                            },
+                            "status_note": {
+                                "type": "STRING",
+                                "description": "Optional short live status note for family (e.g. 'Delayed ~45 min', 'Gate changed to B12'). Empty string for normal confirmations."
                             },
                             "title": {
                                 "type": "STRING",
@@ -190,24 +269,38 @@ pub mod ai_client {
                             },
                             "tracking_url": {
                                 "type": "STRING",
-                                "description": "For transportation only: exact https:// live-tracking URL found inside the confirmation email, OR the carrier's well-known official live-tracking page (e.g. 'https://www.flightaware.com/live/flight/UA104', 'https://www.flixbus.com/track', 'https://portalpasazera.pl/'). Leave empty string if unsure — never invent a broken URL."
+                                "description": "For transportation only: exact https:// live-tracking URL on a known carrier/tracker domain (flightaware.com, flightradar24.com, flixbus.com, amtrak.com, portalpasazera.pl, intercity.pl, luxexpress.eu, oebb.at, sbb.ch, eurostar.com, bahn.de, trenitalia.com, italotreno.it, renfe.com, sncf-connect.com, cp.pt, ns.nl, nationalrail.co.uk, gobrightline.com). Leave empty string if unsure."
                             },
                             "details": {
                                 "type": "STRING",
                                 "description": "Useful extra details: check-in/out instructions, lockbox code, terminal/gate, seat, baggage, WiFi, cancellation notes, etc."
                             }
                         },
-                        "required": ["title", "event_type"]
+                        "required": ["action", "title", "event_type"]
                     }
                 }
             },
-            "required": ["events"]
+            "required": ["confidence", "questions", "events"]
         })
     }
 
-    fn build_system_prompt(existing: &[ItineraryEvent], reference_year: i32) -> String {
+    fn build_system_prompt(
+        trip_events: &[ItineraryEvent],
+        selected_trip_name: &str,
+        other_trips: &[Trip],
+        allow_edit_cancel: bool,
+        reference_year: i32,
+    ) -> String {
+        let edit_cancel_policy = if allow_edit_cancel {
+            "ENABLED — you may propose action='update' with revised times/details or action='cancel' (soft-cancel with cancel_reason; never delete)."
+        } else {
+            "DISABLED — prefer action='add' or filling blank fields only. If the message clearly asks to cancel or change an existing event's time/location, still emit the accurate action='cancel'/'update' and set confidence='medium' with a short confirmation question."
+        };
+
         let mut prompt = format!(
             "You are an expert personal travel itinerary extractor.\n\
+             Currently selected trip: {selected_trip_name}\n\
+             Edit/Cancel permission: {edit_cancel_policy}\n\n\
              Parse unstructured travel emails, booking confirmations, follow-up host messages, \
              or quick notes into structured travel events capturing WHO, WHAT, WHERE, and WHEN.\n\n\
              Rules:\n\
@@ -216,19 +309,26 @@ pub mod ai_client {
              3. Experiences: use 'experience' for tours/museums/tickets/concerts, 'activity' for everything else.\n\
              4. Timezones & UTC: convert all local event times to accurate ISO-8601 UTC ('...Z'), accounting for DST on the event date. Set 'timezone' to the DEPARTURE/START IANA timezone (e.g. 'America/New_York' for a JFK flight departure) and set 'end_timezone' to the ARRIVAL/END IANA timezone whenever the trip crosses timezones (e.g. 'Europe/Rome' for an FCO landing). Never use the arrival timezone for the departure time! If the year is omitted, assume {reference_year} unless context indicates otherwise.\n\
              5. Incomplete information: NEVER fail and NEVER invent missing details. If a date/time is missing or ambiguous, set start_time_iso/end_time_iso to null. If an address, host, or booking ref is absent, leave it as an empty string.\n\
-             6. Transportation tracking & provider vs companions: put external airlines/operators/hotels/hosts in 'provider', and ONLY personal travel companions/friends in 'who' (empty if solo). For flights, trains, buses, and ferries, put the flight/train/bus number in 'tracking_number' (e.g. 'DL 412', 'FlixBus 042', 'PKP IC 1300'), and any live-tracking https:// URL from the email (or the carrier's official live tracker if known with high confidence) in 'tracking_url'. Leave 'tracking_url' empty if unsure.\n\
-             7. Follow-up updates: check the EXISTING EVENTS list below. If the new message provides additional details (such as a street address, lockbox code, seat, updated time, or host contact) for an existing event, set 'updates_event_id' to that event's exact id.\n"
+             6. Transportation tracking & provider vs companions: put external airlines/operators/hotels/hosts in 'provider', and ONLY personal travel companions/friends in 'who' (empty if solo). For flights, trains, buses, and ferries, put the flight/train/bus number in 'tracking_number' and only use official carrier live-tracking https:// URLs.\n\
+             7. Follow-up updates & cancellations: check the EXISTING EVENTS IN THIS TRIP list below. If the message updates an existing event, set action='update' and updates_event_id to that event's exact id. If it cancels an existing event, set action='cancel', updates_event_id, and cancel_reason.\n\
+             8. Cross-trip check & confidence: compare dates against OTHER TRIPS listed below. If the pasted booking clearly belongs to a different trip, or if anything is genuinely ambiguous, set confidence to 'low' or 'medium' and ask 1-2 brief clarifying questions in 'questions'.\n"
         );
 
-        if !existing.is_empty() {
-            prompt.push_str("\n=== EXISTING EVENTS (for matching follow-up updates) ===\n");
-            for ev in existing {
+        if !trip_events.is_empty() {
+            prompt.push_str("\n=== EXISTING EVENTS IN THIS TRIP ===\n");
+            for ev in trip_events {
                 let start = ev
                     .start_time
                     .map_or_else(|| "UNDATED".to_owned(), |dt| dt.to_rfc3339());
+                let status_str = if ev.status == EventStatus::Canceled {
+                    "canceled"
+                } else {
+                    "scheduled"
+                };
                 prompt.push_str(&format!(
-                    "- id={} | title={} | type={} | start={} | loc={} | ref={} | address_missing={}\n",
+                    "- id={} | status={} | title={} | type={} | start={} | loc={} | ref={} | address_missing={}\n",
                     ev.id,
+                    status_str,
                     ev.title,
                     ev.event_type,
                     start,
@@ -239,15 +339,33 @@ pub mod ai_client {
             }
         }
 
+        if !other_trips.is_empty() {
+            prompt.push_str("\n=== OTHER TRIPS (flag if dates match one of these instead) ===\n");
+            for t in other_trips {
+                prompt.push_str(&format!(
+                    "- {} ({} to {})\n",
+                    t.name,
+                    if t.start_date.is_empty() {
+                        "?"
+                    } else {
+                        t.start_date.as_str()
+                    },
+                    if t.end_date.is_empty() {
+                        "?"
+                    } else {
+                        t.end_date.as_str()
+                    },
+                ));
+            }
+        }
+
         prompt
     }
 
     /// Pure response parser so real Gemini JSON (including thinking-model
-    /// `thought: true` parts and incomplete/null fields) is unit-tested cleanly.
-    pub fn parse_gemini_response(
-        raw_body: &str,
-        source: &str,
-    ) -> anyhow::Result<Vec<IncomingEvent>> {
+    /// `thought: true` parts, confidence/questions, and incomplete/null fields)
+    /// is unit-tested cleanly.
+    pub fn parse_gemini_response(raw_body: &str, source: &str) -> anyhow::Result<AiParseOutcome> {
         let envelope: GeminiResponse = serde_json::from_str(raw_body)
             .map_err(|e| anyhow::anyhow!("Gemini response envelope decode failed: {e}"))?;
         let candidate = envelope
@@ -272,7 +390,7 @@ pub mod ai_client {
         parse_extracted_json(&text, source)
     }
 
-    pub fn parse_extracted_json(content: &str, source: &str) -> anyhow::Result<Vec<IncomingEvent>> {
+    pub fn parse_extracted_json(content: &str, source: &str) -> anyhow::Result<AiParseOutcome> {
         let trimmed = content.trim();
         let clean = if trimmed.starts_with("```") {
             let lines: Vec<&str> = trimmed.lines().collect();
@@ -287,16 +405,27 @@ pub mod ai_client {
             trimmed.to_owned()
         };
 
-        let raw_events: Vec<ExtractedEvent> =
+        let (confidence, questions, raw_events): (String, Vec<String>, Vec<ExtractedEvent>) =
             if let Ok(wrapped) = serde_json::from_str::<ExtractedWrapper>(&clean) {
-                wrapped.events
+                (wrapped.confidence, wrapped.questions, wrapped.events)
             } else if let Ok(arr) = serde_json::from_str::<Vec<ExtractedEvent>>(&clean) {
-                arr
+                ("high".to_owned(), Vec::new(), arr)
             } else {
                 return Err(anyhow::anyhow!(
                     "Failed to parse AI response into event list: {clean}"
                 ));
             };
+
+        let norm_confidence = match confidence.trim().to_ascii_lowercase().as_str() {
+            "low" => "low".to_owned(),
+            "medium" => "medium".to_owned(),
+            _ => "high".to_owned(),
+        };
+        let clean_questions: Vec<String> = questions
+            .into_iter()
+            .map(|q| q.trim().to_owned())
+            .filter(|q| !q.is_empty())
+            .collect();
 
         let mut parsed = Vec::with_capacity(raw_events.len());
         for raw in raw_events {
@@ -310,6 +439,7 @@ pub mod ai_client {
 
             let event = ItineraryEvent {
                 id: uuid::Uuid::new_v4().to_string(),
+                trip_id: String::new(),
                 title: raw.title.trim().to_owned(),
                 start_time,
                 end_time,
@@ -322,19 +452,31 @@ pub mod ai_client {
                 who: raw.who.trim().to_owned(),
                 booking_ref: raw.booking_ref.trim().to_owned(),
                 tracking_number: raw.tracking_number.trim().to_owned(),
-                tracking_url: sanitize_http_url(&raw.tracking_url),
+                tracking_url: sanitize_tracking_url(&raw.tracking_url),
                 details: raw.details.trim().to_owned(),
                 event_type: EventType::from_wire(&raw.event_type),
                 source: source.to_owned(),
+                status: EventStatus::Scheduled,
+                status_note: raw.status_note.trim().to_owned(),
+                check_in_status: CheckInStatus::Pending,
+                check_in_eta: None,
+                last_reminded_at: None,
+                reminder_count: 0,
             };
 
             parsed.push(IncomingEvent {
+                action: raw.action.trim().to_ascii_lowercase(),
                 updates_event_id,
+                cancel_reason: raw.cancel_reason.trim().to_owned(),
                 event,
             });
         }
 
-        Ok(parsed)
+        Ok(AiParseOutcome {
+            confidence: norm_confidence,
+            questions: clean_questions,
+            items: parsed,
+        })
     }
 
     fn parse_optional_iso(raw: Option<&str>) -> Option<DateTime<Utc>> {
@@ -353,28 +495,56 @@ pub mod ai_client {
         None
     }
 
-    fn sanitize_http_url(raw: &str) -> String {
+    /// Strict allow-list validator for live-tracking URLs. Rejects non-HTTPS,
+    /// embedded credentials (`user:pass@`), and any host outside the trusted
+    /// carrier/tracker allow-list so prompt-injected emails cannot plant phishing links.
+    #[must_use]
+    pub fn sanitize_tracking_url(raw: &str) -> String {
         let trimmed = raw.trim();
-        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-            trimmed.to_owned()
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let Ok(url) = reqwest::Url::parse(trimmed) else {
+            return String::new();
+        };
+        if url.scheme() != "https" {
+            return String::new();
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return String::new();
+        }
+        let Some(host) = url.host_str() else {
+            return String::new();
+        };
+        let host_lc = host.to_ascii_lowercase();
+        let allowed = ALLOWED_TRACKING_DOMAINS
+            .iter()
+            .any(|domain| host_lc == *domain || host_lc.ends_with(&format!(".{domain}")));
+        if allowed {
+            url.to_string()
         } else {
             String::new()
         }
     }
 
-    /// Parse raw email/chat text into structured itinerary events using Gemini
-    /// Developer API (or offline fixture mode when `AI_MODE=mock`).
-    pub async fn parse_text_to_events(
+    /// Multi-turn, trip-scoped Gemini extraction supporting clarification loops
+    /// and edit/cancel permission gating.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn parse_chat_turn(
         raw_text: &str,
-        existing: &[ItineraryEvent],
+        history: &[ChatMessage],
+        pending_drafts: &[PendingDraftItem],
+        trip_events: &[ItineraryEvent],
+        selected_trip_name: &str,
+        other_trips: &[Trip],
+        allow_edit_cancel: bool,
         source: &str,
-    ) -> anyhow::Result<Vec<IncomingEvent>> {
-        // Mechanical PII & credential scrub BEFORE any text reaches Gemini or mock parser.
+    ) -> anyhow::Result<AiParseOutcome> {
         let scrubbed_text = strip_sensitive_travel_pii(raw_text);
 
         if std::env::var("AI_MODE").as_deref() == Ok("mock") {
             tracing::warn!("AI_MODE=mock — returning deterministic local mock extraction");
-            return Ok(mock_extract(&scrubbed_text, source));
+            return Ok(mock_extract(&scrubbed_text, trip_events, source));
         }
 
         let api_key = std::env::var("GEMINI_API_KEY")
@@ -394,19 +564,62 @@ pub mod ai_client {
             .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_owned());
 
         let reference_year = chrono::Datelike::year(&Utc::now());
-        let system_prompt = build_system_prompt(existing, reference_year);
+        let system_prompt = build_system_prompt(
+            trip_events,
+            selected_trip_name,
+            other_trips,
+            allow_edit_cancel,
+            reference_year,
+        );
+
+        let mut contents: Vec<RequestContent> = Vec::new();
+        // Include up to the last 6 chat turns for clarification continuity.
+        let recent_start = history.len().saturating_sub(6);
+        for msg in &history[recent_start..] {
+            let trimmed = msg.content.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let role = if msg.role == "user" { "user" } else { "model" };
+            contents.push(RequestContent {
+                role: Some(role.to_owned()),
+                parts: vec![RequestPart {
+                    text: strip_sensitive_travel_pii(trimmed),
+                }],
+            });
+        }
+
+        let mut user_turn = scrubbed_text;
+        if !pending_drafts.is_empty() {
+            if let Ok(drafts_json) = serde_json::to_string_pretty(pending_drafts) {
+                user_turn = format!(
+                    "User's clarification reply:\n{user_turn}\n\nPending draft items from previous turn (refine and return the complete updated events list):\n{drafts_json}"
+                );
+            }
+        }
+        // Avoid duplicating the final message if history already ended with the exact user message.
+        let last_was_same_user = history
+            .last()
+            .is_some_and(|m| m.role == "user" && m.content.trim() == raw_text.trim());
+        if last_was_same_user && !contents.is_empty() {
+            if let Some(last) = contents.last_mut() {
+                last.parts = vec![RequestPart { text: user_turn }];
+            }
+        } else {
+            contents.push(RequestContent {
+                role: Some("user".to_owned()),
+                parts: vec![RequestPart { text: user_turn }],
+            });
+        }
 
         let body = GeminiRequest {
             system_instruction: RequestContent {
+                role: None,
                 parts: vec![RequestPart {
                     text: system_prompt,
                 }],
             },
-            contents: vec![RequestContent {
-                parts: vec![RequestPart {
-                    text: scrubbed_text,
-                }],
-            }],
+            contents,
             generation_config: GenerationConfig {
                 response_mime_type: "application/json".to_owned(),
                 response_schema: response_schema(),
@@ -442,6 +655,26 @@ pub mod ai_client {
         parse_gemini_response(&raw_body, source)
     }
 
+    /// Single-shot convenience wrapper used by inbox scans and inbound webhooks.
+    pub async fn parse_text_to_events(
+        raw_text: &str,
+        existing: &[ItineraryEvent],
+        source: &str,
+    ) -> anyhow::Result<Vec<IncomingEvent>> {
+        let outcome = parse_chat_turn(
+            raw_text,
+            &[],
+            &[],
+            existing,
+            "Upcoming Trip",
+            &[],
+            false,
+            source,
+        )
+        .await?;
+        Ok(outcome.items)
+    }
+
     fn redact(msg: &str, secret: &str) -> String {
         if secret.is_empty() {
             msg.to_owned()
@@ -450,30 +683,103 @@ pub mod ai_client {
         }
     }
 
-    fn mock_extract(raw_text: &str, source: &str) -> Vec<IncomingEvent> {
-        let preview: String = raw_text.trim().chars().take(60).collect();
-        vec![IncomingEvent {
-            updates_event_id: None,
-            event: ItineraryEvent {
-                id: uuid::Uuid::new_v4().to_string(),
-                title: format!("Parsed note: {preview}"),
-                start_time: None,
-                end_time: None,
-                timezone: String::new(),
-                end_timezone: String::new(),
-                location_name: String::new(),
-                address: String::new(),
-                city: String::new(),
-                provider: String::new(),
-                who: String::new(),
-                booking_ref: String::new(),
-                tracking_number: String::new(),
-                tracking_url: String::new(),
-                details: raw_text.trim().to_owned(),
-                event_type: EventType::Activity,
-                source: source.to_owned(),
+    fn mock_extract(raw_text: &str, existing: &[ItineraryEvent], source: &str) -> AiParseOutcome {
+        let trimmed = raw_text.trim();
+        let preview: String = trimmed.chars().take(60).collect();
+
+        if let Some(rest) = trimmed.strip_prefix("CANCEL:") {
+            let target_title = rest.trim();
+            let matched = existing
+                .iter()
+                .find(|e| {
+                    e.title
+                        .to_ascii_lowercase()
+                        .contains(&target_title.to_ascii_lowercase())
+                })
+                .or_else(|| existing.first());
+            return AiParseOutcome {
+                confidence: "high".to_owned(),
+                questions: Vec::new(),
+                items: vec![IncomingEvent {
+                    action: "cancel".to_owned(),
+                    updates_event_id: matched.map(|e| e.id.clone()),
+                    cancel_reason: "Canceled via traveler update".to_owned(),
+                    event: ItineraryEvent {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        trip_id: String::new(),
+                        title: matched
+                            .map(|e| e.title.clone())
+                            .unwrap_or_else(|| target_title.to_owned()),
+                        start_time: None,
+                        end_time: None,
+                        timezone: String::new(),
+                        end_timezone: String::new(),
+                        location_name: String::new(),
+                        address: String::new(),
+                        city: String::new(),
+                        provider: String::new(),
+                        who: String::new(),
+                        booking_ref: String::new(),
+                        tracking_number: String::new(),
+                        tracking_url: String::new(),
+                        details: String::new(),
+                        event_type: EventType::Activity,
+                        source: source.to_owned(),
+                        status: EventStatus::Scheduled,
+                        status_note: "Canceled via traveler update".to_owned(),
+                        check_in_status: CheckInStatus::Pending,
+                        check_in_eta: None,
+                        last_reminded_at: None,
+                        reminder_count: 0,
+                    },
+                }],
+            };
+        }
+
+        let is_uncertain = trimmed.contains("UNCERTAIN") || trimmed.contains("??");
+        AiParseOutcome {
+            confidence: if is_uncertain {
+                "low".to_owned()
+            } else {
+                "high".to_owned()
             },
-        }]
+            questions: if is_uncertain {
+                vec!["Which date and timezone should this event use?".to_owned()]
+            } else {
+                Vec::new()
+            },
+            items: vec![IncomingEvent {
+                action: "add".to_owned(),
+                updates_event_id: None,
+                cancel_reason: String::new(),
+                event: ItineraryEvent {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    trip_id: String::new(),
+                    title: format!("Parsed note: {preview}"),
+                    start_time: None,
+                    end_time: None,
+                    timezone: String::new(),
+                    end_timezone: String::new(),
+                    location_name: String::new(),
+                    address: String::new(),
+                    city: String::new(),
+                    provider: String::new(),
+                    who: String::new(),
+                    booking_ref: String::new(),
+                    tracking_number: String::new(),
+                    tracking_url: String::new(),
+                    details: trimmed.to_owned(),
+                    event_type: EventType::Activity,
+                    source: source.to_owned(),
+                    status: EventStatus::Scheduled,
+                    status_note: String::new(),
+                    check_in_status: CheckInStatus::Pending,
+                    check_in_eta: None,
+                    last_reminded_at: None,
+                    reminder_count: 0,
+                },
+            }],
+        }
     }
 
     #[cfg(test)]
@@ -485,22 +791,29 @@ pub mod ai_client {
         #[test]
         fn parses_gemini_response_with_thought_part_and_missing_fields() {
             let inner = json!({
+                "confidence": "medium",
+                "questions": ["Is Sam's Apartment on Oct 12 or Oct 13?"],
                 "events": [
                     {
+                        "action": "add",
                         "updates_event_id": null,
                         "title": "Eurostar London -> Paris",
                         "event_type": "train",
                         "start_time_iso": "2026-10-12T08:31:00Z",
                         "end_time_iso": "2026-10-12T10:47:00Z",
                         "timezone": "Europe/London",
+                        "end_timezone": "Europe/Paris",
                         "location_name": "St Pancras International",
                         "address": "",
                         "city": "London, UK",
-                        "who": "Eurostar",
+                        "provider": "Eurostar",
+                        "who": "",
                         "booking_ref": "EUR42A",
+                        "tracking_url": "https://www.eurostar.com/us-en/travel-info/service-information",
                         "details": "Coach 7 Seat 21"
                     },
                     {
+                        "action": "add",
                         "updates_event_id": null,
                         "title": "Stay at Sam's Apartment",
                         "event_type": "accommodation",
@@ -532,16 +845,48 @@ pub mod ai_client {
             })
             .to_string();
 
-            let parsed = parse_gemini_response(&envelope, "ai").unwrap();
-            assert_eq!(parsed.len(), 2);
+            let outcome = parse_gemini_response(&envelope, "ai").unwrap();
+            assert_eq!(outcome.confidence, "medium");
+            assert_eq!(outcome.questions.len(), 1);
+            assert_eq!(outcome.items.len(), 2);
 
-            assert_eq!(parsed[0].event.event_type, EventType::Train);
-            assert!(parsed[0].event.start_time.is_some());
-            assert_eq!(parsed[0].event.booking_ref, "EUR42A");
+            assert_eq!(outcome.items[0].event.event_type, EventType::Train);
+            assert!(outcome.items[0].event.start_time.is_some());
+            assert_eq!(outcome.items[0].event.booking_ref, "EUR42A");
+            assert!(outcome.items[0]
+                .event
+                .tracking_url
+                .starts_with("https://www.eurostar.com/"));
 
             // Second event has no start_time — parses cleanly and gets flagged critical.
-            assert!(parsed[1].event.start_time.is_none());
-            assert!(parsed[1].event.missing_info().has_critical());
+            assert!(outcome.items[1].event.start_time.is_none());
+            assert!(outcome.items[1].event.missing_info().has_critical());
+        }
+
+        #[test]
+        fn sanitize_tracking_url_allows_trusted_carriers_and_blocks_phishing() {
+            // Trusted exact & subdomain HTTPS URLs pass.
+            assert_eq!(
+                sanitize_tracking_url("https://www.flightaware.com/live/flight/DL123"),
+                "https://www.flightaware.com/live/flight/DL123"
+            );
+            assert_eq!(
+                sanitize_tracking_url("https://flixbus.com/track"),
+                "https://flixbus.com/track"
+            );
+            assert_eq!(
+                sanitize_tracking_url("https://portalpasazera.pl/en"),
+                "https://portalpasazera.pl/en"
+            );
+
+            // Phishing lookalikes, non-HTTPS, credentials, and JS URLs are stripped.
+            assert!(sanitize_tracking_url("https://evil-flightaware.com/wire-money").is_empty());
+            assert!(sanitize_tracking_url("https://phish.example/flightaware.com").is_empty());
+            assert!(
+                sanitize_tracking_url("http://www.flightaware.com/live/flight/DL123").is_empty()
+            );
+            assert!(sanitize_tracking_url("https://flightaware.com@evil.example/pay").is_empty());
+            assert!(sanitize_tracking_url("javascript:alert(1)").is_empty());
         }
     }
 }

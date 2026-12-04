@@ -633,3 +633,88 @@ h2 {
   font-size: 0.86rem;
   margin-top: 0.15rem;
 }
+
+.trip-bar {
+  margin-bottom: 1.25rem;
+}
+
+.trip-bar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.trip-select-wrap {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.new-trip-form {
+  margin-top: 0.9rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border-color);
+}
+
+.checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.88rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.checkbox-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent-teal);
+}
+
+.draft-review-card {
+  margin-bottom: 0.85rem;
+}
+
+.draft-questions {
+  margin: 0.4rem 0 0.75rem 1.25rem;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.status-note-pill {
+  display: inline-block;
+  padding: 0.3rem 0.65rem;
+  border-radius: 6px;
+  background: var(--accent-amber-glow);
+  border: 1px solid var(--accent-amber);
+  color: #fcd34d;
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.badge-canceled {
+  background-color: hsla(14, 80%, 55%, 0.25);
+  color: #fca5a5;
+  border: 1px solid var(--accent-coral);
+}
+
+.trip-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 1.75rem 0 1rem;
+  color: var(--accent-teal);
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.trip-divider::before,
+.trip-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border-color);
+}

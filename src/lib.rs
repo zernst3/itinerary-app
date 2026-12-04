@@ -36,17 +36,21 @@ pub mod server {
     use dioxus::server::{render_handler, DioxusRouterExt, FullstackState, ServeConfig};
     use tower_http::services::ServeDir;
 
-    use crate::backend::ai_client::parse_text_to_events;
+    use crate::backend::ai_client::{parse_chat_turn, parse_text_to_events};
     use crate::backend::auth::auth_service::{is_local_dev, verify_jwt};
     use crate::backend::backup::{BackupConfig, BackupManager, BackupRunOutcome};
-    use crate::backend::database::server_db::{ItineraryDb, LocalJsonDb};
+    use crate::backend::database::server_db::{ItineraryDb, LocalJsonDb, DEFAULT_TRIP_ID};
     use crate::backend::inbox::{
         archive_processed_file, list_pending_files, read_confirmation_text,
     };
-    use crate::backend::merge::apply_incoming_events;
+    use crate::backend::merge::{
+        apply_incoming_events, apply_incoming_events_with_policy, detect_policy_conflicts,
+        IncomingEvent,
+    };
     use crate::backend::publish::publish_encrypted_snapshot;
     use crate::models::{
-        ChatRequest, ChatResponse, InboxScanResponse, ItineraryEvent, PublishResponse, TripNotes,
+        ChatRequest, ChatResponse, EventStatusUpdateRequest, InboxScanResponse, ItineraryEvent,
+        PendingDraftItem, PublishResponse, Trip, TripNotes,
     };
     use crate::App;
 
@@ -165,6 +169,65 @@ pub mod server {
         }
     }
 
+    async fn get_trips_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+    ) -> impl IntoResponse {
+        if let Err(status) = authorize_viewer(&headers) {
+            return status.into_response();
+        }
+        match db.get_trips().await {
+            Ok(trips) => (StatusCode::OK, Json(trips)).into_response(),
+            Err(e) => {
+                tracing::error!("Failed to get trips: {e:?}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
+            }
+        }
+    }
+
+    async fn upsert_trip_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Json(mut trip): Json<Trip>,
+    ) -> impl IntoResponse {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        if trip.name.trim().is_empty() {
+            return (StatusCode::BAD_REQUEST, "Trip name is required").into_response();
+        }
+        trip.name = trip.name.trim().to_owned();
+        if trip.id.trim().is_empty() {
+            trip.id = format!("trip-{}", uuid::Uuid::new_v4());
+        }
+        match db.save_trip(trip.clone()).await {
+            Ok(()) => (StatusCode::OK, Json(trip)).into_response(),
+            Err(e) => {
+                tracing::error!("Failed to save trip: {e:?}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
+            }
+        }
+    }
+
+    async fn set_event_status_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Path(id): Path<String>,
+        Json(req): Json<EventStatusUpdateRequest>,
+    ) -> impl IntoResponse {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        match db.set_event_status(&id, req.status, req.status_note).await {
+            Ok(Some(ev)) => (StatusCode::OK, Json(ev)).into_response(),
+            Ok(None) => (StatusCode::NOT_FOUND, "Event not found").into_response(),
+            Err(e) => {
+                tracing::error!("Failed to update event status: {e:?}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
+            }
+        }
+    }
+
     async fn delete_event_handler(
         State(db): State<Arc<dyn ItineraryDb>>,
         headers: axum::http::HeaderMap,
@@ -192,48 +255,164 @@ pub mod server {
             return status.into_response();
         }
 
-        let existing = db.get_events().await.unwrap_or_default();
-        match parse_text_to_events(&payload.message, &existing, "ai").await {
-            Ok(incoming) => {
-                let report = apply_incoming_events(&existing, incoming);
-                let mut saved_ok = true;
-                for event in &report.saved_events {
-                    if let Err(e) = db.save_event(event.clone()).await {
-                        tracing::error!("Failed to save event via chat: {e:?}");
-                        saved_ok = false;
-                    }
-                }
+        let all_events = db.get_events().await.unwrap_or_default();
+        let all_trips = db.get_trips().await.unwrap_or_default();
+        let trip_id = if payload.trip_id.trim().is_empty() || payload.trip_id == "__all__" {
+            all_trips
+                .first()
+                .map_or_else(|| DEFAULT_TRIP_ID.to_owned(), |t| t.id.clone())
+        } else {
+            payload.trip_id.trim().to_owned()
+        };
 
-                let mut reply = if !saved_ok {
-                    "Parsed the events, but encountered a database error saving some of them."
-                        .to_owned()
-                } else if report.added == 0 && report.updated == 0 {
-                    "I analyzed the text but couldn't find any travel events. Try pasting the booking confirmation or add it manually below.".to_owned()
-                } else {
-                    format!(
-                        "Done: {} new event(s) added, {} existing event(s) updated with new details.",
-                        report.added, report.updated
-                    )
-                };
-
-                if !report.flagged_critical.is_empty() {
-                    reply.push_str(&format!(
-                        " Needs your attention (fill in manually): {}.",
-                        report.flagged_critical.join("; ")
-                    ));
-                }
-
-                (
+        // Override button: commit held pending_drafts directly.
+        if payload.force_save {
+            let incoming: Vec<IncomingEvent> = payload
+                .pending_drafts
+                .into_iter()
+                .map(IncomingEvent::from_draft)
+                .collect();
+            if incoming.is_empty() {
+                return (
                     StatusCode::OK,
                     Json(ChatResponse {
-                        reply,
-                        parsed_events: Some(report.saved_events),
-                        added: report.added,
-                        updated: report.updated,
-                        flagged_critical: report.flagged_critical,
+                        reply: "No pending draft items to save.".to_owned(),
+                        parsed_events: None,
+                        added: 0,
+                        updated: 0,
+                        canceled: 0,
+                        flagged_critical: Vec::new(),
+                        confidence: "high".to_owned(),
+                        questions: Vec::new(),
+                        needs_clarification: false,
+                        pending_drafts: Vec::new(),
                     }),
                 )
-                    .into_response()
+                    .into_response();
+            }
+            if !payload.allow_edit_cancel {
+                let conflicts = detect_policy_conflicts(&all_events, &incoming);
+                if !conflicts.is_empty() {
+                    let drafts: Vec<PendingDraftItem> = incoming
+                        .into_iter()
+                        .map(IncomingEvent::into_draft)
+                        .collect();
+                    return (
+                        StatusCode::OK,
+                        Json(ChatResponse {
+                            reply: "Permission required before saving edits or cancellations. Check 'Allow AI to edit or cancel existing events', then click Save Anyway.".to_owned(),
+                            parsed_events: None,
+                            added: 0,
+                            updated: 0,
+                            canceled: 0,
+                            flagged_critical: Vec::new(),
+                            confidence: "medium".to_owned(),
+                            questions: conflicts,
+                            needs_clarification: true,
+                            pending_drafts: drafts,
+                        }),
+                    )
+                        .into_response();
+                }
+            }
+            return commit_incoming_items(
+                db,
+                &all_events,
+                incoming,
+                &trip_id,
+                payload.allow_edit_cancel,
+            )
+            .await;
+        }
+
+        let selected_trip_name = all_trips
+            .iter()
+            .find(|t| t.id == trip_id)
+            .map_or_else(|| "Upcoming Trip".to_owned(), |t| t.name.clone());
+        let other_trips: Vec<Trip> = all_trips
+            .iter()
+            .filter(|t| t.id != trip_id)
+            .cloned()
+            .collect();
+        let trip_events: Vec<ItineraryEvent> = all_events
+            .iter()
+            .filter(|e| e.trip_id == trip_id || e.trip_id.is_empty())
+            .cloned()
+            .collect();
+
+        match parse_chat_turn(
+            &payload.message,
+            &payload.history,
+            &payload.pending_drafts,
+            &trip_events,
+            &selected_trip_name,
+            &other_trips,
+            payload.allow_edit_cancel,
+            "ai",
+        )
+        .await
+        {
+            Ok(outcome) => {
+                let conflicts = if payload.allow_edit_cancel {
+                    Vec::new()
+                } else {
+                    detect_policy_conflicts(&trip_events, &outcome.items)
+                };
+                let needs_clarification = outcome.confidence != "high"
+                    || !outcome.questions.is_empty()
+                    || !conflicts.is_empty();
+
+                if needs_clarification {
+                    let mut all_questions = outcome.questions;
+                    all_questions.extend(conflicts);
+                    let drafts: Vec<PendingDraftItem> = outcome
+                        .items
+                        .into_iter()
+                        .map(|mut item| {
+                            if item.event.trip_id.trim().is_empty() {
+                                item.event.trip_id = trip_id.clone();
+                            }
+                            item.into_draft()
+                        })
+                        .collect();
+                    let reply = if all_questions.is_empty() {
+                        format!(
+                            "Confidence is {}. Review the proposed draft below, reply to clarify, or click Save Anyway (Override).",
+                            outcome.confidence
+                        )
+                    } else {
+                        format!(
+                            "Before saving ({} confidence): {}",
+                            outcome.confidence,
+                            all_questions.join(" | ")
+                        )
+                    };
+                    return (
+                        StatusCode::OK,
+                        Json(ChatResponse {
+                            reply,
+                            parsed_events: None,
+                            added: 0,
+                            updated: 0,
+                            canceled: 0,
+                            flagged_critical: Vec::new(),
+                            confidence: outcome.confidence,
+                            questions: all_questions,
+                            needs_clarification: true,
+                            pending_drafts: drafts,
+                        }),
+                    )
+                        .into_response();
+                }
+
+                commit_incoming_items(
+                    db,
+                    &all_events,
+                    outcome.items,
+                    &trip_id,
+                    payload.allow_edit_cancel,
+                )
+                .await
             }
             Err(e) => {
                 tracing::error!("AI extraction failed: {e:?}");
@@ -244,12 +423,77 @@ pub mod server {
                         parsed_events: None,
                         added: 0,
                         updated: 0,
+                        canceled: 0,
                         flagged_critical: Vec::new(),
+                        confidence: "low".to_owned(),
+                        questions: Vec::new(),
+                        needs_clarification: false,
+                        pending_drafts: Vec::new(),
                     }),
                 )
                     .into_response()
             }
         }
+    }
+
+    async fn commit_incoming_items(
+        db: Arc<dyn ItineraryDb>,
+        all_events: &[ItineraryEvent],
+        incoming: Vec<IncomingEvent>,
+        trip_id: &str,
+        allow_edit_cancel: bool,
+    ) -> axum::response::Response {
+        let report =
+            apply_incoming_events_with_policy(all_events, incoming, trip_id, allow_edit_cancel);
+        let mut saved_ok = true;
+        for event in &report.saved_events {
+            if let Err(e) = db.save_event(event.clone()).await {
+                tracing::error!("Failed to save event via chat: {e:?}");
+                saved_ok = false;
+            }
+        }
+
+        let mut reply = if !saved_ok {
+            "Parsed the events, but encountered a database error saving some of them.".to_owned()
+        } else if report.added == 0 && report.updated == 0 && report.canceled == 0 {
+            "I analyzed the text but couldn't find any travel events. Try pasting the booking confirmation or add it manually below.".to_owned()
+        } else {
+            let mut parts = Vec::new();
+            if report.added > 0 {
+                parts.push(format!("{} added", report.added));
+            }
+            if report.updated > 0 {
+                parts.push(format!("{} updated", report.updated));
+            }
+            if report.canceled > 0 {
+                parts.push(format!("{} marked canceled", report.canceled));
+            }
+            format!("Done: {}.", parts.join(", "))
+        };
+
+        if !report.flagged_critical.is_empty() {
+            reply.push_str(&format!(
+                " Needs your attention (fill in manually): {}.",
+                report.flagged_critical.join("; ")
+            ));
+        }
+
+        (
+            StatusCode::OK,
+            Json(ChatResponse {
+                reply,
+                parsed_events: Some(report.saved_events),
+                added: report.added,
+                updated: report.updated,
+                canceled: report.canceled,
+                flagged_critical: report.flagged_critical,
+                confidence: "high".to_owned(),
+                questions: Vec::new(),
+                needs_clarification: false,
+                pending_drafts: Vec::new(),
+            }),
+        )
+            .into_response()
     }
 
     async fn scan_inbox_handler(
@@ -384,10 +628,12 @@ pub mod server {
             }
         };
 
+        let trips = db.get_trips().await.unwrap_or_default();
         let notes = db.get_notes().await.unwrap_or_default();
         let local_file = db.local_file_path();
         match publish_encrypted_snapshot(
             &events,
+            &trips,
             &notes,
             &output_path,
             &passphrase,
@@ -523,6 +769,10 @@ pub mod server {
         Router::new()
             .route("/api/auth/mode", get(auth_mode_handler))
             .route(
+                "/api/trips",
+                get(get_trips_handler).post(upsert_trip_handler),
+            )
+            .route(
                 "/api/notes",
                 get(get_notes_handler).post(save_notes_handler),
             )
@@ -531,6 +781,7 @@ pub mod server {
                 get(get_events_handler).post(upsert_event_handler),
             )
             .route("/api/events/{id}", delete(delete_event_handler))
+            .route("/api/events/{id}/status", post(set_event_status_handler))
             .route(
                 "/api/auth/login",
                 post(crate::backend::handlers::login_handler),

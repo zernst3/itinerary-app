@@ -4,10 +4,14 @@ use dioxus::prelude::*;
 
 use crate::frontend::api;
 use crate::frontend::login::get_token;
-use crate::models::{ItineraryEvent, TripNotes};
+use crate::models::{EventStatus, ItineraryEvent, Trip, TripNotes};
 use crate::routes::Route;
 
 enum TimelineRow {
+    TripDivider {
+        key: String,
+        name: String,
+    },
     Event(Box<ItineraryEvent>),
     PlanningNote {
         key: String,
@@ -41,6 +45,7 @@ fn format_event_time_parts(dt: DateTime<Utc>, tz_name: &str) -> (String, Option<
 #[component]
 pub fn Timeline() -> Element {
     let mut events = use_signal(Vec::<ItineraryEvent>::new);
+    let mut trips = use_signal(Vec::<Trip>::new);
     let mut trip_notes = use_signal(String::new);
     let mut loading = use_signal(|| true);
     let mut error_msg = use_signal(|| Option::<String>::None);
@@ -56,6 +61,9 @@ pub fn Timeline() -> Element {
             Err(e) if e == "SSR skip" => {}
             Err(e) => error_msg.set(Some(e)),
         }
+        if let Ok(t) = api::get_json_authed::<Vec<Trip>>("/api/trips", tok.as_deref()).await {
+            trips.set(t);
+        }
         if let Ok(n) = api::get_json_authed::<TripNotes>("/api/notes", tok.as_deref()).await {
             trip_notes.set(n.notes);
         }
@@ -66,12 +74,30 @@ pub fn Timeline() -> Element {
 
     let current_time = *now.read();
     let all_events = events.read();
-    let dated_events: Vec<ItineraryEvent> = all_events
+    let all_trips = trips.read();
+    let scheduled_events: Vec<&ItineraryEvent> = all_events
+        .iter()
+        .filter(|e| e.status != EventStatus::Canceled)
+        .collect();
+    let dated_events: Vec<ItineraryEvent> = scheduled_events
         .iter()
         .filter(|e| e.start_time.is_some())
-        .cloned()
+        .map(|e| (*e).clone())
         .collect();
-    let undated_count = all_events.len().saturating_sub(dated_events.len());
+    let undated_count = scheduled_events.len().saturating_sub(dated_events.len());
+
+    let distinct_trip_ids: std::collections::HashSet<&str> = dated_events
+        .iter()
+        .map(|e| e.trip_id.as_str())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let show_trip_dividers = distinct_trip_ids.len() > 1;
+    let trip_name_for = |tid: &str| -> String {
+        all_trips
+            .iter()
+            .find(|t| t.id == tid)
+            .map_or_else(|| "Upcoming Trip".to_owned(), |t| t.name.clone())
+    };
 
     // Prefer the shortest/most specific active event when items overlap
     // (e.g., a flight or dinner occurring during a multi-day hotel stay).
@@ -92,7 +118,16 @@ pub fn Timeline() -> Element {
         .cloned();
 
     let mut timeline_rows = Vec::new();
+    let mut last_trip_id: Option<String> = None;
     for (i, current_event) in dated_events.iter().enumerate() {
+        if show_trip_dividers && last_trip_id.as_deref() != Some(current_event.trip_id.as_str()) {
+            let label = trip_name_for(&current_event.trip_id);
+            timeline_rows.push(TimelineRow::TripDivider {
+                key: format!("trip-div-{}-{}", current_event.trip_id, i),
+                name: label,
+            });
+            last_trip_id = Some(current_event.trip_id.clone());
+        }
         timeline_rows.push(TimelineRow::Event(Box::new(current_event.clone())));
 
         if let Some(next) = dated_events.get(i + 1) {
@@ -162,6 +197,9 @@ pub fn Timeline() -> Element {
                         div {
                             div { class: "eyebrow-teal", "RIGHT NOW" }
                             h2 { "{event.title}" }
+                            if !event.status_note.is_empty() {
+                                div { class: "status-note-pill", style: "margin: 0.4rem 0;", "{event.status_note}" }
+                            }
                             p { class: "muted-line", "At {event.display_place()}" }
                             if !event.provider.is_empty() {
                                 p { class: "muted-line", "Provider: {event.provider}" }
@@ -221,6 +259,13 @@ pub fn Timeline() -> Element {
                 div { class: "timeline",
                     for row in timeline_rows {
                         match row {
+                            TimelineRow::TripDivider { key, name } => {
+                                rsx! {
+                                    div { key: "{key}", class: "trip-divider",
+                                        span { "{name}" }
+                                    }
+                                }
+                            }
                             TimelineRow::Event(event) => {
                                 let is_active = event.is_active_at(current_time);
                                 let badge_class = event.event_type.badge_class();
@@ -257,6 +302,9 @@ pub fn Timeline() -> Element {
                                                 span { class: "{badge_class}", "{type_label}" }
                                             }
                                             div { class: "event-title", "{event.title}" }
+                                            if !event.status_note.is_empty() {
+                                                div { class: "status-note-pill", style: "margin-bottom: 0.5rem;", "{event.status_note}" }
+                                            }
                                             if let Some((end_p, end_y)) = end_parts {
                                                 div { class: "muted-line",
                                                     "Ends: {end_p}"

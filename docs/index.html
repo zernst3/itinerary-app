@@ -178,6 +178,35 @@
       margin-bottom: 1rem;
       font-size: 0.9rem;
     }
+    .status-note-pill {
+      display: inline-block;
+      padding: 0.3rem 0.65rem;
+      border-radius: 6px;
+      background: rgba(242, 169, 59, 0.16);
+      border: 1px solid var(--accent-amber);
+      color: #fcd34d;
+      font-size: 0.85rem;
+      font-weight: 700;
+      margin: 0.35rem 0 0.45rem;
+    }
+    .trip-divider {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      margin: 1.5rem 0 0.9rem;
+      color: var(--accent-teal);
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+    }
+    .trip-divider::before,
+    .trip-divider::after {
+      content: '';
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
     .hidden { display: none; }
     .gate-card { max-width: 420px; margin: 4rem auto; }
   </style>
@@ -399,6 +428,25 @@
       return `${name} is at ${placeText(ev)}`;
     }
 
+    const ALLOWED_TRACKING_DOMAINS = [
+      'flightaware.com', 'flightradar24.com', 'flixbus.com', 'amtrak.com',
+      'portalpasazera.pl', 'intercity.pl', 'luxexpress.eu', 'oebb.at',
+      'sbb.ch', 'eurostar.com', 'bahn.de', 'trenitalia.com', 'italotreno.it',
+      'renfe.com', 'sncf-connect.com', 'cp.pt', 'ns.nl', 'nationalrail.co.uk',
+      'gobrightline.com', 'google.com'
+    ];
+
+    function isAllowedTrackingUrl(raw) {
+      try {
+        const u = new URL(raw);
+        if (u.protocol !== 'https:' || u.username || u.password) return false;
+        const h = u.hostname.toLowerCase();
+        return ALLOWED_TRACKING_DOMAINS.some(d => h === d || h.endsWith('.' + d));
+      } catch (_) {
+        return false;
+      }
+    }
+
     function liveTrackerLink(ev) {
       if (!isTransport(ev)) return null;
       const t = (ev.event_type || '').toLowerCase();
@@ -407,8 +455,8 @@
       const combined = `${trackingNum} ${ev.provider || ''} ${ev.who || ''} ${ev.title || ''} ${ev.details || ''}`;
       const lower = combined.toLowerCase();
 
-      // 1. Prefer an explicit https:// tracking URL extracted from the confirmation email or Gemini.
-      if (/^https?:\/\//i.test(trackingUrl)) {
+      // 1. Prefer an explicit allow-listed https:// tracking URL extracted from the confirmation email.
+      if (trackingUrl && isAllowedTrackingUrl(trackingUrl)) {
         const label = trackingNum
           ? `Track ${trackingNum} Live ↗`
           : `Track ${transportLabel(ev)} Live ↗`;
@@ -483,6 +531,7 @@
             <span class="${b.cls}">${escapeHtml(b.label)}</span>
           </div>
           <div class="title">${escapeHtml(ev.title)}</div>
+          ${ev.status_note ? `<div class="status-note-pill">${escapeHtml(ev.status_note)}</div>` : ''}
           ${ev.end_time ? `<div class="muted" style="margin-bottom:0.35rem;">Ends: ${formatTimeHtml(ev.end_time, arrivalTimezone(ev))}</div>` : ''}
           <div class="meta-grid">
             <div><span class="meta-label">Where:</span>${escapeHtml(place)}</div>
@@ -505,7 +554,12 @@
       document.getElementById('updated-line').textContent =
         `Last updated: ${formatTime(decryptedPayload.updated_at, '')}`;
 
-      const events = (decryptedPayload.events || []).filter(e => e.start_time);
+      const events = (decryptedPayload.events || []).filter(
+        e => e.start_time && (e.status || 'scheduled') !== 'canceled'
+      );
+      const tripNameById = new Map(
+        (decryptedPayload.trips || []).map(t => [t.id, t.name || 'Upcoming Trip'])
+      );
       const activeMatches = events.filter(e => {
         const s = Date.parse(e.start_time);
         const end = e.end_time ? Date.parse(e.end_time) : (s + 7200000);
@@ -534,6 +588,7 @@
           <div class="card live">
             <div class="eyebrow"><span class="pulse"></span> Right Now</div>
             <div class="title">${escapeHtml(heroHeadline(name, active))}</div>
+            ${active.status_note ? `<div class="status-note-pill">${escapeHtml(active.status_note)}</div>` : ''}
             <div class="muted" style="margin-bottom:0.4rem;">${escapeHtml(active.title)}</div>
             <div class="meta-grid">
               ${active.provider ? `<div><span class="meta-label">Provider:</span>${escapeHtml(active.provider)}</div>` : ''}
@@ -625,10 +680,23 @@
       }
 
       const listEl = document.getElementById('timeline-list');
-      const cardsHtml = [
-        ...shownPast.map(e => renderEventCard(e, false, true)),
-        ...currentAndUpcoming.map(e => renderEventCard(e, active && active.id === e.id, false)),
+      const visibleItems = [
+        ...shownPast.map(e => ({ ev: e, isLive: false, isPast: true })),
+        ...currentAndUpcoming.map(e => ({ ev: e, isLive: Boolean(active && active.id === e.id), isPast: false })),
       ];
+      const distinctTrips = new Set(visibleItems.map(x => x.ev.trip_id || 'default-trip'));
+      const showTripBreaks = distinctTrips.size > 1;
+      const cardsHtml = [];
+      let prevTripId = null;
+      for (const item of visibleItems) {
+        const tid = item.ev.trip_id || 'default-trip';
+        if (showTripBreaks && tid !== prevTripId) {
+          const tripLabel = tripNameById.get(tid) || 'Upcoming Trip';
+          cardsHtml.push(`<div class="trip-divider"><span>${escapeHtml(tripLabel)}</span></div>`);
+          prevTripId = tid;
+        }
+        cardsHtml.push(renderEventCard(item.ev, item.isLive, item.isPast));
+      }
       listEl.innerHTML = cardsHtml.length
         ? cardsHtml.join('')
         : '<div class="card muted">No upcoming events match this filter.</div>';

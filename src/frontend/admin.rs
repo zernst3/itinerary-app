@@ -7,8 +7,10 @@ use serde::Deserialize;
 use crate::frontend::api;
 use crate::frontend::backup_panel::BackupPanel;
 use crate::frontend::login::{clear_auth, get_token};
+use crate::frontend::trip_bar::TripBar;
 use crate::models::{
-    ChatMessage, ChatResponse, EventType, InboxScanResponse, ItineraryEvent, PublishResponse,
+    ChatMessage, ChatRequest, ChatResponse, CheckInStatus, EventStatus, EventStatusUpdateRequest,
+    EventType, InboxScanResponse, ItineraryEvent, PendingDraftItem, PublishResponse, Trip,
     TripNotes,
 };
 use crate::routes::Route;
@@ -31,7 +33,9 @@ impl EventFilter {
     fn matches(self, ev: &ItineraryEvent) -> bool {
         match self {
             Self::All => true,
-            Self::NeedsAttention => ev.missing_info().has_critical(),
+            Self::NeedsAttention => {
+                ev.status != EventStatus::Canceled && ev.missing_info().has_critical()
+            }
             Self::Transport => matches!(
                 ev.event_type,
                 EventType::Flight | EventType::Train | EventType::Car | EventType::Transit
@@ -57,8 +61,11 @@ struct EventTableRow {
 
 impl EventTableRow {
     fn from_event(ev: ItineraryEvent) -> Self {
-        let missing = ev.missing_info();
-        let status_label = missing.summary();
+        let status_label = if ev.status == EventStatus::Canceled {
+            "Canceled".to_owned()
+        } else {
+            ev.missing_info().summary()
+        };
         let type_label = ev.event_type.label().to_owned();
         let when_label = ev
             .start_time
@@ -149,9 +156,15 @@ pub fn Admin() -> Element {
         }]
     });
     let mut events = use_signal(Vec::<ItineraryEvent>::new);
+    let mut trips = use_signal(Vec::<Trip>::new);
+    let mut selected_trip_id = use_signal(|| "default-trip".to_owned());
     let mut active_filter = use_signal(|| EventFilter::All);
     let mut loading_events = use_signal(|| false);
     let mut sending_chat = use_signal(|| false);
+    let mut allow_edit_cancel = use_signal(|| false);
+    let mut pending_drafts = use_signal(Vec::<PendingDraftItem>::new);
+    let mut pending_confidence = use_signal(String::new);
+    let mut pending_questions = use_signal(Vec::<String>::new);
     let mut scanning_inbox = use_signal(|| false);
     let mut publishing = use_signal(|| false);
     let mut error_msg = use_signal(|| Option::<String>::None);
@@ -162,6 +175,9 @@ pub fn Admin() -> Element {
     // Manual Add / Edit form state
     let mut show_form = use_signal(|| false);
     let mut edit_id = use_signal(String::new);
+    let mut form_trip_id = use_signal(|| "default-trip".to_owned());
+    let mut form_status = use_signal(|| EventStatus::Scheduled);
+    let mut form_status_note = use_signal(String::new);
     let mut form_title = use_signal(String::new);
     let mut form_type = use_signal(|| "accommodation".to_owned());
     let mut form_start = use_signal(String::new);
@@ -205,6 +221,19 @@ pub fn Admin() -> Element {
             Err(e) if e == "SSR skip" => {}
             Err(e) => error_msg.set(Some(e)),
         }
+        if let Ok(trip_list) = api::get_json_authed::<Vec<Trip>>("/api/trips", tok.as_deref()).await
+        {
+            let current_sel = selected_trip_id.read().clone();
+            if current_sel != "__all__"
+                && !trip_list.is_empty()
+                && !trip_list.iter().any(|t| t.id == current_sel)
+            {
+                if let Some(first) = trip_list.first() {
+                    selected_trip_id.set(first.id.clone());
+                }
+            }
+            trips.set(trip_list);
+        }
         if let Ok(n) = api::get_json_authed::<TripNotes>("/api/notes", tok.as_deref()).await {
             trip_notes.set(n.notes);
         }
@@ -215,6 +244,13 @@ pub fn Admin() -> Element {
 
     let mut load_event_into_form = move |ev: ItineraryEvent| {
         edit_id.set(ev.id);
+        form_trip_id.set(if ev.trip_id.is_empty() {
+            "default-trip".to_owned()
+        } else {
+            ev.trip_id
+        });
+        form_status.set(ev.status);
+        form_status_note.set(ev.status_note);
         form_title.set(ev.title);
         form_type.set(ev.event_type.to_string());
         form_start.set(format_utc_for_input(ev.start_time));
@@ -234,7 +270,19 @@ pub fn Admin() -> Element {
     };
 
     let mut reset_form = move || {
+        let cur_trip = selected_trip_id.read().clone();
+        let default_tid = if cur_trip == "__all__" {
+            trips
+                .read()
+                .first()
+                .map_or_else(|| "default-trip".to_owned(), |t| t.id.clone())
+        } else {
+            cur_trip
+        };
         edit_id.set(String::new());
+        form_trip_id.set(default_tid);
+        form_status.set(EventStatus::Scheduled);
+        form_status_note.set(String::new());
         form_title.set(String::new());
         form_type.set("accommodation".to_owned());
         form_start.set(String::new());
@@ -253,25 +301,30 @@ pub fn Admin() -> Element {
         show_form.set(true);
     };
 
-    let on_send_chat = move |()| async move {
+    let on_send_chat = move |force_save: bool| async move {
         let text = chat_input.read().trim().to_owned();
-        if text.is_empty() {
+        if !force_save && text.is_empty() {
             return;
         }
-        chat_input.set(String::new());
+        if !force_save {
+            chat_input.set(String::new());
+            chat_history.write().push(ChatMessage {
+                role: "user".to_owned(),
+                content: text.clone(),
+            });
+        }
         sending_chat.set(true);
         error_msg.set(None);
         status_msg.set(None);
 
-        chat_history.write().push(ChatMessage {
-            role: "user".to_owned(),
-            content: text.clone(),
-        });
-
-        let payload = serde_json::json!({
-            "message": text,
-            "history": chat_history.read().clone()
-        });
+        let payload = ChatRequest {
+            message: text,
+            history: chat_history.read().clone(),
+            trip_id: selected_trip_id.read().clone(),
+            allow_edit_cancel: *allow_edit_cancel.read(),
+            force_save,
+            pending_drafts: pending_drafts.read().clone(),
+        };
         let tok = get_token();
         match api::post_json::<_, ChatResponse>("/api/chat", tok.as_deref(), &payload).await {
             Ok(data) => {
@@ -279,7 +332,16 @@ pub fn Admin() -> Element {
                     role: "assistant".to_owned(),
                     content: data.reply,
                 });
-                fetch_admin_events().await;
+                if data.needs_clarification {
+                    pending_drafts.set(data.pending_drafts);
+                    pending_confidence.set(data.confidence);
+                    pending_questions.set(data.questions);
+                } else {
+                    pending_drafts.set(Vec::new());
+                    pending_confidence.set(String::new());
+                    pending_questions.set(Vec::new());
+                    fetch_admin_events().await;
+                }
             }
             Err(e) => error_msg.set(Some(e)),
         }
@@ -416,6 +478,7 @@ pub fn Admin() -> Element {
 
         let ev = ItineraryEvent {
             id: edit_id.read().trim().to_owned(),
+            trip_id: form_trip_id.read().trim().to_owned(),
             title,
             start_time,
             end_time,
@@ -432,6 +495,12 @@ pub fn Admin() -> Element {
             details: form_details.read().trim().to_owned(),
             event_type: EventType::from_wire(&form_type.read()),
             source: "manual".to_owned(),
+            status: *form_status.read(),
+            status_note: form_status_note.read().trim().to_owned(),
+            check_in_status: CheckInStatus::Pending,
+            check_in_eta: None,
+            last_reminded_at: None,
+            reminder_count: 0,
         };
 
         let tok = get_token();
@@ -476,18 +545,58 @@ pub fn Admin() -> Element {
         }
     };
 
+    let on_toggle_status = move |(id, next_status): (String, EventStatus)| async move {
+        error_msg.set(None);
+        status_msg.set(None);
+        let req = EventStatusUpdateRequest {
+            status: next_status,
+            status_note: None,
+        };
+        let tok = get_token();
+        match api::post_json::<_, ItineraryEvent>(
+            &format!("/api/events/{id}/status"),
+            tok.as_deref(),
+            &req,
+        )
+        .await
+        {
+            Ok(_) => {
+                let label = if next_status == EventStatus::Canceled {
+                    "Event marked Canceled (hidden from family view; click Restore anytime)."
+                } else {
+                    "Event restored to Scheduled."
+                };
+                status_msg.set(Some(label.to_owned()));
+                fetch_admin_events().await;
+            }
+            Err(e) => error_msg.set(Some(e)),
+        }
+    };
+
     let all_events = events.read().clone();
-    let critical_events: Vec<ItineraryEvent> = all_events
+    let all_trips = trips.read().clone();
+    let cur_trip_id = selected_trip_id.read().clone();
+    let scoped_events: Vec<ItineraryEvent> = if cur_trip_id == "__all__" {
+        all_events
+    } else {
+        all_events
+            .into_iter()
+            .filter(|e| e.trip_id == cur_trip_id || e.trip_id.is_empty())
+            .collect()
+    };
+    let critical_events: Vec<ItineraryEvent> = scoped_events
         .iter()
-        .filter(|e| e.missing_info().has_critical())
+        .filter(|e| e.status != EventStatus::Canceled && e.missing_info().has_critical())
         .cloned()
         .collect();
     let current_filter = *active_filter.read();
-    let filtered_events: Vec<ItineraryEvent> = all_events
+    let filtered_events: Vec<ItineraryEvent> = scoped_events
         .iter()
         .filter(|e| current_filter.matches(e))
         .cloned()
         .collect();
+    let current_pending = pending_drafts.read().clone();
+    let has_pending = !current_pending.is_empty() || !pending_questions.read().is_empty();
 
     rsx! {
         div { class: "container container-wide",
@@ -504,8 +613,19 @@ pub fn Admin() -> Element {
             }
 
             h1 { "Itinerary Admin Console" }
-            p { class: "muted-line", style: "margin-bottom: 1.25rem;",
+            p { class: "muted-line", style: "margin-bottom: 1rem;",
                 "Parse emails with Gemini, drop files into ./inbox/, add manual stays (friends' apartments, dinners), and publish an encrypted snapshot to GitHub Pages."
+            }
+
+            TripBar {
+                trips: all_trips.clone(),
+                selected_trip_id: cur_trip_id.clone(),
+                on_select: move |tid: String| selected_trip_id.set(tid),
+                on_created: move |created: Trip| {
+                    selected_trip_id.set(created.id.clone());
+                    status_msg.set(Some(format!("Created trip '{}'.", created.name)));
+                    spawn(fetch_admin_events());
+                },
             }
 
             // Action Bar
@@ -719,6 +839,26 @@ pub fn Admin() -> Element {
                                 oninput: move |e| form_tracking_url.set(e.value()),
                             }
                         }
+                        div { class: "input-group",
+                            label { class: "input-label", "Trip" }
+                            select {
+                                class: "input-field",
+                                value: "{form_trip_id}",
+                                onchange: move |e| form_trip_id.set(e.value()),
+                                for t in all_trips.iter() {
+                                    option { key: "form-trip-{t.id}", value: "{t.id}", "{t.name}" }
+                                }
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "Live Status Note (shown prominently in amber)" }
+                            input {
+                                class: "input-field",
+                                placeholder: "e.g. Delayed ~30 min — waiting on bus",
+                                value: "{form_status_note}",
+                                oninput: move |e| form_status_note.set(e.value()),
+                            }
+                        }
                     }
                     div { class: "input-group", style: "margin-top: 0.75rem;",
                         label { class: "input-label", "Notes / Details (check-in rules, lockbox, gate, seat)" }
@@ -747,7 +887,83 @@ pub fn Admin() -> Element {
 
             // Section 1: AI Parser Chat
             div { style: "margin-bottom: 2rem;",
-                h2 { style: "margin-bottom: 0.75rem;", "AI Email & Note Parser (Gemini)" }
+                div { class: "section-header", style: "margin-bottom: 0.5rem;",
+                    h2 { "AI Email & Note Parser (Gemini)" }
+                    label { class: "checkbox-row",
+                        input {
+                            r#type: "checkbox",
+                            checked: *allow_edit_cancel.read(),
+                            onchange: move |e| allow_edit_cancel.set(e.checked()),
+                        }
+                        span { "Allow AI to edit or cancel existing events" }
+                    }
+                }
+                if has_pending {
+                    div { class: "alert-box alert-warn draft-review-card",
+                        div { class: "section-header", style: "margin-bottom: 0.5rem;",
+                            strong { "Pending AI Draft — Review Before Saving" }
+                            if !pending_confidence.read().is_empty() {
+                                span { class: "status-badge activity",
+                                    "Confidence: {pending_confidence.read().to_uppercase()}"
+                                }
+                            }
+                        }
+                        if !pending_questions.read().is_empty() {
+                            ul { class: "draft-questions",
+                                for (qi, q) in pending_questions.read().iter().enumerate() {
+                                    li { key: "q-{qi}", "{q}" }
+                                }
+                            }
+                        }
+                        if !current_pending.is_empty() {
+                            div { class: "attention-list", style: "margin-bottom: 0.75rem;",
+                                for (di, draft) in current_pending.iter().enumerate() {
+                                    {
+                                        let act = draft.action.to_uppercase();
+                                        let title = if draft.event.title.is_empty() {
+                                            "Untitled event".to_owned()
+                                        } else {
+                                            draft.event.title.clone()
+                                        };
+                                        let when = draft
+                                            .event
+                                            .start_time
+                                            .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+                                            .unwrap_or_else(|| "Date TBD".to_owned());
+                                        rsx! {
+                                            div { key: "draft-{di}", class: "attention-row",
+                                                span {
+                                                    strong { "[{act}] {title}" }
+                                                    " · {when}"
+                                                    if !draft.cancel_reason.is_empty() {
+                                                        " — {draft.cancel_reason}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "action-bar", style: "margin-bottom: 0;",
+                            button {
+                                class: "btn btn-sm",
+                                disabled: *sending_chat.read() || current_pending.is_empty(),
+                                onclick: move |_| { spawn(on_send_chat(true)); },
+                                "Save Anyway (Override)"
+                            }
+                            button {
+                                class: "btn btn-secondary btn-sm",
+                                onclick: move |_| {
+                                    pending_drafts.set(Vec::new());
+                                    pending_confidence.set(String::new());
+                                    pending_questions.set(Vec::new());
+                                },
+                                "Discard Draft"
+                            }
+                        }
+                    }
+                }
                 div { class: "chat-container",
                     div { class: "chat-history",
                         for (idx, msg) in chat_history.read().iter().enumerate() {
@@ -766,15 +982,19 @@ pub fn Admin() -> Element {
                         textarea {
                             class: "chat-input",
                             rows: "2",
-                            placeholder: "Paste a booking confirmation, follow-up host message, or quick trip note...",
+                            placeholder: if has_pending {
+                                "Reply to clarify Gemini's question above..."
+                            } else {
+                                "Paste a booking confirmation, follow-up host message, or quick trip note..."
+                            },
                             value: "{chat_input}",
                             oninput: move |e| chat_input.set(e.value()),
                         }
                         button {
                             class: "btn",
-                            onclick: move |_| { spawn(on_send_chat(())); },
+                            onclick: move |_| { spawn(on_send_chat(false)); },
                             disabled: *sending_chat.read(),
-                            "Parse"
+                            if has_pending { "Send" } else { "Parse" }
                         }
                     }
                 }
@@ -852,6 +1072,9 @@ pub fn Admin() -> Element {
                                 key: "{table_key}",
                                 events: filtered_events,
                                 on_edit: move |ev: ItineraryEvent| load_event_into_form(ev),
+                                on_toggle_status: move |pair: (String, EventStatus)| {
+                                    spawn(on_toggle_status(pair));
+                                },
                                 on_delete: move |id: String| {
                                     spawn(on_delete_event(id));
                                 },
@@ -872,6 +1095,7 @@ pub fn Admin() -> Element {
 fn ChoraleEventsPanel(
     events: Vec<ItineraryEvent>,
     on_edit: EventHandler<ItineraryEvent>,
+    on_toggle_status: EventHandler<(String, EventStatus)>,
     on_delete: EventHandler<String>,
 ) -> Element {
     let rows: Vec<(RowId, EventTableRow)> = events
@@ -896,9 +1120,27 @@ fn ChoraleEventsPanel(
                     let ev = row.event.clone();
                     let ev_edit = ev.clone();
                     let ev_id = ev.id.clone();
+                    let ev_id_toggle = ev.id.clone();
+                    let is_canceled = ev.status == EventStatus::Canceled;
+                    let next_status = if is_canceled {
+                        EventStatus::Scheduled
+                    } else {
+                        EventStatus::Canceled
+                    };
                     let maps_url = ev.google_maps_url();
                     rsx! {
                         div { class: "detail-drawer",
+                            if is_canceled || !ev.status_note.is_empty() {
+                                div { class: "status-note-pill", style: "margin-bottom: 0.65rem;",
+                                    if is_canceled {
+                                        span { class: "status-badge badge-canceled", "CANCELED" }
+                                        " "
+                                    }
+                                    if !ev.status_note.is_empty() {
+                                        span { "{ev.status_note}" }
+                                    }
+                                }
+                            }
                             div { class: "detail-grid",
                                 if !ev.address.is_empty() {
                                     div {
@@ -967,6 +1209,11 @@ fn ChoraleEventsPanel(
                                     class: "btn btn-sm",
                                     onclick: move |_| on_edit.call(ev_edit.clone()),
                                     "Edit Details"
+                                }
+                                button {
+                                    class: "btn btn-secondary btn-sm",
+                                    onclick: move |_| on_toggle_status.call((ev_id_toggle.clone(), next_status)),
+                                    if is_canceled { "Restore Event" } else { "Cancel Event" }
                                 }
                                 button {
                                     class: "btn btn-secondary btn-sm btn-danger",

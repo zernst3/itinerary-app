@@ -5,18 +5,28 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server_db {
-    use crate::models::{ItineraryEvent, WhitelistEmail};
+    use crate::models::{EventStatus, ItineraryEvent, Trip, WhitelistEmail};
     use std::fs::File;
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
+    pub const DEFAULT_TRIP_ID: &str = "default-trip";
+
     #[async_trait::async_trait]
     pub trait ItineraryDb: Send + Sync {
         async fn get_events(&self) -> anyhow::Result<Vec<ItineraryEvent>>;
         async fn save_event(&self, event: ItineraryEvent) -> anyhow::Result<()>;
         async fn delete_event(&self, id: &str) -> anyhow::Result<()>;
+        async fn set_event_status(
+            &self,
+            id: &str,
+            status: EventStatus,
+            status_note: Option<String>,
+        ) -> anyhow::Result<Option<ItineraryEvent>>;
+        async fn get_trips(&self) -> anyhow::Result<Vec<Trip>>;
+        async fn save_trip(&self, trip: Trip) -> anyhow::Result<()>;
         async fn is_whitelisted(&self, email: &str) -> anyhow::Result<Option<String>>;
         async fn add_whitelist(&self, email: &str, role: &str) -> anyhow::Result<()>;
         async fn get_notes(&self) -> anyhow::Result<String>;
@@ -28,6 +38,8 @@ pub mod server_db {
 
     #[derive(serde::Serialize, serde::Deserialize)]
     struct LocalData {
+        #[serde(default)]
+        trips: Vec<Trip>,
         events: Vec<ItineraryEvent>,
         whitelist: Vec<WhitelistEmail>,
         #[serde(default)]
@@ -43,6 +55,7 @@ pub mod server_db {
         pub fn new(file_path: impl Into<PathBuf>) -> Self {
             let file_path = file_path.into();
             let mut initial_data = LocalData {
+                trips: Vec::new(),
                 events: Vec::new(),
                 whitelist: Vec::new(),
                 notes: String::new(),
@@ -74,6 +87,27 @@ pub mod server_db {
             } else if let Ok(content) = serde_json::to_string_pretty(&initial_data) {
                 if let Ok(mut file) = File::create(&file_path) {
                     let _ = file.write_all(content.as_bytes());
+                }
+            }
+
+            // Synthesize default trip and backfill blank trip_ids in memory without
+            // mutating an existing local_db.json on disk until an explicit write occurs.
+            if initial_data.trips.is_empty() {
+                initial_data.trips.push(Trip {
+                    id: DEFAULT_TRIP_ID.to_owned(),
+                    name: "Upcoming Trip".to_owned(),
+                    start_date: String::new(),
+                    end_date: String::new(),
+                    notes: initial_data.notes.clone(),
+                });
+            }
+            let fallback_trip_id = initial_data
+                .trips
+                .first()
+                .map_or_else(|| DEFAULT_TRIP_ID.to_owned(), |t| t.id.clone());
+            for ev in &mut initial_data.events {
+                if ev.trip_id.trim().is_empty() {
+                    ev.trip_id = fallback_trip_id.clone();
                 }
             }
 
@@ -114,8 +148,14 @@ pub mod server_db {
             Ok(events)
         }
 
-        async fn save_event(&self, event: ItineraryEvent) -> anyhow::Result<()> {
+        async fn save_event(&self, mut event: ItineraryEvent) -> anyhow::Result<()> {
             let mut data = self.state.write().await;
+            if event.trip_id.trim().is_empty() {
+                event.trip_id = data
+                    .trips
+                    .first()
+                    .map_or_else(|| DEFAULT_TRIP_ID.to_owned(), |t| t.id.clone());
+            }
             data.events.retain(|e| e.id != event.id);
             data.events.push(event);
             data.events
@@ -128,6 +168,56 @@ pub mod server_db {
         async fn delete_event(&self, id: &str) -> anyhow::Result<()> {
             let mut data = self.state.write().await;
             data.events.retain(|e| e.id != id);
+            drop(data);
+            self.save().await?;
+            Ok(())
+        }
+
+        async fn set_event_status(
+            &self,
+            id: &str,
+            status: EventStatus,
+            status_note: Option<String>,
+        ) -> anyhow::Result<Option<ItineraryEvent>> {
+            let mut data = self.state.write().await;
+            let Some(ev) = data.events.iter_mut().find(|e| e.id == id) else {
+                return Ok(None);
+            };
+            ev.status = status;
+            if let Some(note) = status_note {
+                ev.status_note = note.trim().to_owned();
+            } else if status == EventStatus::Scheduled {
+                // Keep any custom note unless cleared explicitly; do nothing.
+            }
+            let updated = ev.clone();
+            drop(data);
+            self.save().await?;
+            Ok(Some(updated))
+        }
+
+        async fn get_trips(&self) -> anyhow::Result<Vec<Trip>> {
+            let data = self.state.read().await;
+            let mut trips = data.trips.clone();
+            trips.sort_by(|a, b| {
+                (a.start_date.is_empty(), &a.start_date, &a.name).cmp(&(
+                    b.start_date.is_empty(),
+                    &b.start_date,
+                    &b.name,
+                ))
+            });
+            Ok(trips)
+        }
+
+        async fn save_trip(&self, mut trip: Trip) -> anyhow::Result<()> {
+            let mut data = self.state.write().await;
+            if trip.id.trim().is_empty() {
+                trip.id = format!("trip-{}", uuid::Uuid::new_v4());
+            }
+            if trip.id == DEFAULT_TRIP_ID {
+                data.notes = trip.notes.clone();
+            }
+            data.trips.retain(|t| t.id != trip.id);
+            data.trips.push(trip);
             drop(data);
             self.save().await?;
             Ok(())
@@ -163,7 +253,10 @@ pub mod server_db {
 
         async fn save_notes(&self, notes: String) -> anyhow::Result<()> {
             let mut data = self.state.write().await;
-            data.notes = notes;
+            data.notes = notes.clone();
+            if let Some(def) = data.trips.iter_mut().find(|t| t.id == DEFAULT_TRIP_ID) {
+                def.notes = notes;
+            }
             drop(data);
             self.save().await?;
             Ok(())
@@ -171,6 +264,60 @@ pub mod server_db {
 
         fn local_file_path(&self) -> Option<PathBuf> {
             Some(self.file_path.clone())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+        use super::*;
+
+        #[tokio::test]
+        async fn legacy_db_synthesizes_default_trip_in_memory_without_rewriting_disk() {
+            let tmp = std::env::temp_dir()
+                .join(format!("itinerary_legacy_db_{}.json", uuid::Uuid::new_v4()));
+            let legacy_json = r#"{
+  "events": [
+    {
+      "id": "ev-legacy",
+      "title": "Flight JFK -> FCO",
+      "event_type": "flight",
+      "source": "ai"
+    }
+  ],
+  "whitelist": [],
+  "notes": "Call WhatsApp"
+}"#;
+            std::fs::write(&tmp, legacy_json).unwrap();
+
+            let db = LocalJsonDb::new(&tmp);
+            // File on disk must remain untouched until an explicit write occurs.
+            assert_eq!(std::fs::read_to_string(&tmp).unwrap(), legacy_json);
+
+            let trips = db.get_trips().await.unwrap();
+            assert_eq!(trips.len(), 1);
+            assert_eq!(trips[0].id, DEFAULT_TRIP_ID);
+            assert_eq!(trips[0].notes, "Call WhatsApp");
+
+            let events = db.get_events().await.unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].trip_id, DEFAULT_TRIP_ID);
+
+            // Soft-cancel persists status and status_note cleanly.
+            let updated = db
+                .set_event_status(
+                    "ev-legacy",
+                    EventStatus::Canceled,
+                    Some("Rebooked next day".to_owned()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(updated.status, EventStatus::Canceled);
+            assert_eq!(updated.status_note, "Rebooked next day");
+
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }

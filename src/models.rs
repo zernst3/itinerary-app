@@ -85,6 +85,40 @@ impl std::fmt::Display for EventType {
     }
 }
 
+/// Lifecycle status of an itinerary event (soft-cancel only — AI never hard-deletes).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EventStatus {
+    #[default]
+    Scheduled,
+    Canceled,
+}
+
+/// Live traveler check-in status (updated via 1-tap check-in buttons on mobile).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckInStatus {
+    #[default]
+    Pending,
+    Arrived,
+    Delayed,
+    Changed,
+    Canceled,
+}
+
+/// Overarching trip container scoping AI context and dividing the family timeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Trip {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub start_date: String,
+    #[serde(default)]
+    pub end_date: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
 /// A single travel itinerary event carrying full Who / What / Where / When
 /// details. Critical fields (`start_time`, `title`, location) may arrive
 /// empty from incomplete emails; [`ItineraryEvent::missing_info`] flags them
@@ -92,6 +126,9 @@ impl std::fmt::Display for EventType {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ItineraryEvent {
     pub id: String,
+    /// Owning trip id (defaults to `"default-trip"` for pre-multi-trip data).
+    #[serde(default)]
+    pub trip_id: String,
     pub title: String,
     #[serde(default)]
     pub start_time: Option<DateTime<Utc>>,
@@ -135,6 +172,24 @@ pub struct ItineraryEvent {
     /// Origin of this entry (`"ai"`, `"manual"`, `"inbox"`, `"demo"`).
     #[serde(default = "default_source")]
     pub source: String,
+    /// Soft-cancel status (`scheduled` | `canceled`). AI never hard-deletes events.
+    #[serde(default)]
+    pub status: EventStatus,
+    /// Optional live status note shown prominently to family (e.g. "Bus delayed — no ETA yet").
+    #[serde(default)]
+    pub status_note: String,
+    /// Traveler check-in state for arrival/delay notifications.
+    #[serde(default)]
+    pub check_in_status: CheckInStatus,
+    /// Optional revised ETA when delayed.
+    #[serde(default)]
+    pub check_in_eta: Option<DateTime<Utc>>,
+    /// Timestamp of the last admin check-in reminder sent for this event.
+    #[serde(default)]
+    pub last_reminded_at: Option<DateTime<Utc>>,
+    /// Number of admin check-in reminders sent for the current phase.
+    #[serde(default)]
+    pub reminder_count: u32,
 }
 
 fn default_source() -> String {
@@ -202,9 +257,13 @@ impl ItineraryEvent {
     }
 
     /// True when the event is currently active at `now`.
-    /// Requires `start_time` (incomplete undated drafts are never shown as live).
+    /// Requires `start_time` and `EventStatus::Scheduled` (undated drafts and
+    /// canceled events are never shown as live).
     #[must_use]
     pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
+        if self.status == EventStatus::Canceled {
+            return false;
+        }
         let Some(start) = self.start_time else {
             return false;
         };
@@ -289,11 +348,43 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// One AI-proposed event action held in a pending review draft when Gemini has
+/// low/medium confidence, clarifying questions, or proposes an edit/cancel while
+/// `allow_edit_cancel` is unchecked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingDraftItem {
+    /// `"add"`, `"update"`, or `"cancel"`.
+    #[serde(default = "default_draft_action")]
+    pub action: String,
+    #[serde(default)]
+    pub updates_event_id: Option<String>,
+    #[serde(default)]
+    pub cancel_reason: String,
+    pub event: ItineraryEvent,
+}
+
+fn default_draft_action() -> String {
+    "add".to_owned()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub message: String,
     #[serde(default)]
     pub history: Vec<ChatMessage>,
+    /// Selected trip id scoping AI context strictly to one trip.
+    #[serde(default)]
+    pub trip_id: String,
+    /// Explicit permission checkbox: allow AI to overwrite existing fields or
+    /// soft-cancel events (never hard-delete).
+    #[serde(default)]
+    pub allow_edit_cancel: bool,
+    /// Override button: commit `pending_drafts` immediately even if AI was unsure.
+    #[serde(default)]
+    pub force_save: bool,
+    /// Drafts held from the prior turn during clarification or Override.
+    #[serde(default)]
+    pub pending_drafts: Vec<PendingDraftItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,7 +396,29 @@ pub struct ChatResponse {
     #[serde(default)]
     pub updated: usize,
     #[serde(default)]
+    pub canceled: usize,
+    #[serde(default)]
     pub flagged_critical: Vec<String>,
+    /// `"high"`, `"medium"`, or `"low"`.
+    #[serde(default = "default_confidence")]
+    pub confidence: String,
+    #[serde(default)]
+    pub questions: Vec<String>,
+    #[serde(default)]
+    pub needs_clarification: bool,
+    #[serde(default)]
+    pub pending_drafts: Vec<PendingDraftItem>,
+}
+
+fn default_confidence() -> String {
+    "high".to_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventStatusUpdateRequest {
+    pub status: EventStatus,
+    #[serde(default)]
+    pub status_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -374,6 +487,7 @@ mod tests {
     fn sample_event() -> ItineraryEvent {
         ItineraryEvent {
             id: "ev-1".to_owned(),
+            trip_id: "default-trip".to_owned(),
             title: "Train to Boston".to_owned(),
             start_time: Some(Utc.with_ymd_and_hms(2026, 9, 10, 14, 0, 0).unwrap()),
             end_time: Some(Utc.with_ymd_and_hms(2026, 9, 10, 18, 0, 0).unwrap()),
@@ -390,6 +504,12 @@ mod tests {
             details: "Car 4 Seat 12A".to_owned(),
             event_type: EventType::Train,
             source: "ai".to_owned(),
+            status: EventStatus::Scheduled,
+            status_note: String::new(),
+            check_in_status: CheckInStatus::Pending,
+            check_in_eta: None,
+            last_reminded_at: None,
+            reminder_count: 0,
         }
     }
 

@@ -15,8 +15,9 @@ use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
+use crate::backend::ai_client::sanitize_tracking_url;
 use crate::backend::scrub::strip_sensitive_travel_pii;
-use crate::models::{ItineraryEvent, PublishResponse};
+use crate::models::{EventStatus, ItineraryEvent, PublishResponse, Trip};
 
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
 const SALT_LEN: usize = 16;
@@ -41,6 +42,8 @@ pub struct PublishedPayload {
     pub updated_at: String,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub trips: Vec<Trip>,
     pub events: Vec<ItineraryEvent>,
 }
 
@@ -139,6 +142,7 @@ pub fn decrypt_envelope(
 /// - Always strips `booking_ref` (airline PNR + name allows modifying/canceling bookings;
 ///   stays in local `/admin` only).
 /// - Scrubs any frequent-flyer, card, passport, or secret tokens from text fields.
+/// - Enforces the carrier domain allow-list on `tracking_url`.
 #[must_use]
 pub fn sanitize_event_for_publish(event: &ItineraryEvent) -> ItineraryEvent {
     let mut clean = event.clone();
@@ -146,14 +150,18 @@ pub fn sanitize_event_for_publish(event: &ItineraryEvent) -> ItineraryEvent {
     clean.details = strip_sensitive_travel_pii(&clean.details);
     clean.who = strip_sensitive_travel_pii(&clean.who);
     clean.provider = strip_sensitive_travel_pii(&clean.provider);
+    clean.status_note = strip_sensitive_travel_pii(&clean.status_note);
+    clean.tracking_url = sanitize_tracking_url(&clean.tracking_url);
     clean
 }
 
-/// Publish dated events to `docs/itinerary.enc.json` (encrypted with
-/// `ITINERARY_VIEWER_PASSPHRASE`) and optionally copy `local_db.json` to
-/// `BACKUP_DIR` (e.g. a Google Drive synced folder).
+/// Publish dated scheduled events and trip metadata to `docs/itinerary.enc.json`
+/// (encrypted with `ITINERARY_VIEWER_PASSPHRASE`) and optionally copy `local_db.json`
+/// to `BACKUP_DIR` (e.g. a Google Drive synced folder).
+#[allow(clippy::too_many_arguments)]
 pub fn publish_encrypted_snapshot(
     events: &[ItineraryEvent],
+    trips: &[Trip],
     notes: &str,
     output_path: &Path,
     passphrase: &str,
@@ -161,19 +169,35 @@ pub fn publish_encrypted_snapshot(
     backup_dir: Option<&Path>,
     local_db_path: Option<&Path>,
 ) -> anyhow::Result<PublishResponse> {
-    let mut dated: Vec<ItineraryEvent> = events
+    let scheduled_events: Vec<&ItineraryEvent> = events
+        .iter()
+        .filter(|e| e.status != EventStatus::Canceled)
+        .collect();
+    let mut dated: Vec<ItineraryEvent> = scheduled_events
         .iter()
         .filter(|e| e.start_time.is_some())
-        .map(sanitize_event_for_publish)
+        .map(|e| sanitize_event_for_publish(e))
         .collect();
     dated.sort_by_key(|e| e.start_time);
-    let undated_skipped_count = events.len().saturating_sub(dated.len());
+    let undated_skipped_count = scheduled_events.len().saturating_sub(dated.len());
+
+    let sanitized_trips: Vec<Trip> = trips
+        .iter()
+        .map(|t| Trip {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            start_date: t.start_date.clone(),
+            end_date: t.end_date.clone(),
+            notes: strip_sensitive_travel_pii(t.notes.trim()),
+        })
+        .collect();
 
     let updated_at = Utc::now().to_rfc3339();
     let payload = PublishedPayload {
         traveler_name: traveler_name.to_owned(),
         updated_at: updated_at.clone(),
         notes: strip_sensitive_travel_pii(notes.trim()),
+        trips: sanitized_trips,
         events: dated.clone(),
     };
 
@@ -212,13 +236,14 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
-    use crate::models::EventType;
+    use crate::models::{CheckInStatus, EventType};
     use chrono::TimeZone;
 
     #[test]
-    fn encrypts_hides_plaintext_and_round_trips_with_passphrase() {
+    fn encrypts_hides_plaintext_excludes_canceled_and_round_trips() {
         let ev = ItineraryEvent {
             id: "1".to_owned(),
+            trip_id: "trip-paris".to_owned(),
             title: "Secret Hotel".to_owned(),
             start_time: Some(Utc.with_ymd_and_hms(2026, 10, 1, 15, 0, 0).unwrap()),
             end_time: Some(Utc.with_ymd_and_hms(2026, 10, 3, 11, 0, 0).unwrap()),
@@ -231,15 +256,30 @@ mod tests {
             who: String::new(),
             booking_ref: "CONF998877".to_owned(),
             tracking_number: String::new(),
-            tracking_url: String::new(),
+            tracking_url: "https://phish.example/steal".to_owned(),
             details: "Lockbox 9482 | SkyMiles: 9876543210".to_owned(),
             event_type: EventType::Accommodation,
             source: "manual".to_owned(),
+            status: EventStatus::Scheduled,
+            status_note: String::new(),
+            check_in_status: CheckInStatus::Pending,
+            check_in_eta: None,
+            last_reminded_at: None,
+            reminder_count: 0,
         };
+        let mut canceled_ev = ev.clone();
+        canceled_ev.id = "2".to_owned();
+        canceled_ev.title = "Canceled Bus".to_owned();
+        canceled_ev.status = EventStatus::Canceled;
+
         let sanitized = sanitize_event_for_publish(&ev);
         assert!(
             sanitized.booking_ref.is_empty(),
             "booking_ref must be stripped from public family snapshot"
+        );
+        assert!(
+            sanitized.tracking_url.is_empty(),
+            "untrusted tracking_url must be stripped from public family snapshot"
         );
         assert!(
             !sanitized.details.contains("9876543210"),
@@ -247,24 +287,45 @@ mod tests {
         );
         assert!(sanitized.details.contains("Lockbox 9482"));
 
-        let payload = PublishedPayload {
-            traveler_name: "Zach".to_owned(),
-            updated_at: "2026-10-01T00:00:00Z".to_owned(),
-            notes: "Emergency contact: Mom +1-555-0100".to_owned(),
-            events: vec![sanitized],
-        };
+        let trips = vec![Trip {
+            id: "trip-paris".to_owned(),
+            name: "Paris Autumn".to_owned(),
+            start_date: "2026-10-01".to_owned(),
+            end_date: "2026-10-05".to_owned(),
+            notes: "Reach me on WhatsApp".to_owned(),
+        }];
 
-        let env = encrypt_payload(&payload, "family-pass-2026").unwrap();
-        let serialized = serde_json::to_string(&env).unwrap();
+        let out_path = std::env::temp_dir().join(format!(
+            "itinerary_publish_test_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let res = publish_encrypted_snapshot(
+            &[ev, canceled_ev],
+            &trips,
+            "Emergency contact: Mom +1-555-0100",
+            &out_path,
+            "family-pass-2026",
+            "Zach",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.event_count, 1, "canceled event must be excluded");
+
+        let serialized = std::fs::read_to_string(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
 
         // Plaintext PII must NOT appear in the encrypted blob.
         assert!(!serialized.contains("CONF998877"));
         assert!(!serialized.contains("Rue Secret"));
         assert!(!serialized.contains("Lockbox 9482"));
 
+        let env: EncryptedEnvelope = serde_json::from_str(&serialized).unwrap();
         // Correct passphrase decrypts cleanly — and booking_ref + frequent flyer # remain stripped.
         let decoded = decrypt_envelope(&env, "family-pass-2026").unwrap();
         assert_eq!(decoded.events.len(), 1);
+        assert_eq!(decoded.trips.len(), 1);
+        assert_eq!(decoded.trips[0].name, "Paris Autumn");
         assert!(decoded.events[0].booking_ref.is_empty());
         assert_eq!(decoded.events[0].title, "Secret Hotel");
         assert!(!decoded.events[0].details.contains("9876543210"));
