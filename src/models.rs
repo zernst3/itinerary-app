@@ -561,6 +561,26 @@ pub struct CronCheckInSummary {
     pub snoozed_max_reached: usize,
 }
 
+/// Active multi-turn inbound email clarification thread (`"Needs Review"`).
+///
+/// Keyed by a short 8-char `id` embedded in the subject (`[ref:<id>]`) and by
+/// RFC 5322 `Message-Id`s so replying in the same Gmail/Outlook thread resumes
+/// the conversation seamlessly while isolating strictly per verified sender.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailDraftThread {
+    pub id: String,
+    pub sender_email: String,
+    pub subject: String,
+    pub trip_id: String,
+    #[serde(default)]
+    pub history: Vec<ChatMessage>,
+    #[serde(default)]
+    pub pending_drafts: Vec<PendingDraftItem>,
+    #[serde(default)]
+    pub message_ids: Vec<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

@@ -178,6 +178,14 @@ pub fn Login() -> Element {
                         "Back"
                     }
                 }
+                div {
+                    style: "margin-top: 1.25rem; padding-top: 0.9rem; border-top: 1px solid rgba(255,255,255,0.1); text-align: center;",
+                    a {
+                        href: "/",
+                        style: "color: var(--color-text-muted, #9fb4ae); font-size: 0.88rem; text-decoration: none;",
+                        "← Back to Live Itinerary"
+                    }
+                }
             }
         }
     }

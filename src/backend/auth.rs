@@ -72,10 +72,27 @@ pub mod auth_service {
         false
     }
 
+    #[derive(Debug, Clone, Default)]
+    pub struct MailgunReplyOptions {
+        pub reply_to: Option<String>,
+        pub in_reply_to: Option<String>,
+        pub references: Option<String>,
+        pub message_id: Option<String>,
+    }
+
     pub async fn send_mailgun_text_email(
         to: &str,
         subject: &str,
         text_body: &str,
+    ) -> anyhow::Result<()> {
+        send_mailgun_threaded_email(to, subject, text_body, &MailgunReplyOptions::default()).await
+    }
+
+    pub async fn send_mailgun_threaded_email(
+        to: &str,
+        subject: &str,
+        text_body: &str,
+        opts: &MailgunReplyOptions,
     ) -> anyhow::Result<()> {
         let mailgun_key = std::env::var("MAILGUN_API_KEY")
             .ok()
@@ -101,15 +118,29 @@ pub mod auth_service {
             .timeout(Duration::from_secs(20))
             .build()?;
 
+        let mut form: Vec<(&str, String)> = vec![
+            ("from", format!("Itinerary App <noreply@{domain}>")),
+            ("to", to.to_owned()),
+            ("subject", subject.to_owned()),
+            ("text", text_body.to_owned()),
+        ];
+        if let Some(reply_to) = opts.reply_to.as_deref().filter(|s| !s.trim().is_empty()) {
+            form.push(("h:Reply-To", reply_to.trim().to_owned()));
+        }
+        if let Some(in_reply_to) = opts.in_reply_to.as_deref().filter(|s| !s.trim().is_empty()) {
+            form.push(("h:In-Reply-To", in_reply_to.trim().to_owned()));
+        }
+        if let Some(references) = opts.references.as_deref().filter(|s| !s.trim().is_empty()) {
+            form.push(("h:References", references.trim().to_owned()));
+        }
+        if let Some(message_id) = opts.message_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            form.push(("h:Message-Id", message_id.trim().to_owned()));
+        }
+
         let response = client
             .post(format!("{base_url}/{domain}/messages"))
             .basic_auth("api", Some(&key))
-            .form(&[
-                ("from", format!("Itinerary App <noreply@{domain}>")),
-                ("to", to.to_owned()),
-                ("subject", subject.to_owned()),
-                ("text", text_body.to_owned()),
-            ])
+            .form(&form)
             .send()
             .await?;
 

@@ -1,10 +1,15 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mailgun_webhook {
     use crate::backend::ai_client::parse_chat_turn;
-    use crate::backend::auth::auth_service::{is_local_dev, send_mailgun_text_email};
+    use crate::backend::auth::auth_service::{
+        is_local_dev, send_mailgun_threaded_email, MailgunReplyOptions,
+    };
     use crate::backend::database::server_db::{ItineraryDb, DEFAULT_TRIP_ID};
-    use crate::backend::merge::{apply_incoming_events_with_policy, detect_policy_conflicts};
+    use crate::backend::merge::{
+        apply_incoming_events_with_policy, detect_policy_conflicts, IncomingEvent,
+    };
     use crate::backend::publish::publish_encrypted_snapshot;
+    use crate::models::{ChatMessage, EmailDraftThread, ItineraryEvent, PendingDraftItem, Trip};
     use axum::{
         extract::{Form, FromRequest, Multipart, Request, State},
         http::{header, StatusCode},
@@ -161,6 +166,268 @@ pub mod mailgun_webhook {
         strip_html_to_text(stripped_html)
     }
 
+    /// Extract `[ref:XXXXXXXX]` thread token from an email subject.
+    #[must_use]
+    pub fn extract_thread_ref(subject: &str) -> Option<String> {
+        let lower = subject.to_ascii_lowercase();
+        let start = lower.find("[ref:")?;
+        let after = &subject[start + 5..];
+        let end = after.find(']')?;
+        let token = after[..end].trim();
+        if !token.is_empty()
+            && token.len() <= 32
+            && token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            Some(token.to_lowercase())
+        } else {
+            None
+        }
+    }
+
+    /// Strip repeated `Re:`, `Fwd:`, `Itinerary Needs Review`, and `[ref:...]`
+    /// markers so threaded replies stay concise and readable.
+    #[must_use]
+    pub fn clean_base_subject(subject: &str) -> String {
+        let mut s = subject.trim().to_owned();
+        loop {
+            let trimmed = s.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("re:") {
+                s = trimmed[3..].trim().to_owned();
+            } else if lower.starts_with("fwd:") {
+                s = trimmed[4..].trim().to_owned();
+            } else if lower.starts_with("fw:") {
+                s = trimmed[3..].trim().to_owned();
+            } else if lower.starts_with("itinerary needs review") {
+                let rest = trimmed["itinerary needs review".len()..].trim();
+                let rest = if let Some(after_bracket) = rest.strip_prefix("[ref:") {
+                    after_bracket
+                        .find(']')
+                        .map_or(rest, |idx| after_bracket[idx + 1..].trim())
+                } else {
+                    rest
+                };
+                s = rest.strip_prefix(':').unwrap_or(rest).trim().to_owned();
+            } else if lower.starts_with("itinerary updated") {
+                let rest = trimmed["itinerary updated".len()..].trim();
+                s = rest.strip_prefix(':').unwrap_or(rest).trim().to_owned();
+            } else {
+                break;
+            }
+        }
+        // Remove any trailing `[ref:...]` if present.
+        if let Some(start) = s.to_ascii_lowercase().find("[ref:") {
+            if let Some(end_rel) = s[start..].find(']') {
+                let mut combined = String::new();
+                combined.push_str(s[..start].trim_end());
+                let after = s[start + end_rel + 1..].trim_start();
+                if !after.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push(' ');
+                    }
+                    combined.push_str(after);
+                }
+                s = combined;
+            }
+        }
+        if s.is_empty() {
+            "Travel Update".to_owned()
+        } else {
+            s
+        }
+    }
+
+    /// Extract all RFC 5322 `<...@...>` message IDs from `In-Reply-To` / `References`.
+    #[must_use]
+    pub fn extract_message_ids(raw: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut rest = raw;
+        while let Some(start) = rest.find('<') {
+            let after = &rest[start..];
+            if let Some(end) = after.find('>') {
+                let id = after[..=end].trim();
+                if id.len() > 2
+                    && id.contains('@')
+                    && !ids.iter().any(|x: &String| x.eq_ignore_ascii_case(id))
+                {
+                    ids.push(id.to_owned());
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+        ids
+    }
+
+    fn inbound_reply_address() -> Option<String> {
+        if let Ok(explicit) = std::env::var("MAILGUN_INBOUND_EMAIL") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        std::env::var("MAILGUN_DOMAIN")
+            .ok()
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty())
+            .map(|d| format!("trips@{d}"))
+    }
+
+    fn build_reply_options(
+        incoming_msg_id: &str,
+        prior_msg_ids: &[String],
+        our_msg_id: Option<String>,
+    ) -> MailgunReplyOptions {
+        let mut refs: Vec<String> = prior_msg_ids.to_vec();
+        if !incoming_msg_id.is_empty()
+            && !refs.iter().any(|r| r.eq_ignore_ascii_case(incoming_msg_id))
+        {
+            refs.push(incoming_msg_id.to_owned());
+        }
+        MailgunReplyOptions {
+            reply_to: inbound_reply_address(),
+            in_reply_to: if incoming_msg_id.is_empty() {
+                None
+            } else {
+                Some(incoming_msg_id.to_owned())
+            },
+            references: if refs.is_empty() {
+                None
+            } else {
+                Some(refs.join(" "))
+            },
+            message_id: our_msg_id,
+        }
+    }
+
+    fn is_discard_command(reply: &str) -> bool {
+        let lower = reply.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "discard" | "cancel" | "cancel draft" | "nevermind" | "never mind" | "ignore" | "drop"
+        )
+    }
+
+    fn is_override_save_command(reply: &str) -> bool {
+        let lower = reply.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "save anyway" | "override" | "yes save" | "save as is" | "save as-is" | "approve"
+        )
+    }
+
+    fn infer_trip_from_reply<'a>(reply: &str, trips: &'a [Trip]) -> Option<&'a Trip> {
+        if trips.len() <= 1 {
+            return None;
+        }
+        let lower = reply.to_ascii_lowercase();
+        let matches: Vec<&Trip> = trips
+            .iter()
+            .filter(|t| {
+                let name = t.name.trim().to_ascii_lowercase();
+                name.len() >= 3 && lower.contains(&name)
+            })
+            .collect();
+        if matches.len() == 1 {
+            matches.first().copied()
+        } else {
+            None
+        }
+    }
+
+    struct PublishReplyContext<'a> {
+        existing: &'a [ItineraryEvent],
+        trips: &'a [Trip],
+        target_trip_id: &'a str,
+        clean_sender: &'a str,
+        base_subject: &'a str,
+        admin_url: &'a str,
+        reply_opts: &'a MailgunReplyOptions,
+        active_thread_id: Option<&'a str>,
+    }
+
+    async fn publish_and_reply_updated(
+        db: &Arc<dyn ItineraryDb>,
+        incoming: Vec<IncomingEvent>,
+        ctx: &PublishReplyContext<'_>,
+    ) -> axum::response::Response {
+        let report =
+            apply_incoming_events_with_policy(ctx.existing, incoming, ctx.target_trip_id, false);
+        for event in &report.saved_events {
+            if let Err(e) = db.save_event(event.clone()).await {
+                tracing::error!("Failed to save parsed event: {e:?}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "Database save error").into_response();
+            }
+        }
+
+        if let Some(tid) = ctx.active_thread_id {
+            let _ = db.delete_email_thread(tid).await;
+        }
+
+        // Auto-refresh encrypted snapshot so family page updates immediately.
+        if let Ok(passphrase) = std::env::var("ITINERARY_VIEWER_PASSPHRASE") {
+            if passphrase.trim().len() >= 6 {
+                let events_now = db.get_events().await.unwrap_or_default();
+                let notes_now = db.get_notes().await.unwrap_or_default();
+                let traveler =
+                    std::env::var("ITINERARY_TRAVELER_NAME").unwrap_or_else(|_| "Zach".to_owned());
+                let out_path = PathBuf::from(
+                    std::env::var("ITINERARY_PUBLISH_PATH")
+                        .unwrap_or_else(|_| "docs/itinerary.enc.json".to_owned()),
+                );
+                let _ = publish_encrypted_snapshot(
+                    &events_now,
+                    ctx.trips,
+                    &notes_now,
+                    &out_path,
+                    passphrase.trim(),
+                    &traveler,
+                    None,
+                    None,
+                );
+            }
+        }
+
+        let summary = format!(
+            "Successfully added {} event(s) and updated {} event(s).{}",
+            report.added,
+            report.updated,
+            if report.flagged_critical.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n\nNeeds manual fill-in: {}",
+                    report.flagged_critical.join("; ")
+                )
+            }
+        );
+        let _ = send_mailgun_threaded_email(
+            ctx.clean_sender,
+            &format!("Re: Itinerary Updated: {}", ctx.base_subject),
+            &format!("{summary}\n\nView Admin: {}/admin", ctx.admin_url),
+            ctx.reply_opts,
+        )
+        .await;
+
+        tracing::info!(
+            added = report.added,
+            updated = report.updated,
+            "Processed inbound email and published snapshot"
+        );
+
+        (
+            StatusCode::OK,
+            format!(
+                "Processed: {} added, {} updated",
+                report.added, report.updated
+            ),
+        )
+            .into_response()
+    }
+
     pub async fn handle_inbound_email(
         State(db): State<Arc<dyn ItineraryDb>>,
         req: Request,
@@ -192,6 +459,9 @@ pub mod mailgun_webhook {
         let mut timestamp = String::new();
         let mut signature = String::new();
         let mut auth_headers = String::new();
+        let mut incoming_msg_id = String::new();
+        let mut in_reply_to = String::new();
+        let mut references = String::new();
 
         for (name, text) in fields {
             match name.as_str() {
@@ -206,6 +476,9 @@ pub mod mailgun_webhook {
                 "token" => token = text,
                 "timestamp" => timestamp = text,
                 "signature" => signature = text,
+                "Message-Id" | "message-id" | "Message-ID" => incoming_msg_id = text,
+                "In-Reply-To" | "in-reply-to" => in_reply_to = text,
+                "References" | "references" => references = text,
                 "Authentication-Results" | "X-Mailgun-Dmarc" | "message-headers" => {
                     auth_headers.push('\n');
                     auth_headers.push_str(&text);
@@ -268,39 +541,141 @@ pub mod mailgun_webhook {
             }
         }
 
-        // 4. Parse with Gemini (strictly additive / fill-blanks-only; never alters permissions).
-        let email_body = select_email_body(&body_plain, &stripped_text, &body_html, &stripped_html);
+        // 4. Resolve active clarification thread (if this email is a reply).
+        let ref_id = extract_thread_ref(&subject);
+        let mut reply_msg_ids = extract_message_ids(&in_reply_to);
+        for id in extract_message_ids(&references) {
+            if !reply_msg_ids.iter().any(|x| x.eq_ignore_ascii_case(&id)) {
+                reply_msg_ids.push(id);
+            }
+        }
+        let active_thread = db
+            .find_email_thread(&clean_sender, ref_id.as_deref(), &reply_msg_ids)
+            .await
+            .unwrap_or(None);
+
+        // Prefer Mailgun's quote-stripped reply text when continuing a thread so
+        // Gemini focuses strictly on Zach's new answer rather than quoted history.
+        let email_body = if active_thread.is_some() && !stripped_text.trim().is_empty() {
+            stripped_text.clone()
+        } else {
+            select_email_body(&body_plain, &stripped_text, &body_html, &stripped_html)
+        };
         if email_body.trim().is_empty() {
             tracing::warn!(sender = %clean_sender, "Rejected inbound email with empty body");
             return (StatusCode::BAD_REQUEST, "Empty email body").into_response();
         }
 
-        let combined_input = if subject.trim().is_empty() {
-            email_body.clone()
-        } else {
-            format!("Subject: {}\n\n{}", subject.trim(), email_body)
-        };
-
-        let existing = db.get_events().await.unwrap_or_default();
-        let trips = db.get_trips().await.unwrap_or_default();
-        let target_trip_id = trips
-            .first()
-            .map_or_else(|| DEFAULT_TRIP_ID.to_owned(), |t| t.id.clone());
-        let target_trip_name = trips
-            .first()
-            .map_or_else(|| "Upcoming Trip".to_owned(), |t| t.name.clone());
-        let other_trips: Vec<_> = trips.iter().skip(1).cloned().collect();
-
+        let base_subject = active_thread
+            .as_ref()
+            .map_or_else(|| clean_base_subject(&subject), |t| t.subject.clone());
         let admin_url = std::env::var("PUBLIC_APP_URL")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "https://itinerary.zachary-ernst.dev".to_owned());
 
+        let existing = db.get_events().await.unwrap_or_default();
+        let trips = db.get_trips().await.unwrap_or_default();
+
+        // Handle quick reply commands (`discard` / `save anyway`) on an active thread.
+        if let Some(ref thread) = active_thread {
+            let reply_opts = build_reply_options(&incoming_msg_id, &thread.message_ids, None);
+            if is_discard_command(&email_body) {
+                let _ = db.delete_email_thread(&thread.id).await;
+                let _ = send_mailgun_threaded_email(
+                    &clean_sender,
+                    &format!("Re: Itinerary Draft Discarded: {base_subject}"),
+                    "Draft discarded — nothing was added to your itinerary.",
+                    &reply_opts,
+                )
+                .await;
+                tracing::info!(thread_id = %thread.id, "Discarded email draft thread via reply");
+                return (StatusCode::OK, "Draft discarded").into_response();
+            }
+
+            if is_override_save_command(&email_body) && !thread.pending_drafts.is_empty() {
+                let incoming: Vec<IncomingEvent> = thread
+                    .pending_drafts
+                    .iter()
+                    .cloned()
+                    .map(IncomingEvent::from_draft)
+                    .collect();
+                let conflicts = detect_policy_conflicts(&existing, &incoming);
+                if conflicts.is_empty() {
+                    let ctx = PublishReplyContext {
+                        existing: &existing,
+                        trips: &trips,
+                        target_trip_id: &thread.trip_id,
+                        clean_sender: &clean_sender,
+                        base_subject: &base_subject,
+                        admin_url: &admin_url,
+                        reply_opts: &reply_opts,
+                        active_thread_id: Some(&thread.id),
+                    };
+                    return publish_and_reply_updated(&db, incoming, &ctx).await;
+                }
+                let _ = send_mailgun_threaded_email(
+                    &clean_sender,
+                    &format!("Re: Itinerary Needs Review [ref:{}]: {base_subject}", thread.id),
+                    &format!(
+                        "Email replies are additive-only and cannot overwrite or cancel existing events:\n- {}\n\nOpen Admin to apply edits/cancellations safely: {admin_url}/admin",
+                        conflicts.join("\n- ")
+                    ),
+                    &reply_opts,
+                )
+                .await;
+                return (StatusCode::OK, "Override blocked by additive-only policy")
+                    .into_response();
+            }
+        }
+
+        // Determine target trip (respecting thread's trip or explicit trip name in reply).
+        let default_trip_id = trips
+            .first()
+            .map_or_else(|| DEFAULT_TRIP_ID.to_owned(), |t| t.id.clone());
+        let target_trip_id = if let Some(matched) = infer_trip_from_reply(&email_body, &trips) {
+            matched.id.clone()
+        } else if let Some(ref thread) = active_thread {
+            if trips.iter().any(|t| t.id == thread.trip_id) {
+                thread.trip_id.clone()
+            } else {
+                default_trip_id
+            }
+        } else {
+            default_trip_id
+        };
+        let target_trip_name = trips
+            .iter()
+            .find(|t| t.id == target_trip_id)
+            .map_or_else(|| "Upcoming Trip".to_owned(), |t| t.name.clone());
+        let other_trips: Vec<_> = trips
+            .iter()
+            .filter(|t| t.id != target_trip_id)
+            .cloned()
+            .collect();
+
+        let (turn_input, prior_history, prior_drafts) = match &active_thread {
+            Some(thread) => (
+                email_body.clone(),
+                thread.history.clone(),
+                thread.pending_drafts.clone(),
+            ),
+            None => {
+                let combined = if subject.trim().is_empty() {
+                    email_body.clone()
+                } else {
+                    format!("Subject: {}\n\n{}", subject.trim(), email_body)
+                };
+                (combined, Vec::new(), Vec::new())
+            }
+        };
+
+        // 5. Parse with Gemini (strictly additive / fill-blanks-only; never alters permissions).
         match parse_chat_turn(
-            &combined_input,
-            &[],
-            &[],
+            &turn_input,
+            &prior_history,
+            &prior_drafts,
             &existing,
             &target_trip_name,
             &other_trips,
@@ -317,109 +692,132 @@ pub mod mailgun_webhook {
                 {
                     let mut notes = outcome.questions;
                     notes.extend(conflicts);
-                    let reply_body = format!(
-                        "Needs review before publishing ({} confidence):\n- {}\n\nOpen Admin to review or paste directly: {admin_url}/admin",
-                        outcome.confidence,
-                        if notes.is_empty() {
-                            "Ambiguous details detected".to_owned()
-                        } else {
-                            notes.join("\n- ")
-                        }
+
+                    let thread_id = active_thread.as_ref().map_or_else(
+                        || {
+                            let full = uuid::Uuid::new_v4().simple().to_string();
+                            full.chars().take(8).collect()
+                        },
+                        |t| t.id.clone(),
                     );
-                    let _ = send_mailgun_text_email(
+                    let mut history = prior_history;
+                    history.push(ChatMessage {
+                        role: "user".to_owned(),
+                        content: turn_input,
+                    });
+                    let summary_text = if notes.is_empty() {
+                        "Ambiguous details detected".to_owned()
+                    } else {
+                        notes.join("\n- ")
+                    };
+                    history.push(ChatMessage {
+                        role: "assistant".to_owned(),
+                        content: format!(
+                            "Needs review ({} confidence): {summary_text}",
+                            outcome.confidence
+                        ),
+                    });
+                    if history.len() > 12 {
+                        let excess = history.len() - 12;
+                        history.drain(0..excess);
+                    }
+
+                    let drafts: Vec<PendingDraftItem> = outcome
+                        .items
+                        .into_iter()
+                        .map(|mut item| {
+                            if item.event.trip_id.trim().is_empty() {
+                                item.event.trip_id = target_trip_id.clone();
+                            }
+                            item.into_draft()
+                        })
+                        .collect();
+
+                    let domain = std::env::var("MAILGUN_DOMAIN")
+                        .ok()
+                        .map(|d| d.trim().to_owned())
+                        .filter(|d| !d.is_empty())
+                        .unwrap_or_else(|| "mg.zachary-ernst.dev".to_owned());
+                    let our_msg_id = format!(
+                        "<thread-{thread_id}-{}@{domain}>",
+                        chrono::Utc::now().timestamp()
+                    );
+                    let mut message_ids = active_thread
+                        .as_ref()
+                        .map_or_else(Vec::new, |t| t.message_ids.clone());
+                    for id in [incoming_msg_id.clone(), our_msg_id.clone()] {
+                        if !id.trim().is_empty()
+                            && !message_ids.iter().any(|x| x.eq_ignore_ascii_case(&id))
+                        {
+                            message_ids.push(id);
+                        }
+                    }
+
+                    let reply_opts =
+                        build_reply_options(&incoming_msg_id, &message_ids, Some(our_msg_id));
+
+                    let _ = db
+                        .save_email_thread(EmailDraftThread {
+                            id: thread_id.clone(),
+                            sender_email: clean_sender.clone(),
+                            subject: base_subject.clone(),
+                            trip_id: target_trip_id.clone(),
+                            history,
+                            pending_drafts: drafts,
+                            message_ids,
+                            updated_at: chrono::Utc::now(),
+                        })
+                        .await;
+
+                    let reply_body = format!(
+                        "Needs review before publishing ({} confidence):\n- {summary_text}\n\nSimply reply to this email to clarify (or reply \"save anyway\" to add the draft as-is, or \"discard\" to drop it).\nOpen Admin: {admin_url}/admin",
+                        outcome.confidence,
+                    );
+                    let _ = send_mailgun_threaded_email(
                         &clean_sender,
-                        &format!("Itinerary Needs Review: {}", subject.trim()),
+                        &format!("Re: Itinerary Needs Review [ref:{thread_id}]: {base_subject}"),
                         &reply_body,
+                        &reply_opts,
                     )
                     .await;
                     tracing::info!(
+                        thread_id = %thread_id,
                         confidence = %outcome.confidence,
-                        "Flagged inbound email for review and emailed sender"
+                        "Flagged inbound email for review and saved clarification thread"
                     );
                     return (StatusCode::OK, "Flagged for review; notified sender").into_response();
                 }
 
-                let report = apply_incoming_events_with_policy(
-                    &existing,
-                    outcome.items,
-                    &target_trip_id,
-                    false,
-                );
-                for event in &report.saved_events {
-                    if let Err(e) = db.save_event(event.clone()).await {
-                        tracing::error!("Failed to save parsed event: {e:?}");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, "Database save error")
-                            .into_response();
-                    }
-                }
+                let prior_ids = active_thread
+                    .as_ref()
+                    .map_or_else(Vec::new, |t| t.message_ids.clone());
+                let reply_opts = build_reply_options(&incoming_msg_id, &prior_ids, None);
 
-                // Auto-refresh encrypted snapshot so family page updates immediately.
-                if let Ok(passphrase) = std::env::var("ITINERARY_VIEWER_PASSPHRASE") {
-                    if passphrase.trim().len() >= 6 {
-                        let events_now = db.get_events().await.unwrap_or_default();
-                        let notes_now = db.get_notes().await.unwrap_or_default();
-                        let traveler = std::env::var("ITINERARY_TRAVELER_NAME")
-                            .unwrap_or_else(|_| "Zach".to_owned());
-                        let out_path = PathBuf::from(
-                            std::env::var("ITINERARY_PUBLISH_PATH")
-                                .unwrap_or_else(|_| "docs/itinerary.enc.json".to_owned()),
-                        );
-                        let _ = publish_encrypted_snapshot(
-                            &events_now,
-                            &trips,
-                            &notes_now,
-                            &out_path,
-                            passphrase.trim(),
-                            &traveler,
-                            None,
-                            None,
-                        );
-                    }
-                }
-
-                let summary = format!(
-                    "Successfully added {} event(s) and updated {} event(s).{}",
-                    report.added,
-                    report.updated,
-                    if report.flagged_critical.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "\n\nNeeds manual fill-in: {}",
-                            report.flagged_critical.join("; ")
-                        )
-                    }
-                );
-                let _ = send_mailgun_text_email(
-                    &clean_sender,
-                    &format!("Itinerary Updated: {}", subject.trim()),
-                    &format!("{summary}\n\nView Admin: {admin_url}/admin"),
-                )
-                .await;
-
-                tracing::info!(
-                    added = report.added,
-                    updated = report.updated,
-                    "Processed inbound email and published snapshot"
-                );
-
-                (
-                    StatusCode::OK,
-                    format!(
-                        "Processed: {} added, {} updated",
-                        report.added, report.updated
-                    ),
-                )
-                    .into_response()
+                let ctx = PublishReplyContext {
+                    existing: &existing,
+                    trips: &trips,
+                    target_trip_id: &target_trip_id,
+                    clean_sender: &clean_sender,
+                    base_subject: &base_subject,
+                    admin_url: &admin_url,
+                    reply_opts: &reply_opts,
+                    active_thread_id: active_thread.as_ref().map(|t| t.id.as_str()),
+                };
+                publish_and_reply_updated(&db, outcome.items, &ctx).await
             }
             Err(e) => {
                 tracing::error!("AI parsing failed: {e:?}");
-                let _ = send_mailgun_text_email(
+                let prior_ids = active_thread
+                    .as_ref()
+                    .map_or_else(Vec::new, |t| t.message_ids.clone());
+                let reply_opts = build_reply_options(&incoming_msg_id, &prior_ids, None);
+                let _ = send_mailgun_threaded_email(
                     &clean_sender,
-                    &format!("Itinerary Needs Review: {}", subject.trim()),
+                    &format!("Re: Itinerary Needs Review: {base_subject}"),
                     &format!(
                         "Could not parse the forwarded email automatically ({e}).\nPaste it directly in Admin: {admin_url}/admin"
                     ),
+                    &reply_opts,
                 )
                 .await;
                 (
@@ -580,6 +978,91 @@ pub mod mailgun_webhook {
             assert!(selected.contains("Departs 9:15 PM"));
             assert!(!selected.contains("color:red"));
             assert!(!selected.contains("<h1>"));
+        }
+
+        #[test]
+        fn thread_ref_subject_and_message_id_helpers_work() {
+            assert_eq!(
+                extract_thread_ref("Re: Itinerary Needs Review [ref:a1b2c3d4]: Delta Receipt"),
+                Some("a1b2c3d4".to_owned())
+            );
+            assert_eq!(
+                clean_base_subject(
+                    "Re: Re: Itinerary Needs Review [ref:a1b2c3d4]: Fwd: Delta Receipt"
+                ),
+                "Delta Receipt"
+            );
+            assert_eq!(
+                extract_message_ids("<msg1@live.com> <thread-a1b2c3d4-1@mg.zachary-ernst.dev>"),
+                vec![
+                    "<msg1@live.com>".to_owned(),
+                    "<thread-a1b2c3d4-1@mg.zachary-ernst.dev>".to_owned()
+                ]
+            );
+            assert!(is_discard_command("  Discard "));
+            assert!(is_override_save_command("save anyway"));
+            assert!(!is_override_save_command("Yes, that's the Lisbon trip"));
+        }
+
+        #[tokio::test]
+        async fn email_thread_matches_by_ref_or_message_id_and_isolates_senders() {
+            use crate::backend::database::server_db::LocalJsonDb;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_email_thread_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db = LocalJsonDb::new(&tmp);
+
+            let thread = EmailDraftThread {
+                id: "deadbeef".to_owned(),
+                sender_email: "zernst3@live.com".to_owned(),
+                subject: "Delta Flight Receipt".to_owned(),
+                trip_id: DEFAULT_TRIP_ID.to_owned(),
+                history: vec![ChatMessage {
+                    role: "user".to_owned(),
+                    content: "Forwarded flight".to_owned(),
+                }],
+                pending_drafts: Vec::new(),
+                message_ids: vec!["<thread-deadbeef-1@mg.zachary-ernst.dev>".to_owned()],
+                updated_at: chrono::Utc::now(),
+            };
+            db.save_email_thread(thread).await.unwrap();
+
+            // Matches by subject [ref:...]
+            let by_ref = db
+                .find_email_thread("zernst3@live.com", Some("DEADBEEF"), &[])
+                .await
+                .unwrap();
+            assert!(by_ref.is_some());
+
+            // Matches by In-Reply-To Message-Id even if subject changed
+            let by_msg = db
+                .find_email_thread(
+                    "zernst3@live.com",
+                    None,
+                    &["<thread-deadbeef-1@mg.zachary-ernst.dev>".to_owned()],
+                )
+                .await
+                .unwrap();
+            assert!(by_msg.is_some());
+
+            // Isolates different senders strictly
+            let wrong_sender = db
+                .find_email_thread("someoneelse@example.com", Some("deadbeef"), &[])
+                .await
+                .unwrap();
+            assert!(wrong_sender.is_none());
+
+            // Deletion cleans up thread
+            db.delete_email_thread("deadbeef").await.unwrap();
+            let after_delete = db
+                .find_email_thread("zernst3@live.com", Some("deadbeef"), &[])
+                .await
+                .unwrap();
+            assert!(after_delete.is_none());
+
+            let _ = std::fs::remove_file(tmp);
         }
     }
 }

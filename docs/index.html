@@ -231,6 +231,10 @@
         <input id="passphrase" class="input" type="password" autocomplete="current-password" placeholder="Enter passphrase" required />
         <button id="unlock-btn" class="btn" type="submit" style="width: 100%;">Unlock Itinerary</button>
       </form>
+      <div style="margin-top: 1.15rem; padding-top: 0.95rem; border-top: 1px solid var(--border); text-align: center;">
+        <div class="muted" style="font-size: 0.82rem; margin-bottom: 0.55rem;">Managing trips or checking in?</div>
+        <a id="gate-admin-link" href="/login" class="btn btn-secondary" style="display: block; width: 100%; text-decoration: none; box-sizing: border-box;">Traveler Admin Sign In &rarr;</a>
+      </div>
     </div>
 
     <!-- Decrypted Live App -->
@@ -242,6 +246,7 @@
         </div>
         <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center;">
           <button id="notify-btn" class="btn btn-secondary btn-sm hidden" type="button">Notify me of updates</button>
+          <a id="header-admin-link" href="/admin" class="btn btn-secondary btn-sm" style="text-decoration:none;">Admin</a>
           <button id="lock-btn" class="btn btn-secondary btn-sm" type="button">Lock</button>
         </div>
       </div>
@@ -839,6 +844,11 @@
     });
 
     (function init() {
+      const gateAdminLink = document.getElementById('gate-admin-link');
+      if (gateAdminLink && localStorage.getItem('itinerary_jwt')) {
+        gateAdminLink.href = '/admin';
+        gateAdminLink.textContent = 'Open Admin Console \u2192';
+      }
       initPushOptIn();
       const hash = window.location.hash || '';
       if (hash.startsWith('#pass=')) {

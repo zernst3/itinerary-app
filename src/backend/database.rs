@@ -6,7 +6,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server_db {
     use crate::models::{
-        EventStatus, ItineraryEvent, PushSubscriptionRecord, Trip, WhitelistEmail,
+        EmailDraftThread, EventStatus, ItineraryEvent, PushSubscriptionRecord, Trip, WhitelistEmail,
     };
     use std::fs::File;
     use std::io::{Read, Write};
@@ -36,6 +36,14 @@ pub mod server_db {
         async fn add_whitelist(&self, email: &str, role: &str) -> anyhow::Result<()>;
         async fn get_notes(&self) -> anyhow::Result<String>;
         async fn save_notes(&self, notes: String) -> anyhow::Result<()>;
+        async fn find_email_thread(
+            &self,
+            sender_email: &str,
+            ref_id: Option<&str>,
+            message_ids: &[String],
+        ) -> anyhow::Result<Option<EmailDraftThread>>;
+        async fn save_email_thread(&self, thread: EmailDraftThread) -> anyhow::Result<()>;
+        async fn delete_email_thread(&self, id: &str) -> anyhow::Result<()>;
         fn local_file_path(&self) -> Option<PathBuf> {
             None
         }
@@ -51,6 +59,8 @@ pub mod server_db {
         notes: String,
         #[serde(default)]
         push_subscriptions: Vec<PushSubscriptionRecord>,
+        #[serde(default)]
+        email_threads: Vec<EmailDraftThread>,
     }
 
     pub struct LocalJsonDb {
@@ -67,6 +77,7 @@ pub mod server_db {
                 whitelist: Vec::new(),
                 notes: String::new(),
                 push_subscriptions: Vec::new(),
+                email_threads: Vec::new(),
             };
 
             if file_path.exists() {
@@ -314,6 +325,72 @@ pub mod server_db {
             }
             drop(data);
             self.save().await?;
+            Ok(())
+        }
+
+        async fn find_email_thread(
+            &self,
+            sender_email: &str,
+            ref_id: Option<&str>,
+            message_ids: &[String],
+        ) -> anyhow::Result<Option<EmailDraftThread>> {
+            let sender_norm = sender_email.trim().to_lowercase();
+            let ref_norm = ref_id.map(|r| r.trim().to_lowercase());
+            let cutoff = chrono::Utc::now() - chrono::Duration::hours(72);
+            let data = self.state.read().await;
+
+            if let Some(ref_key) = ref_norm.as_deref() {
+                if let Some(found) = data.email_threads.iter().find(|t| {
+                    t.updated_at >= cutoff
+                        && t.sender_email.eq_ignore_ascii_case(&sender_norm)
+                        && t.id.eq_ignore_ascii_case(ref_key)
+                }) {
+                    return Ok(Some(found.clone()));
+                }
+            }
+
+            if !message_ids.is_empty() {
+                if let Some(found) = data.email_threads.iter().rev().find(|t| {
+                    t.updated_at >= cutoff
+                        && t.sender_email.eq_ignore_ascii_case(&sender_norm)
+                        && t.message_ids.iter().any(|stored| {
+                            message_ids
+                                .iter()
+                                .any(|incoming| stored.eq_ignore_ascii_case(incoming))
+                        })
+                }) {
+                    return Ok(Some(found.clone()));
+                }
+            }
+
+            Ok(None)
+        }
+
+        async fn save_email_thread(&self, thread: EmailDraftThread) -> anyhow::Result<()> {
+            let cutoff = chrono::Utc::now() - chrono::Duration::hours(72);
+            let mut data = self.state.write().await;
+            data.email_threads
+                .retain(|t| t.updated_at >= cutoff && !t.id.eq_ignore_ascii_case(&thread.id));
+            data.email_threads.push(thread);
+            if data.email_threads.len() > 50 {
+                let excess = data.email_threads.len() - 50;
+                data.email_threads.drain(0..excess);
+            }
+            drop(data);
+            self.save().await?;
+            Ok(())
+        }
+
+        async fn delete_email_thread(&self, id: &str) -> anyhow::Result<()> {
+            let mut data = self.state.write().await;
+            let before = data.email_threads.len();
+            data.email_threads
+                .retain(|t| !t.id.eq_ignore_ascii_case(id));
+            let changed = data.email_threads.len() != before;
+            drop(data);
+            if changed {
+                self.save().await?;
+            }
             Ok(())
         }
 
