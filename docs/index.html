@@ -342,6 +342,78 @@
       return loc || city || 'Location TBD';
     }
 
+    function isTransport(ev) {
+      const t = (ev.event_type || '').toLowerCase();
+      return ['flight', 'train', 'car', 'transit'].includes(t);
+    }
+
+    function transportLabel(ev) {
+      const t = (ev.event_type || '').toLowerCase();
+      const blob = `${ev.title || ''} ${ev.who || ''} ${ev.details || ''}`.toLowerCase();
+      if (t === 'flight') return 'Flight';
+      if (t === 'train') return 'Train';
+      if (t === 'car') return 'Car';
+      if (/\b(flixbus|greyhound|megabus|bus|coach)\b/.test(blob)) return 'Bus';
+      if (/\b(ferry|boat|ship)\b/.test(blob)) return 'Ferry';
+      if (/\b(train|rail|amtrak|eurostar|tgv|ice|italo|renfe|brightline)\b/.test(blob)) return 'Train';
+      return 'Transit';
+    }
+
+    function extractDestination(ev) {
+      const title = (ev.title || '').trim();
+      const arrowMatch = title.match(/(?:->|→|\bto\b)\s*([^()]+?)(?:\)|$)/i);
+      if (arrowMatch && arrowMatch[1] && arrowMatch[1].trim()) {
+        return arrowMatch[1].trim();
+      }
+      return placeText(ev);
+    }
+
+    function heroHeadline(name, ev) {
+      if (isTransport(ev)) {
+        return `${name} — ${transportLabel(ev)} en route to ${extractDestination(ev)}`;
+      }
+      return `${name} is at ${placeText(ev)}`;
+    }
+
+    function liveTrackerLink(ev) {
+      if (!isTransport(ev)) return null;
+      const t = (ev.event_type || '').toLowerCase();
+      const combined = `${ev.who || ''} ${ev.title || ''} ${ev.details || ''}`;
+      const lower = combined.toLowerCase();
+
+      if (t === 'flight') {
+        const m = combined.match(/\b([A-Z]{2})\s?(\d{1,4})\b/);
+        if (m) {
+          const code = `${m[1]}${m[2]}`;
+          const display = `${m[1]} ${m[2]}`;
+          return {
+            url: `https://www.flightaware.com/live/flight/${encodeURIComponent(code)}`,
+            label: `Track Flight ${display} Live ↗`
+          };
+        }
+        const query = `${ev.who || ''} ${ev.title || ''} flight status`.trim();
+        return {
+          url: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
+          label: 'Track Flight Status ↗'
+        };
+      }
+
+      if (lower.includes('flixbus')) {
+        return { url: 'https://www.flixbus.com/track', label: 'Track FlixBus Live ↗' };
+      }
+      if (lower.includes('amtrak')) {
+        return { url: 'https://www.amtrak.com/track-your-train.html', label: 'Track Amtrak Live ↗' };
+      }
+      if (t === 'train' || lower.includes('bus') || lower.includes('ferry')) {
+        const query = `${ev.who || ''} ${ev.title || ''} live status`.trim();
+        return {
+          url: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
+          label: `Check ${transportLabel(ev)} Live Status ↗`
+        };
+      }
+      return null;
+    }
+
     function badgeInfo(type) {
       const t = (type || 'activity').toLowerCase();
       if (t === 'accommodation') return { cls: 'badge stay', label: 'Stay' };
@@ -364,6 +436,7 @@
     function renderEventCard(ev, isLive) {
       const b = badgeInfo(ev.event_type);
       const url = mapsUrl(ev);
+      const tracker = liveTrackerLink(ev);
       const place = placeText(ev);
       return `
         <div class="card ${isLive ? 'live' : ''}">
@@ -378,6 +451,7 @@
             ${ev.who ? `<div><span class="meta-label">Who:</span>${escapeHtml(ev.who)}</div>` : ''}
             ${ev.booking_ref ? `<div><span class="meta-label">Ref:</span><span class="mono">${escapeHtml(ev.booking_ref)}</span></div>` : ''}
             ${ev.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(ev.address)} ${url ? `<a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Maps ↗</a>` : ''}</div>` : (url ? `<div><a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Open in Google Maps ↗</a></div>` : '')}
+            ${tracker ? `<div><a class="maps-link" href="${tracker.url}" target="_blank" rel="noopener noreferrer">${escapeHtml(tracker.label)}</a></div>` : ''}
           </div>
           ${ev.details ? `<div class="notes">${escapeHtml(ev.details)}</div>` : ''}
         </div>
@@ -411,17 +485,21 @@
       const heroEl = document.getElementById('hero-slot');
       if (active) {
         const url = mapsUrl(active);
+        const tracker = liveTrackerLink(active);
         heroEl.innerHTML = `
           <div class="card live">
             <div class="eyebrow"><span class="pulse"></span> Right Now</div>
-            <div class="title">${escapeHtml(name)} is at ${escapeHtml(placeText(active))}</div>
+            <div class="title">${escapeHtml(heroHeadline(name, active))}</div>
             <div class="muted" style="margin-bottom:0.4rem;">${escapeHtml(active.title)}</div>
             <div class="meta-grid">
               ${active.who ? `<div><span class="meta-label">Who:</span>${escapeHtml(active.who)}</div>` : ''}
               ${active.end_time ? `<div><span class="meta-label">Until:</span>${escapeHtml(formatTime(active.end_time, active.timezone))}</div>` : ''}
               ${active.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(active.address)}</div>` : ''}
             </div>
-            ${url ? `<div style="margin-top:0.6rem;"><a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Open location in Google Maps ↗</a></div>` : ''}
+            ${(url || tracker) ? `<div style="margin-top:0.6rem; display:flex; flex-wrap:wrap; gap:0.9rem;">
+              ${tracker ? `<a class="maps-link" href="${tracker.url}" target="_blank" rel="noopener noreferrer">${escapeHtml(tracker.label)}</a>` : ''}
+              ${url ? `<a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Open location in Google Maps ↗</a>` : ''}
+            </div>` : ''}
           </div>
         `;
       } else {
