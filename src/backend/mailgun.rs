@@ -1,6 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mailgun_webhook {
-    use crate::backend::ai_client::parse_chat_turn;
+    use crate::backend::ai_client::{is_transient_ai_error, parse_chat_turn};
     use crate::backend::auth::auth_service::{
         is_local_dev, send_mailgun_threaded_email, MailgunReplyOptions,
     };
@@ -1058,7 +1058,19 @@ pub mod mailgun_webhook {
                 publish_and_reply_updated(&db, outcome.items, &ctx).await
             }
             Err(e) => {
-                tracing::error!("AI parsing failed: {e:?}");
+                if is_transient_ai_error(&e) {
+                    tracing::warn!(
+                        error = %e,
+                        "Transient Gemini error after retries/fallback; returning 503 for silent Mailgun retry"
+                    );
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Temporary AI service busy; retry later",
+                    )
+                        .into_response();
+                }
+
+                tracing::error!("AI parsing failed permanently: {e:?}");
                 let prior_ids = active_thread
                     .as_ref()
                     .map_or_else(Vec::new, |t| t.message_ids.clone());
@@ -1072,9 +1084,11 @@ pub mod mailgun_webhook {
                     &reply_opts,
                 )
                 .await;
+                // Return 200 OK after notifying the traveler so Mailgun stops
+                // retrying a permanent failure and doesn't send duplicate alerts.
                 (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("AI Parsing Error: {e}"),
+                    StatusCode::OK,
+                    format!("Permanent AI Parsing Error (sender notified): {e}"),
                 )
                     .into_response()
             }

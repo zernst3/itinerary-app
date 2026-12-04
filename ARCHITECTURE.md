@@ -238,6 +238,10 @@ Inbound mail forwarded to `trips@<MAILGUN_DOMAIN>` is routed by Mailgun to `POST
 | `CHECKIN_DELAY_INTERVAL_MINS` | `30` | Minutes between indefinite-delay reminders |
 | `CHECKIN_MAX_REMINDERS` | `8` | Max reminder pings per event phase |
 | `CHECKIN_WINDOW_HOURS` | `6` | Hours after trigger during which reminders stay active |
+| `GEMINI_FALLBACK_MODELS` | `gemini-3.1-flash-lite` | Comma-separated fallback models tried if primary hits 503/429 (`none` disables) |
+| `GEMINI_MAX_RETRIES` | `2` | Exponential-backoff retries per model on transient 429/5xx errors |
+| `GEMINI_RETRY_BASE_SECS` | `2` | Base delay (seconds) between transient Gemini retries |
+| `GEMINI_TIMEOUT_SECS` | `60` | Per-attempt HTTP timeout (seconds) for Gemini requests |
 
 ---
 

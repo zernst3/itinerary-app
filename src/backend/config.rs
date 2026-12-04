@@ -32,6 +32,12 @@ pub struct AppConfig {
     pub checkin_max_reminders: u32,
     /// Hours after trigger during which check-in pings fire (`CHECKIN_WINDOW_HOURS`, default `6`).
     pub checkin_window_hours: i64,
+    /// Retries per Gemini model on transient 429/5xx errors (`GEMINI_MAX_RETRIES`, default `2`).
+    pub gemini_max_retries: usize,
+    /// Base backoff delay in seconds between Gemini retries (`GEMINI_RETRY_BASE_SECS`, default `2`).
+    pub gemini_retry_base_secs: u64,
+    /// Per-attempt HTTP timeout in seconds for Gemini calls (`GEMINI_TIMEOUT_SECS`, default `60`).
+    pub gemini_timeout_secs: u64,
 }
 
 impl Default for AppConfig {
@@ -48,6 +54,9 @@ impl Default for AppConfig {
             checkin_delay_interval_mins: 30,
             checkin_max_reminders: 8,
             checkin_window_hours: 6,
+            gemini_max_retries: 2,
+            gemini_retry_base_secs: 2,
+            gemini_timeout_secs: 60,
         }
     }
 }
@@ -138,6 +147,43 @@ impl AppConfig {
                 defaults.checkin_window_hours,
                 1,
             ),
+            gemini_max_retries: parse_env_usize(
+                "GEMINI_MAX_RETRIES",
+                defaults.gemini_max_retries,
+                0,
+            ),
+            gemini_retry_base_secs: parse_env_u64(
+                "GEMINI_RETRY_BASE_SECS",
+                defaults.gemini_retry_base_secs,
+                1,
+            ),
+            gemini_timeout_secs: parse_env_u64(
+                "GEMINI_TIMEOUT_SECS",
+                defaults.gemini_timeout_secs,
+                5,
+            ),
+        }
+    }
+
+    /// Ordered fallback Gemini models from `GEMINI_FALLBACK_MODELS`
+    /// (comma-separated; defaults to `["gemini-3.1-flash-lite"]`; set to
+    /// `"none"` to disable fallback models).
+    #[must_use]
+    pub fn gemini_fallback_models() -> Vec<String> {
+        match env::var("GEMINI_FALLBACK_MODELS") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                    Vec::new()
+                } else {
+                    trimmed
+                        .split(',')
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                }
+            }
+            Err(_) => vec!["gemini-3.1-flash-lite".to_owned()],
         }
     }
 }

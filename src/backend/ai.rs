@@ -691,13 +691,14 @@ pub mod ai_client {
                 )
             })?;
 
-        let model_name = std::env::var("GEMINI_MODEL")
+        let primary_model = std::env::var("GEMINI_MODEL")
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_owned());
 
         let cfg = AppConfig::from_env();
+        let models = build_model_chain(&primary_model, &AppConfig::gemini_fallback_models());
         let now = Utc::now();
         let (visible_events, visible_trips) =
             filter_context_by_lookback(trip_events, other_trips, now, cfg.ai_context_lookback_days);
@@ -764,33 +765,141 @@ pub mod ai_client {
             },
         };
 
-        let url = format!("{GEMINI_API_BASE}/{model_name}:generateContent");
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(cfg.gemini_timeout_secs))
             .build()?;
 
-        let response = client
-            .post(&url)
-            .header("x-goog-api-key", api_key.as_str())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Gemini request failed: {}",
-                    redact(&e.to_string(), &api_key)
-                )
-            })?;
+        let mut last_error = anyhow::anyhow!("No Gemini models configured");
+        for (model_idx, model_name) in models.iter().enumerate() {
+            if model_idx > 0 {
+                tracing::warn!(
+                    primary = %primary_model,
+                    fallback = %model_name,
+                    "Primary Gemini model unavailable; trying fallback model"
+                );
+            }
+            let url = format!("{GEMINI_API_BASE}/{model_name}:generateContent");
+            let max_attempts = cfg.gemini_max_retries.saturating_add(1);
 
-        let status = response.status();
-        let raw_body = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let safe_err = redact(&raw_body, &api_key);
-            let snippet: String = safe_err.chars().take(300).collect();
-            return Err(anyhow::anyhow!("Gemini API HTTP {status}: {snippet}"));
+            for attempt in 0..max_attempts {
+                let send_res = client
+                    .post(&url)
+                    .header("x-goog-api-key", api_key.as_str())
+                    .json(&body)
+                    .send()
+                    .await;
+
+                match send_res {
+                    Ok(response) => {
+                        let status = response.status();
+                        let raw_body = response.text().await.unwrap_or_default();
+                        if status.is_success() {
+                            return parse_gemini_response(&raw_body, source);
+                        }
+                        let safe_err = redact(&raw_body, &api_key);
+                        let snippet: String = safe_err.chars().take(300).collect();
+                        last_error = anyhow::anyhow!("Gemini API HTTP {status}: {snippet}");
+
+                        if is_transient_gemini_status(status) {
+                            tracing::warn!(
+                                model = %model_name,
+                                attempt = attempt + 1,
+                                max_attempts = max_attempts,
+                                status = %status,
+                                "Transient Gemini error; backing off"
+                            );
+                            if attempt + 1 < max_attempts {
+                                let shift = u32::try_from(attempt).unwrap_or(3).min(4);
+                                let delay_secs = cfg
+                                    .gemini_retry_base_secs
+                                    .saturating_mul(1_u64 << shift)
+                                    .min(15);
+                                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                                continue;
+                            }
+                            break;
+                        }
+
+                        // Model not found (404): try fallback model if any.
+                        if status == reqwest::StatusCode::NOT_FOUND {
+                            tracing::warn!(model = %model_name, "Gemini model returned 404; trying fallback");
+                            break;
+                        }
+
+                        // Permanent client/auth error (400/401/403): fail immediately.
+                        return Err(last_error);
+                    }
+                    Err(e) => {
+                        last_error = anyhow::anyhow!(
+                            "Gemini request failed: {}",
+                            redact(&e.to_string(), &api_key)
+                        );
+                        tracing::warn!(
+                            model = %model_name,
+                            attempt = attempt + 1,
+                            max_attempts = max_attempts,
+                            error = %last_error,
+                            "Transient Gemini network/timeout error"
+                        );
+                        if attempt + 1 < max_attempts {
+                            let shift = u32::try_from(attempt).unwrap_or(3).min(4);
+                            let delay_secs = cfg
+                                .gemini_retry_base_secs
+                                .saturating_mul(1_u64 << shift)
+                                .min(15);
+                            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
         }
 
-        parse_gemini_response(&raw_body, source)
+        Err(last_error)
+    }
+
+    #[must_use]
+    pub fn build_model_chain(primary: &str, fallbacks: &[String]) -> Vec<String> {
+        let mut chain = Vec::new();
+        let primary_trim = primary.trim();
+        if !primary_trim.is_empty() {
+            chain.push(primary_trim.to_owned());
+        }
+        for fb in fallbacks {
+            let trimmed = fb.trim();
+            if !trimmed.is_empty() && !chain.iter().any(|m| m.eq_ignore_ascii_case(trimmed)) {
+                chain.push(trimmed.to_owned());
+            }
+        }
+        chain
+    }
+
+    #[must_use]
+    pub fn is_transient_gemini_status(status: reqwest::StatusCode) -> bool {
+        matches!(
+            status,
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+                | reqwest::StatusCode::INTERNAL_SERVER_ERROR
+                | reqwest::StatusCode::BAD_GATEWAY
+                | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                | reqwest::StatusCode::GATEWAY_TIMEOUT
+        )
+    }
+
+    /// True when an error returned by `parse_chat_turn` represents a temporary
+    /// upstream Gemini spike or timeout (so webhooks can return 503 for silent
+    /// retry instead of spamming the user with failure emails).
+    #[must_use]
+    pub fn is_transient_ai_error(err: &anyhow::Error) -> bool {
+        let msg = err.to_string();
+        msg.contains("HTTP 429")
+            || msg.contains("HTTP 500")
+            || msg.contains("HTTP 502")
+            || msg.contains("HTTP 503")
+            || msg.contains("HTTP 504")
+            || msg.contains("UNAVAILABLE")
+            || msg.contains("Gemini request failed:")
     }
 
     /// Single-shot convenience wrapper used by inbox scans and inbound webhooks.
@@ -1146,6 +1255,47 @@ pub mod ai_client {
             let (all_events, all_trips) = filter_context_by_lookback(&events, &trips, now, 0);
             assert_eq!(all_events.len(), 3);
             assert_eq!(all_trips.len(), 3);
+        }
+
+        #[test]
+        fn model_chain_deduplicates_and_transient_error_classifier_works() {
+            let chain = build_model_chain(
+                "gemini-3.5-flash-lite",
+                &[
+                    "gemini-3.5-flash-lite".to_owned(),
+                    "gemini-3.1-flash-lite".to_owned(),
+                    " ".to_owned(),
+                    "gemini-flash-lite-latest".to_owned(),
+                ],
+            );
+            assert_eq!(
+                chain,
+                vec![
+                    "gemini-3.5-flash-lite".to_owned(),
+                    "gemini-3.1-flash-lite".to_owned(),
+                    "gemini-flash-lite-latest".to_owned(),
+                ]
+            );
+
+            assert!(is_transient_gemini_status(
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            ));
+            assert!(is_transient_gemini_status(
+                reqwest::StatusCode::TOO_MANY_REQUESTS
+            ));
+            assert!(!is_transient_gemini_status(
+                reqwest::StatusCode::BAD_REQUEST
+            ));
+
+            assert!(is_transient_ai_error(&anyhow::anyhow!(
+                "Gemini API HTTP 503 Service Unavailable: UNAVAILABLE"
+            )));
+            assert!(is_transient_ai_error(&anyhow::anyhow!(
+                "Gemini request failed: operation timed out"
+            )));
+            assert!(!is_transient_ai_error(&anyhow::anyhow!(
+                "Gemini API HTTP 400 Bad Request: invalid schema"
+            )));
         }
     }
 }
