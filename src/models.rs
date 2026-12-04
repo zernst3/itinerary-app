@@ -561,6 +561,33 @@ pub struct CronCheckInSummary {
     pub snoozed_max_reached: usize,
 }
 
+fn default_trip_decision_action() -> String {
+    "existing".to_owned()
+}
+
+/// Structured trip-assignment recommendation produced by Gemini.
+///
+/// - `"existing"`: attach events to an existing trip (`trip_id` / `trip_name`).
+/// - `"create_new"`: create a new `Trip` (`trip_name`, optional `start_date`/`end_date`)
+///   and file the events under it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TripDecision {
+    #[serde(default = "default_trip_decision_action")]
+    pub action: String,
+    #[serde(default)]
+    pub trip_id: Option<String>,
+    #[serde(default)]
+    pub trip_name: String,
+    #[serde(default)]
+    pub start_date: String,
+    #[serde(default)]
+    pub end_date: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub alternatives: Vec<String>,
+}
+
 /// Active multi-turn inbound email clarification thread (`"Needs Review"`).
 ///
 /// Keyed by a short 8-char `id` embedded in the subject (`[ref:<id>]`) and by
@@ -572,6 +599,8 @@ pub struct EmailDraftThread {
     pub sender_email: String,
     pub subject: String,
     pub trip_id: String,
+    #[serde(default)]
+    pub suggested_trip: Option<TripDecision>,
     #[serde(default)]
     pub history: Vec<ChatMessage>,
     #[serde(default)]

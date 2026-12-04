@@ -18,6 +18,7 @@ pub mod ai_client {
     use crate::backend::scrub::strip_sensitive_travel_pii;
     use crate::models::{
         ChatMessage, CheckInStatus, EventStatus, EventType, ItineraryEvent, PendingDraftItem, Trip,
+        TripDecision,
     };
     use chrono::{DateTime, Utc};
     use serde::{Deserialize, Serialize};
@@ -58,6 +59,7 @@ pub mod ai_client {
         /// `"high"`, `"medium"`, or `"low"`.
         pub confidence: String,
         pub questions: Vec<String>,
+        pub trip_decision: Option<TripDecision>,
         pub items: Vec<IncomingEvent>,
     }
 
@@ -122,6 +124,8 @@ pub mod ai_client {
         confidence: String,
         #[serde(default)]
         questions: Vec<String>,
+        #[serde(default)]
+        trip_decision: Option<TripDecision>,
         #[serde(default)]
         events: Vec<ExtractedEvent>,
     }
@@ -189,6 +193,44 @@ pub mod ai_client {
                     "type": "ARRAY",
                     "items": { "type": "STRING" },
                     "description": "Concise, plain-language clarifying questions for the traveler when confidence is 'medium' or 'low'. Empty array when confidence is 'high'."
+                },
+                "trip_decision": {
+                    "type": "OBJECT",
+                    "description": "Your #1 recommended trip placement for these events: either attach to an existing trip ('existing') or create a brand-new trip ('create_new').",
+                    "properties": {
+                        "action": {
+                            "type": "STRING",
+                            "enum": ["existing", "create_new"],
+                            "description": "'existing' to attach to an existing trip listed in the prompt, or 'create_new' to create a new trip."
+                        },
+                        "trip_id": {
+                            "type": "STRING",
+                            "nullable": true,
+                            "description": "Exact existing trip id when action='existing'; null when action='create_new'."
+                        },
+                        "trip_name": {
+                            "type": "STRING",
+                            "description": "Matched existing trip name, OR a concise descriptive new trip name (e.g. 'Rome & Warsaw — Mar 2027') when action='create_new'."
+                        },
+                        "start_date": {
+                            "type": "STRING",
+                            "description": "Optional YYYY-MM-DD start date when action='create_new'; empty string otherwise."
+                        },
+                        "end_date": {
+                            "type": "STRING",
+                            "description": "Optional YYYY-MM-DD end date when action='create_new'; empty string otherwise."
+                        },
+                        "reason": {
+                            "type": "STRING",
+                            "description": "Brief 1-sentence reason explaining why this is your #1 recommendation."
+                        },
+                        "alternatives": {
+                            "type": "ARRAY",
+                            "items": { "type": "STRING" },
+                            "description": "Ordered runner-up possibilities if another interpretation is plausible (e.g. ['Create new trip: Warsaw — March 2027']). Empty array when obvious."
+                        }
+                    },
+                    "required": ["action", "trip_name", "reason"]
                 },
                 "events": {
                     "type": "ARRAY",
@@ -310,28 +352,37 @@ pub mod ai_client {
              4. Timezones & UTC: convert all local event times to accurate ISO-8601 UTC ('...Z'), accounting for DST on the event date. Set 'timezone' to the DEPARTURE/START IANA timezone (e.g. 'America/New_York' for a JFK flight departure) and set 'end_timezone' to the ARRIVAL/END IANA timezone whenever the trip crosses timezones (e.g. 'Europe/Rome' for an FCO landing). Never use the arrival timezone for the departure time! If the year is omitted, assume {reference_year} unless context indicates otherwise.\n\
              5. Incomplete information: NEVER fail and NEVER invent missing details. If a date/time is missing or ambiguous, set start_time_iso/end_time_iso to null. If an address, host, or booking ref is absent, leave it as an empty string.\n\
              6. Transportation tracking & provider vs companions: put external airlines/operators/hotels/hosts in 'provider', and ONLY personal travel companions/friends in 'who' (empty if solo). For flights, trains, buses, and ferries, put the flight/train/bus number in 'tracking_number' and only use official carrier live-tracking https:// URLs.\n\
-             7. Follow-up updates & cancellations: check the EXISTING EVENTS IN THIS TRIP list below. If the message updates an existing event, set action='update' and updates_event_id to that event's exact id. If it cancels an existing event, set action='cancel', updates_event_id, and cancel_reason.\n\
-             8. Cross-trip check & confidence: compare dates against OTHER TRIPS listed below. If the pasted booking clearly belongs to a different trip, or if anything is genuinely ambiguous, set confidence to 'low' or 'medium' and ask 1-2 brief clarifying questions in 'questions'.\n"
+             7. Follow-up updates & cancellations: check the EXISTING EVENTS list below. If the message updates an existing event, set action='update' and updates_event_id to that event's exact id. If it cancels an existing event, set action='cancel', updates_event_id, and cancel_reason.\n\
+             8. Trip assignment, continuity & new-trip detection: ALWAYS populate 'trip_decision' with your #1 best recommendation (either action='existing' with exact trip_id + trip_name, OR action='create_new' with a concise descriptive trip_name like 'Europe — Mar 2027'), a 1-sentence 'reason', and any plausible runner-up options in 'alternatives'.\n\
+                - Same-trip continuity: if existing events ALREADY bridge the dates between an earlier leg and this booking (e.g. hotels/accommodations, stays, or connecting transit between a one-way flight to Rome and a later one-way flight home from Warsaw), treat it as the same existing trip with confidence='high' (assuming event details are clear).\n\
+                - Ambiguous gap or possible new trip: if there is an unbridged gap (e.g. a one-way flight to Rome and a later one-way return from Warsaw with NO room & board / stays bridging the time in between), OR the dates fall well outside every existing trip's dates, OR only an empty placeholder trip named 'Upcoming Trip' exists, do NOT silently guess — set confidence='medium', put your #1 best guess in 'trip_decision', list the other plausible option(s) in 'trip_decision.alternatives', and ask 1 concise question in 'questions' stating what you think #1 is so the traveler can reply 'yes' or give specifics.\n\
+                - Clarification follow-ups: if the conversation history shows the traveler already confirmed or specified which trip to use (or requested a new trip name), apply their choice in 'trip_decision' and set confidence='high' unless event details themselves are still ambiguous.\n"
         );
 
         if !trip_events.is_empty() {
-            prompt.push_str("\n=== EXISTING EVENTS IN THIS TRIP ===\n");
+            prompt.push_str("\n=== EXISTING EVENTS ===\n");
             for ev in trip_events {
                 let start = ev
                     .start_time
                     .map_or_else(|| "UNDATED".to_owned(), |dt| dt.to_rfc3339());
+                let end = ev
+                    .end_time
+                    .map_or_else(|| "-".to_owned(), |dt| dt.to_rfc3339());
                 let status_str = if ev.status == EventStatus::Canceled {
                     "canceled"
                 } else {
                     "scheduled"
                 };
                 prompt.push_str(&format!(
-                    "- id={} | status={} | title={} | type={} | start={} | loc={} | ref={} | address_missing={}\n",
+                    "- id={} | trip={} | status={} | title={} | type={} | start={} | end={} | city={} | loc={} | ref={} | address_missing={}\n",
                     ev.id,
+                    ev.trip_id,
                     status_str,
                     ev.title,
                     ev.event_type,
                     start,
+                    end,
+                    ev.city,
                     ev.location_name,
                     ev.booking_ref,
                     ev.address.trim().is_empty(),
@@ -340,10 +391,12 @@ pub mod ai_client {
         }
 
         if !other_trips.is_empty() {
-            prompt.push_str("\n=== OTHER TRIPS (flag if dates match one of these instead) ===\n");
+            prompt
+                .push_str("\n=== EXISTING TRIPS (use exact trip_id when action='existing') ===\n");
             for t in other_trips {
                 prompt.push_str(&format!(
-                    "- {} ({} to {})\n",
+                    "- id={} | name={} ({} to {})\n",
+                    t.id,
                     t.name,
                     if t.start_date.is_empty() {
                         "?"
@@ -405,16 +458,47 @@ pub mod ai_client {
             trimmed.to_owned()
         };
 
-        let (confidence, questions, raw_events): (String, Vec<String>, Vec<ExtractedEvent>) =
-            if let Ok(wrapped) = serde_json::from_str::<ExtractedWrapper>(&clean) {
-                (wrapped.confidence, wrapped.questions, wrapped.events)
-            } else if let Ok(arr) = serde_json::from_str::<Vec<ExtractedEvent>>(&clean) {
-                ("high".to_owned(), Vec::new(), arr)
-            } else {
-                return Err(anyhow::anyhow!(
-                    "Failed to parse AI response into event list: {clean}"
-                ));
+        let (confidence, questions, trip_decision, raw_events): (
+            String,
+            Vec<String>,
+            Option<TripDecision>,
+            Vec<ExtractedEvent>,
+        ) = if let Ok(wrapped) = serde_json::from_str::<ExtractedWrapper>(&clean) {
+            (
+                wrapped.confidence,
+                wrapped.questions,
+                wrapped.trip_decision,
+                wrapped.events,
+            )
+        } else if let Ok(arr) = serde_json::from_str::<Vec<ExtractedEvent>>(&clean) {
+            ("high".to_owned(), Vec::new(), None, arr)
+        } else {
+            return Err(anyhow::anyhow!(
+                "Failed to parse AI response into event list: {clean}"
+            ));
+        };
+
+        let clean_trip_decision = trip_decision.map(|mut td| {
+            td.action = match td.action.trim().to_ascii_lowercase().as_str() {
+                "create_new" | "new" | "create" => "create_new".to_owned(),
+                _ => "existing".to_owned(),
             };
+            td.trip_id = td
+                .trip_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            td.trip_name = td.trip_name.trim().to_owned();
+            td.start_date = td.start_date.trim().to_owned();
+            td.end_date = td.end_date.trim().to_owned();
+            td.reason = td.reason.trim().to_owned();
+            td.alternatives = td
+                .alternatives
+                .into_iter()
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty())
+                .collect();
+            td
+        });
 
         let norm_confidence = match confidence.trim().to_ascii_lowercase().as_str() {
             "low" => "low".to_owned(),
@@ -475,6 +559,7 @@ pub mod ai_client {
         Ok(AiParseOutcome {
             confidence: norm_confidence,
             questions: clean_questions,
+            trip_decision: clean_trip_decision,
             items: parsed,
         })
     }
@@ -700,6 +785,7 @@ pub mod ai_client {
             return AiParseOutcome {
                 confidence: "high".to_owned(),
                 questions: Vec::new(),
+                trip_decision: None,
                 items: vec![IncomingEvent {
                     action: "cancel".to_owned(),
                     updates_event_id: matched.map(|e| e.id.clone()),
@@ -748,6 +834,7 @@ pub mod ai_client {
             } else {
                 Vec::new()
             },
+            trip_decision: None,
             items: vec![IncomingEvent {
                 action: "add".to_owned(),
                 updates_event_id: None,
@@ -887,6 +974,44 @@ pub mod ai_client {
             );
             assert!(sanitize_tracking_url("https://flightaware.com@evil.example/pay").is_empty());
             assert!(sanitize_tracking_url("javascript:alert(1)").is_empty());
+        }
+
+        #[test]
+        fn parse_extracted_json_decodes_trip_decision_with_alternatives() {
+            let raw = serde_json::json!({
+                "confidence": "medium",
+                "questions": ["Should I add this Warsaw return flight to your Rome trip, or create a new trip?"],
+                "trip_decision": {
+                    "action": "existing",
+                    "trip_id": "europe-2027",
+                    "trip_name": "Rome — Feb 2027",
+                    "reason": "Could be the return leg of Rome — Feb 2027, though no stays are booked in between yet.",
+                    "alternatives": ["Create new trip: Warsaw — Mar 2027"]
+                },
+                "events": [
+                    {
+                        "action": "add",
+                        "title": "Flight WAW -> ORD",
+                        "event_type": "flight",
+                        "start_time_iso": "2027-03-15T11:30:00Z",
+                        "timezone": "Europe/Warsaw",
+                        "end_timezone": "America/Chicago",
+                        "location_name": "Warsaw Chopin Airport (WAW)",
+                        "city": "Warsaw, Poland",
+                        "provider": "LOT Polish Airlines",
+                        "tracking_number": "LO 3"
+                    }
+                ]
+            })
+            .to_string();
+
+            let outcome = parse_extracted_json(&raw, "email").unwrap();
+            assert_eq!(outcome.confidence, "medium");
+            let td = outcome.trip_decision.unwrap();
+            assert_eq!(td.action, "existing");
+            assert_eq!(td.trip_id.as_deref(), Some("europe-2027"));
+            assert_eq!(td.trip_name, "Rome — Feb 2027");
+            assert_eq!(td.alternatives, vec!["Create new trip: Warsaw — Mar 2027"]);
         }
     }
 }

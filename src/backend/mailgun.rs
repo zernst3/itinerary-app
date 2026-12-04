@@ -9,7 +9,9 @@ pub mod mailgun_webhook {
         apply_incoming_events_with_policy, detect_policy_conflicts, IncomingEvent,
     };
     use crate::backend::publish::publish_encrypted_snapshot;
-    use crate::models::{ChatMessage, EmailDraftThread, ItineraryEvent, PendingDraftItem, Trip};
+    use crate::models::{
+        ChatMessage, EmailDraftThread, ItineraryEvent, PendingDraftItem, Trip, TripDecision,
+    };
     use axum::{
         extract::{Form, FromRequest, Multipart, Request, State},
         http::{header, StatusCode},
@@ -304,19 +306,222 @@ pub mod mailgun_webhook {
     }
 
     fn is_discard_command(reply: &str) -> bool {
-        let lower = reply.trim().to_ascii_lowercase();
+        let lower = reply
+            .trim()
+            .trim_end_matches(['.', '!'])
+            .trim()
+            .to_ascii_lowercase();
         matches!(
             lower.as_str(),
             "discard" | "cancel" | "cancel draft" | "nevermind" | "never mind" | "ignore" | "drop"
         )
     }
 
-    fn is_override_save_command(reply: &str) -> bool {
-        let lower = reply.trim().to_ascii_lowercase();
+    /// True when the traveler replied concisely to accept Gemini's #1
+    /// recommendation (e.g. `"yes"`, `"1"`, `"sounds good"`, `"save anyway"`).
+    /// Intentionally does NOT match longer sentences with caveats so custom
+    /// free-text replies always flow through Gemini.
+    fn is_accept_top_recommendation(reply: &str) -> bool {
+        let lower = reply
+            .trim()
+            .trim_end_matches(['.', '!'])
+            .trim()
+            .to_ascii_lowercase();
         matches!(
             lower.as_str(),
-            "save anyway" | "override" | "yes save" | "save as is" | "save as-is" | "approve"
+            "yes"
+                | "y"
+                | "yep"
+                | "yeah"
+                | "yup"
+                | "ok"
+                | "okay"
+                | "1"
+                | "option 1"
+                | "#1"
+                | "sounds good"
+                | "looks good"
+                | "go ahead"
+                | "confirm"
+                | "do it"
+                | "save anyway"
+                | "override"
+                | "yes save"
+                | "save as is"
+                | "save as-is"
+                | "approve"
         )
+    }
+
+    /// Parse explicit `"new trip: <Name>"` / `"create trip: <Name>"` commands.
+    fn extract_explicit_new_trip_command(reply: &str) -> Option<String> {
+        let trimmed = reply.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        for prefix in ["new trip:", "create trip:", "create new trip:"] {
+            if lower.starts_with(prefix) {
+                let rest = trimmed[prefix.len()..].trim();
+                // Keep only single-line explicit commands; multi-sentence text goes to Gemini.
+                if !rest.is_empty() && !rest.contains('\n') && rest.len() <= 80 {
+                    return Some(rest.to_owned());
+                }
+            }
+        }
+        None
+    }
+
+    fn slugify_trip_id(name: &str) -> String {
+        let mut slug = String::new();
+        let mut prev_dash = false;
+        for ch in name.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if !prev_dash && !slug.is_empty() {
+                slug.push('-');
+                prev_dash = true;
+            }
+        }
+        let slug = slug.trim_matches('-').to_owned();
+        let short_suffix: String = uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(6)
+            .collect();
+        if slug.is_empty() {
+            format!("trip-{short_suffix}")
+        } else {
+            format!(
+                "{}-{short_suffix}",
+                slug.chars().take(28).collect::<String>()
+            )
+        }
+    }
+
+    /// Resolve a `TripDecision` against existing trips, creating a new `Trip`
+    /// (or cleanly renaming an empty default `"Upcoming Trip"` placeholder)
+    /// when `action == "create_new"`.
+    async fn resolve_or_create_trip(
+        db: &Arc<dyn ItineraryDb>,
+        trips: &[Trip],
+        existing_events: &[ItineraryEvent],
+        decision: Option<&TripDecision>,
+        fallback_trip_id: &str,
+    ) -> (String, String, bool, Vec<Trip>) {
+        if let Some(td) = decision {
+            if td.action == "create_new" && !td.trip_name.trim().is_empty() {
+                let desired_name = td.trip_name.trim().to_owned();
+
+                // Reuse existing trip if a trip with the same name already exists.
+                if let Some(existing_match) = trips
+                    .iter()
+                    .find(|t| t.name.trim().eq_ignore_ascii_case(&desired_name))
+                {
+                    return (
+                        existing_match.id.clone(),
+                        existing_match.name.clone(),
+                        false,
+                        trips.to_vec(),
+                    );
+                }
+
+                // If the only trip in the DB is the blank default placeholder with
+                // zero events, rename it cleanly instead of leaving an orphan tab.
+                let is_only_empty_default = trips.len() == 1
+                    && trips
+                        .first()
+                        .is_some_and(|t| t.id == DEFAULT_TRIP_ID && t.name == "Upcoming Trip")
+                    && existing_events.is_empty();
+
+                let new_trip = if is_only_empty_default {
+                    let mut renamed = trips.first().cloned().unwrap_or_else(|| Trip {
+                        id: DEFAULT_TRIP_ID.to_owned(),
+                        name: desired_name.clone(),
+                        start_date: String::new(),
+                        end_date: String::new(),
+                        notes: String::new(),
+                    });
+                    renamed.name = desired_name.clone();
+                    if !td.start_date.trim().is_empty() {
+                        renamed.start_date = td.start_date.trim().to_owned();
+                    }
+                    if !td.end_date.trim().is_empty() {
+                        renamed.end_date = td.end_date.trim().to_owned();
+                    }
+                    renamed
+                } else {
+                    Trip {
+                        id: slugify_trip_id(&desired_name),
+                        name: desired_name.clone(),
+                        start_date: td.start_date.trim().to_owned(),
+                        end_date: td.end_date.trim().to_owned(),
+                        notes: String::new(),
+                    }
+                };
+
+                if db.save_trip(new_trip.clone()).await.is_ok() {
+                    let updated_trips = db.get_trips().await.unwrap_or_else(|_| {
+                        let mut next = trips.to_vec();
+                        next.retain(|t| t.id != new_trip.id);
+                        next.push(new_trip.clone());
+                        next
+                    });
+                    return (new_trip.id, new_trip.name, true, updated_trips);
+                }
+            }
+
+            // `action == "existing"` (or fallback): match by trip_id, then by trip_name.
+            if let Some(ref tid) = td.trip_id {
+                if let Some(found) = trips.iter().find(|t| t.id == *tid) {
+                    return (found.id.clone(), found.name.clone(), false, trips.to_vec());
+                }
+            }
+            if !td.trip_name.trim().is_empty() {
+                if let Some(found) = trips
+                    .iter()
+                    .find(|t| t.name.trim().eq_ignore_ascii_case(td.trip_name.trim()))
+                {
+                    return (found.id.clone(), found.name.clone(), false, trips.to_vec());
+                }
+            }
+        }
+
+        let fallback_name = trips
+            .iter()
+            .find(|t| t.id == fallback_trip_id)
+            .map_or_else(|| "Upcoming Trip".to_owned(), |t| t.name.clone());
+        (
+            fallback_trip_id.to_owned(),
+            fallback_name,
+            false,
+            trips.to_vec(),
+        )
+    }
+
+    fn format_trip_recommendation_block(decision: Option<&TripDecision>) -> String {
+        let Some(td) = decision else {
+            return String::new();
+        };
+        if td.trip_name.trim().is_empty() {
+            return String::new();
+        }
+        let mut block = String::new();
+        let label = if td.action == "create_new" {
+            format!("Create new trip \"{}\"", td.trip_name.trim())
+        } else {
+            format!("Add to existing trip \"{}\"", td.trip_name.trim())
+        };
+        block.push_str(&format!("\n\nMy #1 recommendation: {label}"));
+        if !td.reason.trim().is_empty() {
+            block.push_str(&format!("\n  Why: {}", td.reason.trim()));
+        }
+        if !td.alternatives.is_empty() {
+            block.push_str("\nOther possibilities:");
+            for alt in &td.alternatives {
+                block.push_str(&format!("\n  - {alt}"));
+            }
+        }
+        block
     }
 
     fn infer_trip_from_reply<'a>(reply: &str, trips: &'a [Trip]) -> Option<&'a Trip> {
@@ -342,6 +547,8 @@ pub mod mailgun_webhook {
         existing: &'a [ItineraryEvent],
         trips: &'a [Trip],
         target_trip_id: &'a str,
+        target_trip_name: &'a str,
+        created_new_trip: bool,
         clean_sender: &'a str,
         base_subject: &'a str,
         admin_url: &'a str,
@@ -391,8 +598,13 @@ pub mod mailgun_webhook {
             }
         }
 
+        let trip_note = if ctx.created_new_trip {
+            format!("Created new trip \"{}\" and ", ctx.target_trip_name)
+        } else {
+            format!("Trip \"{}\": ", ctx.target_trip_name)
+        };
         let summary = format!(
-            "Successfully added {} event(s) and updated {} event(s).{}",
+            "{trip_note}added {} event(s) and updated {} event(s).{}",
             report.added,
             report.updated,
             if report.flagged_critical.is_empty() {
@@ -578,7 +790,7 @@ pub mod mailgun_webhook {
         let existing = db.get_events().await.unwrap_or_default();
         let trips = db.get_trips().await.unwrap_or_default();
 
-        // Handle quick reply commands (`discard` / `save anyway`) on an active thread.
+        // Handle quick reply commands (`discard` / `yes` / `new trip: ...`) on an active thread.
         if let Some(ref thread) = active_thread {
             let reply_opts = build_reply_options(&incoming_msg_id, &thread.message_ids, None);
             if is_discard_command(&email_body) {
@@ -594,7 +806,20 @@ pub mod mailgun_webhook {
                 return (StatusCode::OK, "Draft discarded").into_response();
             }
 
-            if is_override_save_command(&email_body) && !thread.pending_drafts.is_empty() {
+            let explicit_new_trip =
+                extract_explicit_new_trip_command(&email_body).map(|name| TripDecision {
+                    action: "create_new".to_owned(),
+                    trip_id: None,
+                    trip_name: name,
+                    start_date: String::new(),
+                    end_date: String::new(),
+                    reason: "Requested explicitly by traveler".to_owned(),
+                    alternatives: Vec::new(),
+                });
+
+            if (is_accept_top_recommendation(&email_body) || explicit_new_trip.is_some())
+                && !thread.pending_drafts.is_empty()
+            {
                 let incoming: Vec<IncomingEvent> = thread
                     .pending_drafts
                     .iter()
@@ -603,10 +828,24 @@ pub mod mailgun_webhook {
                     .collect();
                 let conflicts = detect_policy_conflicts(&existing, &incoming);
                 if conflicts.is_empty() {
+                    let chosen_decision = explicit_new_trip
+                        .as_ref()
+                        .or(thread.suggested_trip.as_ref());
+                    let (resolved_id, resolved_name, created_new, updated_trips) =
+                        resolve_or_create_trip(
+                            &db,
+                            &trips,
+                            &existing,
+                            chosen_decision,
+                            &thread.trip_id,
+                        )
+                        .await;
                     let ctx = PublishReplyContext {
                         existing: &existing,
-                        trips: &trips,
-                        target_trip_id: &thread.trip_id,
+                        trips: &updated_trips,
+                        target_trip_id: &resolved_id,
+                        target_trip_name: &resolved_name,
+                        created_new_trip: created_new,
                         clean_sender: &clean_sender,
                         base_subject: &base_subject,
                         admin_url: &admin_url,
@@ -630,7 +869,8 @@ pub mod mailgun_webhook {
             }
         }
 
-        // Determine target trip (respecting thread's trip or explicit trip name in reply).
+        // Determine default trip context (Gemini still sees ALL trips and can
+        // recommend switching to another existing trip or creating a new one).
         let default_trip_id = trips
             .first()
             .map_or_else(|| DEFAULT_TRIP_ID.to_owned(), |t| t.id.clone());
@@ -649,11 +889,6 @@ pub mod mailgun_webhook {
             .iter()
             .find(|t| t.id == target_trip_id)
             .map_or_else(|| "Upcoming Trip".to_owned(), |t| t.name.clone());
-        let other_trips: Vec<_> = trips
-            .iter()
-            .filter(|t| t.id != target_trip_id)
-            .cloned()
-            .collect();
 
         let (turn_input, prior_history, prior_drafts) = match &active_thread {
             Some(thread) => (
@@ -678,7 +913,7 @@ pub mod mailgun_webhook {
             &prior_drafts,
             &existing,
             &target_trip_name,
-            &other_trips,
+            &trips,
             false,
             "email",
         )
@@ -710,10 +945,12 @@ pub mod mailgun_webhook {
                     } else {
                         notes.join("\n- ")
                     };
+                    let rec_block =
+                        format_trip_recommendation_block(outcome.trip_decision.as_ref());
                     history.push(ChatMessage {
                         role: "assistant".to_owned(),
                         content: format!(
-                            "Needs review ({} confidence): {summary_text}",
+                            "Needs review ({} confidence): {summary_text}{rec_block}",
                             outcome.confidence
                         ),
                     });
@@ -762,6 +999,7 @@ pub mod mailgun_webhook {
                             sender_email: clean_sender.clone(),
                             subject: base_subject.clone(),
                             trip_id: target_trip_id.clone(),
+                            suggested_trip: outcome.trip_decision.clone(),
                             history,
                             pending_drafts: drafts,
                             message_ids,
@@ -770,7 +1008,7 @@ pub mod mailgun_webhook {
                         .await;
 
                     let reply_body = format!(
-                        "Needs review before publishing ({} confidence):\n- {summary_text}\n\nSimply reply to this email to clarify (or reply \"save anyway\" to add the draft as-is, or \"discard\" to drop it).\nOpen Admin: {admin_url}/admin",
+                        "Needs review before publishing ({} confidence):\n- {summary_text}{rec_block}\n\nReply \"yes\" to go with my #1 recommendation, reply with specifics (e.g. a trip name or \"new trip: <name>\"), or reply \"discard\" to drop it.\nOpen Admin: {admin_url}/admin",
                         outcome.confidence,
                     );
                     let _ = send_mailgun_threaded_email(
@@ -793,10 +1031,22 @@ pub mod mailgun_webhook {
                     .map_or_else(Vec::new, |t| t.message_ids.clone());
                 let reply_opts = build_reply_options(&incoming_msg_id, &prior_ids, None);
 
+                let (resolved_id, resolved_name, created_new, updated_trips) =
+                    resolve_or_create_trip(
+                        &db,
+                        &trips,
+                        &existing,
+                        outcome.trip_decision.as_ref(),
+                        &target_trip_id,
+                    )
+                    .await;
+
                 let ctx = PublishReplyContext {
                     existing: &existing,
-                    trips: &trips,
-                    target_trip_id: &target_trip_id,
+                    trips: &updated_trips,
+                    target_trip_id: &resolved_id,
+                    target_trip_name: &resolved_name,
+                    created_new_trip: created_new,
                     clean_sender: &clean_sender,
                     base_subject: &base_subject,
                     admin_url: &admin_url,
@@ -999,9 +1249,20 @@ pub mod mailgun_webhook {
                     "<thread-a1b2c3d4-1@mg.zachary-ernst.dev>".to_owned()
                 ]
             );
-            assert!(is_discard_command("  Discard "));
-            assert!(is_override_save_command("save anyway"));
-            assert!(!is_override_save_command("Yes, that's the Lisbon trip"));
+            assert!(is_discard_command("  Discard! "));
+            assert!(is_accept_top_recommendation("yes"));
+            assert!(is_accept_top_recommendation("Yes."));
+            assert!(is_accept_top_recommendation("1"));
+            assert!(is_accept_top_recommendation("save anyway"));
+            assert!(!is_accept_top_recommendation("Yes, that's the Lisbon trip"));
+            assert_eq!(
+                extract_explicit_new_trip_command("New trip: Europe Spring 2027"),
+                Some("Europe Spring 2027".to_owned())
+            );
+            assert_eq!(
+                extract_explicit_new_trip_command("Yes, add it to Rome"),
+                None
+            );
         }
 
         #[tokio::test]
@@ -1019,6 +1280,7 @@ pub mod mailgun_webhook {
                 sender_email: "zernst3@live.com".to_owned(),
                 subject: "Delta Flight Receipt".to_owned(),
                 trip_id: DEFAULT_TRIP_ID.to_owned(),
+                suggested_trip: None,
                 history: vec![ChatMessage {
                     role: "user".to_owned(),
                     content: "Forwarded flight".to_owned(),
@@ -1061,6 +1323,70 @@ pub mod mailgun_webhook {
                 .await
                 .unwrap();
             assert!(after_delete.is_none());
+
+            let _ = std::fs::remove_file(tmp);
+        }
+
+        #[tokio::test]
+        async fn resolve_or_create_trip_renames_empty_default_and_creates_new_trips() {
+            use crate::backend::database::server_db::LocalJsonDb;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_trip_resolve_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let trips = db.get_trips().await.unwrap();
+
+            // 1. Empty default placeholder gets renamed cleanly instead of leaving an orphan tab.
+            let create_rome = TripDecision {
+                action: "create_new".to_owned(),
+                trip_id: None,
+                trip_name: "Rome — Feb 2027".to_owned(),
+                start_date: "2027-02-18".to_owned(),
+                end_date: "2027-02-28".to_owned(),
+                reason: "First real trip".to_owned(),
+                alternatives: Vec::new(),
+            };
+            let (id1, name1, created1, trips1) =
+                resolve_or_create_trip(&db, &trips, &[], Some(&create_rome), DEFAULT_TRIP_ID).await;
+            assert!(created1);
+            assert_eq!(id1, DEFAULT_TRIP_ID);
+            assert_eq!(name1, "Rome — Feb 2027");
+            assert_eq!(trips1.len(), 1);
+
+            // 2. Second new trip creates a distinct trip record.
+            let create_warsaw = TripDecision {
+                action: "create_new".to_owned(),
+                trip_id: None,
+                trip_name: "Warsaw — Mar 2027".to_owned(),
+                start_date: "2027-03-10".to_owned(),
+                end_date: "2027-03-20".to_owned(),
+                reason: "Separate trip".to_owned(),
+                alternatives: vec!["Add to existing trip: Rome — Feb 2027".to_owned()],
+            };
+            let (id2, name2, created2, trips2) =
+                resolve_or_create_trip(&db, &trips1, &[], Some(&create_warsaw), &id1).await;
+            assert!(created2);
+            assert_ne!(id2, id1);
+            assert_eq!(name2, "Warsaw — Mar 2027");
+            assert_eq!(trips2.len(), 2);
+
+            // 3. Requesting same trip name again reuses existing trip (no duplicate).
+            let (id3, name3, created3, trips3) =
+                resolve_or_create_trip(&db, &trips2, &[], Some(&create_warsaw), &id1).await;
+            assert!(!created3);
+            assert_eq!(id3, id2);
+            assert_eq!(name3, "Warsaw — Mar 2027");
+            assert_eq!(trips3.len(), 2);
+
+            // 4. Formatting recommendation block includes #1, why, and alternatives.
+            let rec_block = format_trip_recommendation_block(Some(&create_warsaw));
+            assert!(
+                rec_block.contains("My #1 recommendation: Create new trip \"Warsaw — Mar 2027\"")
+            );
+            assert!(rec_block.contains("Other possibilities:"));
+            assert!(rec_block.contains("Rome — Feb 2027"));
 
             let _ = std::fs::remove_file(tmp);
         }
