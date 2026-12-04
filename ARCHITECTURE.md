@@ -211,7 +211,7 @@ Inbound mail forwarded to `trips@<MAILGUN_DOMAIN>` is routed by Mailgun to `POST
 | `ITINERARY_TRAVELER_NAME` | `Zach` | Traveler display name in the family viewer & push alerts |
 | `ITINERARY_VIEWER_PASSPHRASE` | *(required to publish)* | Shared family encryption passphrase (min 6 chars) |
 | `GEMINI_API_KEY` | *(required unless mock)* | Gemini Developer API key |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model identifier |
+| `GEMINI_MODEL` | `gemini-flash-lite-latest` | Evergreen Gemini Flash-Lite alias (auto-tracks newest Flash-Lite) |
 | `AI_MODE` | *(unset)* | Set `mock` for offline testing with zero API calls |
 | `JWT_SECRET` | *(required in prod)* | 32+ char HMAC-SHA256 signing secret for admin JWTs |
 | `MAILGUN_DOMAIN` | *(unset)* | Verified Mailgun sending/receiving domain (e.g., `mg.yourdomain.dev`) |
@@ -239,7 +239,7 @@ Inbound mail forwarded to `trips@<MAILGUN_DOMAIN>` is routed by Mailgun to `POST
 | `CHECKIN_DELAY_INTERVAL_MINS` | `30` | Minutes between indefinite-delay reminders |
 | `CHECKIN_MAX_REMINDERS` | `8` | Max reminder pings per event phase |
 | `CHECKIN_WINDOW_HOURS` | `6` | Hours after trigger during which reminders stay active |
-| `GEMINI_FALLBACK_MODELS` | `gemini-3.1-flash-lite` | Comma-separated fallback models tried if primary hits 503/429 (`none` disables) |
+| `GEMINI_FALLBACK_MODELS` | `gemini-3.1-flash-lite` | Comma-separated lower-tier fallback models tried if primary hits 503/429 (`none` disables) |
 | `GEMINI_MAX_RETRIES` | `2` | Exponential-backoff retries per model on transient 429/5xx errors |
 | `GEMINI_RETRY_BASE_SECS` | `2` | Base delay (seconds) between transient Gemini retries |
 | `GEMINI_TIMEOUT_SECS` | `60` | Per-attempt HTTP timeout (seconds) for Gemini requests |

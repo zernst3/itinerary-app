@@ -27,7 +27,7 @@ pub mod ai_client {
     use std::time::Duration;
 
     const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
-    pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
+    pub const DEFAULT_GEMINI_MODEL: &str = "gemini-flash-lite-latest";
 
     /// Explicit carrier / live-tracker domain allow-list so a prompt-injected
     /// email can never plant phishing URLs into the family viewer.

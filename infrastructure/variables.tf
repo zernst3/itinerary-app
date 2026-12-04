@@ -84,9 +84,9 @@ variable "gemini_api_key" {
 }
 
 variable "gemini_model" {
-  description = "Gemini model ID."
+  description = "Gemini model ID (evergreen alias by default so model upgrades require zero code edits)."
   type        = string
-  default     = "gemini-3.5-flash-lite"
+  default     = "gemini-flash-lite-latest"
 }
 
 variable "jwt_secret" {
