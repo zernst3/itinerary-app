@@ -6,8 +6,8 @@ pub mod mailgun_webhook {
     use crate::backend::merge::{apply_incoming_events_with_policy, detect_policy_conflicts};
     use crate::backend::publish::publish_encrypted_snapshot;
     use axum::{
-        extract::{Multipart, State},
-        http::StatusCode,
+        extract::{Form, FromRequest, Multipart, Request, State},
+        http::{header, StatusCode},
         response::IntoResponse,
     };
     use hmac::{Hmac, Mac};
@@ -42,11 +42,150 @@ pub mod mailgun_webhook {
         lower.contains("dmarc=fail") || lower.contains("dmarc=temperror")
     }
 
+    /// Extract key/value form fields from EITHER `multipart/form-data` (emails
+    /// with attachments) OR `application/x-www-form-urlencoded` (Mailgun's
+    /// default for emails without attachments).
+    async fn extract_mailgun_fields(
+        req: Request,
+        content_type: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let lower_ct = content_type.to_ascii_lowercase();
+        if lower_ct.starts_with("multipart/form-data") {
+            let mut multipart = Multipart::from_request(req, &())
+                .await
+                .map_err(|e| format!("multipart extraction failed: {e}"))?;
+            let mut fields = Vec::new();
+            while let Ok(Some(field)) = multipart.next_field().await {
+                let name = field.name().unwrap_or("").to_owned();
+                if name.is_empty() {
+                    continue;
+                }
+                if let Ok(text) = field.text().await {
+                    fields.push((name, text));
+                }
+            }
+            Ok(fields)
+        } else {
+            let Form(fields) = Form::<Vec<(String, String)>>::from_request(req, &())
+                .await
+                .map_err(|e| format!("form extraction failed: {e}"))?;
+            Ok(fields)
+        }
+    }
+
+    /// Convert HTML-only airline/hotel emails to readable plain text when
+    /// `body-plain` and `stripped-text` are empty.
+    #[must_use]
+    pub fn strip_html_to_text(html: &str) -> String {
+        let mut out = String::with_capacity(html.len().min(16_384));
+        let mut chars = html.chars().peekable();
+        let mut skip_tag: Option<&'static str> = None;
+
+        while let Some(c) = chars.next() {
+            if c == '<' {
+                let mut tag = String::new();
+                for tc in chars.by_ref() {
+                    if tc == '>' {
+                        break;
+                    }
+                    tag.push(tc);
+                }
+                let lower = tag.trim().to_ascii_lowercase();
+                if let Some(closing) = skip_tag {
+                    if lower.starts_with(closing) {
+                        skip_tag = None;
+                    }
+                    continue;
+                }
+                if lower.starts_with("style") && !lower.ends_with('/') {
+                    skip_tag = Some("/style");
+                    continue;
+                }
+                if lower.starts_with("script") && !lower.ends_with('/') {
+                    skip_tag = Some("/script");
+                    continue;
+                }
+                let tag_name = lower
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if matches!(
+                    tag_name,
+                    "br" | "br/" | "p" | "div" | "tr" | "li" | "h1" | "h2" | "h3" | "h4" | "td"
+                ) {
+                    out.push('\n');
+                }
+            } else if skip_tag.is_none() {
+                out.push(c);
+            }
+        }
+
+        let decoded = out
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'");
+
+        let mut cleaned_lines = Vec::new();
+        for line in decoded.lines() {
+            let trimmed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !trimmed.is_empty() {
+                cleaned_lines.push(trimmed);
+            }
+        }
+        cleaned_lines.join("\n")
+    }
+
+    /// Pick the best non-empty body from Mailgun's parsed fields.
+    #[must_use]
+    pub fn select_email_body(
+        body_plain: &str,
+        stripped_text: &str,
+        body_html: &str,
+        stripped_html: &str,
+    ) -> String {
+        if !body_plain.trim().is_empty() {
+            return body_plain.to_owned();
+        }
+        if !stripped_text.trim().is_empty() {
+            return stripped_text.to_owned();
+        }
+        let html_text = strip_html_to_text(body_html);
+        if !html_text.trim().is_empty() {
+            return html_text;
+        }
+        strip_html_to_text(stripped_html)
+    }
+
     pub async fn handle_inbound_email(
         State(db): State<Arc<dyn ItineraryDb>>,
-        mut multipart: Multipart,
+        req: Request,
     ) -> impl IntoResponse {
-        let mut email_body = String::new();
+        let content_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+
+        tracing::info!(content_type = %content_type, "Received /api/ingest Mailgun webhook");
+
+        let fields = match extract_mailgun_fields(req, &content_type).await {
+            Ok(f) => f,
+            Err(err) => {
+                tracing::warn!(content_type = %content_type, error = %err, "Failed to parse Mailgun webhook payload");
+                return (StatusCode::BAD_REQUEST, "Malformed webhook payload").into_response();
+            }
+        };
+
+        let mut body_plain = String::new();
+        let mut stripped_text = String::new();
+        let mut body_html = String::new();
+        let mut stripped_html = String::new();
         let mut subject = String::new();
         let mut sender = String::new();
         let mut token = String::new();
@@ -54,24 +193,24 @@ pub mod mailgun_webhook {
         let mut signature = String::new();
         let mut auth_headers = String::new();
 
-        while let Ok(Some(field)) = multipart.next_field().await {
-            let name = field.name().unwrap_or("").to_owned();
-            if let Ok(text) = field.text().await {
-                match name.as_str() {
-                    "body-plain" => email_body = text,
-                    "subject" => subject = text,
-                    "sender" | "from" if sender.is_empty() || name == "sender" => {
-                        sender = text;
-                    }
-                    "token" => token = text,
-                    "timestamp" => timestamp = text,
-                    "signature" => signature = text,
-                    "Authentication-Results" | "X-Mailgun-Dmarc" | "message-headers" => {
-                        auth_headers.push('\n');
-                        auth_headers.push_str(&text);
-                    }
-                    _ => {}
+        for (name, text) in fields {
+            match name.as_str() {
+                "body-plain" => body_plain = text,
+                "stripped-text" => stripped_text = text,
+                "body-html" => body_html = text,
+                "stripped-html" => stripped_html = text,
+                "subject" => subject = text,
+                "sender" | "from" | "From" if sender.is_empty() || name == "sender" => {
+                    sender = text;
                 }
+                "token" => token = text,
+                "timestamp" => timestamp = text,
+                "signature" => signature = text,
+                "Authentication-Results" | "X-Mailgun-Dmarc" | "message-headers" => {
+                    auth_headers.push('\n');
+                    auth_headers.push_str(&text);
+                }
+                _ => {}
             }
         }
 
@@ -130,7 +269,9 @@ pub mod mailgun_webhook {
         }
 
         // 4. Parse with Gemini (strictly additive / fill-blanks-only; never alters permissions).
+        let email_body = select_email_body(&body_plain, &stripped_text, &body_html, &stripped_html);
         if email_body.trim().is_empty() {
+            tracing::warn!(sender = %clean_sender, "Rejected inbound email with empty body");
             return (StatusCode::BAD_REQUEST, "Empty email body").into_response();
         }
 
@@ -191,6 +332,10 @@ pub mod mailgun_webhook {
                         &reply_body,
                     )
                     .await;
+                    tracing::info!(
+                        confidence = %outcome.confidence,
+                        "Flagged inbound email for review and emailed sender"
+                    );
                     return (StatusCode::OK, "Flagged for review; notified sender").into_response();
                 }
 
@@ -251,6 +396,12 @@ pub mod mailgun_webhook {
                     &format!("{summary}\n\nView Admin: {admin_url}/admin"),
                 )
                 .await;
+
+                tracing::info!(
+                    added = report.added,
+                    updated = report.updated,
+                    "Processed inbound email and published snapshot"
+                );
 
                 (
                     StatusCode::OK,
@@ -319,6 +470,116 @@ pub mod mailgun_webhook {
             assert!(!dmarc_explicitly_failed(
                 "mx.mailgun.org; dkim=pass; spf=pass; dmarc=pass"
             ));
+        }
+
+        /// Regression test (`PROC-REGRESSION-TEST-1`): Mailgun sends
+        /// `application/x-www-form-urlencoded` whenever a forwarded email has
+        /// no attachments. `/api/ingest` MUST accept urlencoded form payloads
+        /// (not reject them with 400 from a Multipart-only extractor).
+        #[tokio::test]
+        async fn ingest_accepts_urlencoded_mailgun_payloads() {
+            use crate::backend::database::server_db::LocalJsonDb;
+            use crate::server::build_api_router;
+            use axum::body::Body;
+            use axum::http::{header, Request};
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_mailgun_urlencoded_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            // Do not rely on env vars that might conflict with other tests:
+            // with an unwhitelisted sender and LOCAL_DEV=true (or unset signing key),
+            // a working handler reaches auth/signature validation (401/503), whereas
+            // the Multipart-only extractor immediately fails with 400 Invalid boundary.
+            let app = build_api_router(db);
+
+            let form_body = "sender=unknown%40example.com&subject=Flight+Confirmation&body-plain=Flight+DL42+to+Lisbon&token=tok1&timestamp=1700000000&signature=00";
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/ingest")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form_body))
+                .unwrap();
+
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap();
+            let body_text = String::from_utf8_lossy(&body_bytes);
+
+            let _ = std::fs::remove_file(tmp);
+
+            assert!(
+                !body_text.contains("Invalid `boundary`")
+                    && !body_text.contains("multipart/form-data"),
+                "Expected /api/ingest to parse application/x-www-form-urlencoded, got {status}: {body_text}"
+            );
+        }
+
+        #[tokio::test]
+        async fn ingest_accepts_multipart_mailgun_payloads() {
+            use crate::backend::database::server_db::LocalJsonDb;
+            use crate::server::build_api_router;
+            use axum::body::Body;
+            use axum::http::{header, Request};
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_mailgun_multipart_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let app = build_api_router(db);
+
+            let boundary = "----MailgunTestBoundary";
+            let multipart_body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"sender\"\r\n\r\nunknown@example.com\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"subject\"\r\n\r\nHotel Booking\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"body-plain\"\r\n\r\nCheck-in June 15\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\ntok1\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"timestamp\"\r\n\r\n1700000000\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"signature\"\r\n\r\n00\r\n\
+                 --{boundary}--\r\n"
+            );
+
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/ingest")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart_body))
+                .unwrap();
+
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap();
+            let body_text = String::from_utf8_lossy(&body_bytes);
+
+            let _ = std::fs::remove_file(tmp);
+
+            assert!(
+                !body_text.contains("Malformed webhook payload"),
+                "Expected /api/ingest to parse multipart/form-data, got {status}: {body_text}"
+            );
+        }
+
+        #[test]
+        fn select_email_body_falls_back_to_stripped_html() {
+            let html = "<html><head><style>body{color:red}</style></head><body><h1>Delta Flight DL42</h1><p>JFK &rarr; LIS &amp; Return</p><div>Departs 9:15 PM</div></body></html>";
+            let selected = select_email_body("   ", "", html, "");
+            assert!(selected.contains("Delta Flight DL42"));
+            assert!(selected.contains("JFK"));
+            assert!(selected.contains("& Return"));
+            assert!(selected.contains("Departs 9:15 PM"));
+            assert!(!selected.contains("color:red"));
+            assert!(!selected.contains("<h1>"));
         }
     }
 }

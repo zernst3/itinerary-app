@@ -1170,6 +1170,14 @@ pub mod server {
                 "/robots.txt",
                 get(|| family_doc_asset_handler("docs/robots.txt", "text/plain; charset=utf-8")),
             )
+            .route(
+                "/favicon.ico",
+                get(|| family_doc_asset_handler("docs/icons/icon-192.png", "image/png")),
+            )
+            .route(
+                "/apple-touch-icon.png",
+                get(|| family_doc_asset_handler("docs/icons/apple-touch-icon.png", "image/png")),
+            )
             .route("/api/auth/mode", get(auth_mode_handler))
             .route(
                 "/api/trips",
@@ -1205,7 +1213,8 @@ pub mod server {
             .route("/api/backup/now", post(backup_now_handler))
             .route(
                 "/api/ingest",
-                post(crate::backend::mailgun_webhook::handle_inbound_email),
+                post(crate::backend::mailgun_webhook::handle_inbound_email)
+                    .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
             )
             .layer(axum::Extension(backup))
             .with_state(db)
