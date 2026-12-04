@@ -7,13 +7,20 @@ on:
 
 jobs:
   ping-checkins:
+    if: ${{ vars.AZURE_APP_URL != '' }}
     runs-on: ubuntu-latest
     steps:
       - name: Trigger /api/cron/checkins on Azure Container App
-        if: ${{ secrets.AZURE_APP_URL != '' && secrets.CRON_SECRET != '' }}
+        env:
+          AZURE_APP_URL: ${{ vars.AZURE_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "CRON_SECRET not configured yet; skipping."
+            exit 0
+          fi
           curl --fail --silent --show-error \
             -X POST \
-            -H "X-Cron-Secret: ${{ secrets.CRON_SECRET }}" \
-            "${{ secrets.AZURE_APP_URL }}/api/cron/checkins"
+            -H "X-Cron-Secret: ${CRON_SECRET}" \
+            "${AZURE_APP_URL}/api/cron/checkins"
           echo ""

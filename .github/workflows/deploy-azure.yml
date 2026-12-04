@@ -13,6 +13,7 @@ on:
       - 'Cargo.lock'
       - 'Dioxus.toml'
       - 'Dockerfile'
+      - '.github/workflows/deploy-azure.yml'
   workflow_dispatch:
 
 permissions:
@@ -50,7 +51,7 @@ jobs:
             ${{ env.IMAGE }}:latest
 
       - name: Azure login (OIDC)
-        if: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_SUBSCRIPTION_ID != '' }}
+        if: ${{ vars.CONTAINER_APP_NAME != '' && vars.RESOURCE_GROUP != '' }}
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -58,7 +59,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Roll out to Azure Container App
-        if: ${{ secrets.AZURE_CLIENT_ID != '' && vars.CONTAINER_APP_NAME != '' && vars.RESOURCE_GROUP != '' }}
+        if: ${{ vars.CONTAINER_APP_NAME != '' && vars.RESOURCE_GROUP != '' }}
         run: |
           az containerapp update \
             --name "${{ vars.CONTAINER_APP_NAME }}" \
