@@ -4,6 +4,7 @@ pub mod mailgun_webhook {
     use crate::backend::auth::auth_service::{
         is_local_dev, send_mailgun_threaded_email, MailgunReplyOptions,
     };
+    use crate::backend::config::AppConfig;
     use crate::backend::database::server_db::{ItineraryDb, DEFAULT_TRIP_ID};
     use crate::backend::merge::{
         apply_incoming_events_with_policy, detect_policy_conflicts, IncomingEvent,
@@ -954,8 +955,9 @@ pub mod mailgun_webhook {
                             outcome.confidence
                         ),
                     });
-                    if history.len() > 12 {
-                        let excess = history.len() - 12;
+                    let max_history = AppConfig::from_env().email_thread_max_history;
+                    if history.len() > max_history {
+                        let excess = history.len() - max_history;
                         history.drain(0..excess);
                     }
 

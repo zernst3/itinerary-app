@@ -1,5 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod auth_service {
+    use crate::backend::config::AppConfig;
     use crate::models::UserSession;
     use base64::Engine as _;
     use hmac::{Hmac, Mac};
@@ -50,7 +51,8 @@ pub mod auth_service {
         let code_str = code.to_string();
 
         if let Ok(mut store) = OTP_STORE.lock() {
-            let expiry = Instant::now() + Duration::from_secs(600);
+            let ttl_secs = AppConfig::from_env().otp_ttl_secs;
+            let expiry = Instant::now() + Duration::from_secs(ttl_secs);
             store.insert(email.trim().to_lowercase(), (code_str.clone(), expiry));
         }
 

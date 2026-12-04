@@ -54,6 +54,7 @@ pub mod server {
     use crate::backend::checkin_push::{
         dispatch_web_pushes, evaluate_checkin_reminders, ReminderPolicy, VapidConfig,
     };
+    use crate::backend::config::AppConfig;
     use crate::backend::database::server_db::{ItineraryDb, LocalJsonDb, DEFAULT_TRIP_ID};
     use crate::backend::github_sync::{push_encrypted_snapshot_to_github, GitHubSyncConfig};
     use crate::backend::inbox::{
@@ -1018,7 +1019,7 @@ pub mod server {
             }
         };
 
-        let eval = evaluate_checkin_reminders(&events, now, ReminderPolicy::default());
+        let eval = evaluate_checkin_reminders(&events, now, ReminderPolicy::from_env());
         let mut admin_pings_sent = 0usize;
 
         if !eval.due.is_empty() {
@@ -1213,8 +1214,11 @@ pub mod server {
             .route("/api/backup/now", post(backup_now_handler))
             .route(
                 "/api/ingest",
-                post(crate::backend::mailgun_webhook::handle_inbound_email)
-                    .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
+                post(crate::backend::mailgun_webhook::handle_inbound_email).layer(
+                    axum::extract::DefaultBodyLimit::max(
+                        AppConfig::from_env().email_ingest_max_body_bytes,
+                    ),
+                ),
             )
             .layer(axum::Extension(backup))
             .with_state(db)

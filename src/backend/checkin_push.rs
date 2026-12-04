@@ -18,6 +18,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use serde_json::json;
 
+use crate::backend::config::AppConfig;
 use crate::models::{
     CheckInStatus, EventStatus, ItineraryEvent, PushSubscriptionRecord, VapidKeyResponse,
 };
@@ -32,11 +33,25 @@ pub struct ReminderPolicy {
 
 impl Default for ReminderPolicy {
     fn default() -> Self {
+        let cfg = AppConfig::default();
         Self {
-            arrival_interval_mins: 15,
-            delay_interval_mins: 30,
-            max_reminders: 8,
-            window_hours_after_trigger: 6,
+            arrival_interval_mins: cfg.checkin_arrival_interval_mins,
+            delay_interval_mins: cfg.checkin_delay_interval_mins,
+            max_reminders: cfg.checkin_max_reminders,
+            window_hours_after_trigger: cfg.checkin_window_hours,
+        }
+    }
+}
+
+impl ReminderPolicy {
+    #[must_use]
+    pub fn from_env() -> Self {
+        let cfg = AppConfig::from_env();
+        Self {
+            arrival_interval_mins: cfg.checkin_arrival_interval_mins,
+            delay_interval_mins: cfg.checkin_delay_interval_mins,
+            max_reminders: cfg.checkin_max_reminders,
+            window_hours_after_trigger: cfg.checkin_window_hours,
         }
     }
 }

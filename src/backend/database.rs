@@ -5,6 +5,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server_db {
+    use crate::backend::config::AppConfig;
     use crate::models::{
         EmailDraftThread, EventStatus, ItineraryEvent, PushSubscriptionRecord, Trip, WhitelistEmail,
     };
@@ -334,9 +335,10 @@ pub mod server_db {
             ref_id: Option<&str>,
             message_ids: &[String],
         ) -> anyhow::Result<Option<EmailDraftThread>> {
+            let cfg = AppConfig::from_env();
             let sender_norm = sender_email.trim().to_lowercase();
             let ref_norm = ref_id.map(|r| r.trim().to_lowercase());
-            let cutoff = chrono::Utc::now() - chrono::Duration::hours(72);
+            let cutoff = chrono::Utc::now() - chrono::Duration::hours(cfg.email_thread_ttl_hours);
             let data = self.state.read().await;
 
             if let Some(ref_key) = ref_norm.as_deref() {
@@ -367,13 +369,14 @@ pub mod server_db {
         }
 
         async fn save_email_thread(&self, thread: EmailDraftThread) -> anyhow::Result<()> {
-            let cutoff = chrono::Utc::now() - chrono::Duration::hours(72);
+            let cfg = AppConfig::from_env();
+            let cutoff = chrono::Utc::now() - chrono::Duration::hours(cfg.email_thread_ttl_hours);
             let mut data = self.state.write().await;
             data.email_threads
                 .retain(|t| t.updated_at >= cutoff && !t.id.eq_ignore_ascii_case(&thread.id));
             data.email_threads.push(thread);
-            if data.email_threads.len() > 50 {
-                let excess = data.email_threads.len() - 50;
+            if data.email_threads.len() > cfg.email_thread_max_active {
+                let excess = data.email_threads.len() - cfg.email_thread_max_active;
                 data.email_threads.drain(0..excess);
             }
             drop(data);

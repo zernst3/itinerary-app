@@ -14,6 +14,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ai_client {
+    use crate::backend::config::AppConfig;
     use crate::backend::merge::IncomingEvent;
     use crate::backend::scrub::strip_sensitive_travel_pii;
     use crate::models::{
@@ -324,6 +325,54 @@ pub mod ai_client {
             },
             "required": ["confidence", "questions", "events"]
         })
+    }
+
+    /// Filter historical events and trips out of Gemini's prompt context when
+    /// they ended more than `lookback_days` before `now` (while keeping undated
+    /// drafts, active/upcoming trips, and all recent history). A value of `0`
+    /// disables pruning and returns everything.
+    #[must_use]
+    pub fn filter_context_by_lookback(
+        events: &[ItineraryEvent],
+        trips: &[Trip],
+        now: DateTime<Utc>,
+        lookback_days: i64,
+    ) -> (Vec<ItineraryEvent>, Vec<Trip>) {
+        if lookback_days <= 0 {
+            return (events.to_vec(), trips.to_vec());
+        }
+        let cutoff = now - chrono::Duration::days(lookback_days);
+        let cutoff_date = cutoff.date_naive();
+
+        let kept_events: Vec<ItineraryEvent> = events
+            .iter()
+            .filter(|ev| match ev.end_time.or(ev.start_time) {
+                Some(effective_end) => effective_end >= cutoff,
+                None => true,
+            })
+            .cloned()
+            .collect();
+
+        let kept_trips: Vec<Trip> = trips
+            .iter()
+            .filter(|trip| {
+                let has_kept_event = kept_events.iter().any(|ev| ev.trip_id == trip.id);
+                if has_kept_event {
+                    return true;
+                }
+                let end_parsed =
+                    chrono::NaiveDate::parse_from_str(trip.end_date.trim(), "%Y-%m-%d").ok();
+                let start_parsed =
+                    chrono::NaiveDate::parse_from_str(trip.start_date.trim(), "%Y-%m-%d").ok();
+                match end_parsed.or(start_parsed) {
+                    Some(trip_end) => trip_end >= cutoff_date,
+                    None => true,
+                }
+            })
+            .cloned()
+            .collect();
+
+        (kept_events, kept_trips)
     }
 
     fn build_system_prompt(
@@ -648,18 +697,22 @@ pub mod ai_client {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_GEMINI_MODEL.to_owned());
 
-        let reference_year = chrono::Datelike::year(&Utc::now());
+        let cfg = AppConfig::from_env();
+        let now = Utc::now();
+        let (visible_events, visible_trips) =
+            filter_context_by_lookback(trip_events, other_trips, now, cfg.ai_context_lookback_days);
+        let reference_year = chrono::Datelike::year(&now);
         let system_prompt = build_system_prompt(
-            trip_events,
+            &visible_events,
             selected_trip_name,
-            other_trips,
+            &visible_trips,
             allow_edit_cancel,
             reference_year,
         );
 
         let mut contents: Vec<RequestContent> = Vec::new();
-        // Include up to the last 6 chat turns for clarification continuity.
-        let recent_start = history.len().saturating_sub(6);
+        // Include up to `AI_CHAT_HISTORY_LIMIT` prior turns for clarification continuity.
+        let recent_start = history.len().saturating_sub(cfg.ai_chat_history_limit);
         for msg in &history[recent_start..] {
             let trimmed = msg.content.trim();
             if trimmed.is_empty() {
@@ -1012,6 +1065,87 @@ pub mod ai_client {
             assert_eq!(td.trip_id.as_deref(), Some("europe-2027"));
             assert_eq!(td.trip_name, "Rome — Feb 2027");
             assert_eq!(td.alternatives, vec!["Create new trip: Warsaw — Mar 2027"]);
+        }
+
+        #[test]
+        fn lookback_filter_prunes_old_trips_and_events_while_keeping_recent_and_undated() {
+            use chrono::TimeZone;
+
+            let now = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap();
+            let old_trip = Trip {
+                id: "old-2025".to_owned(),
+                name: "Old 2025 Trip".to_owned(),
+                start_date: "2025-04-01".to_owned(),
+                end_date: "2025-04-15".to_owned(),
+                notes: String::new(),
+            };
+            let recent_trip = Trip {
+                id: "recent-2026".to_owned(),
+                name: "Recent Summer 2026".to_owned(),
+                start_date: "2026-08-01".to_owned(),
+                end_date: "2026-08-10".to_owned(),
+                notes: String::new(),
+            };
+            let undated_trip = Trip {
+                id: "new-trip".to_owned(),
+                name: "Upcoming Trip".to_owned(),
+                start_date: String::new(),
+                end_date: String::new(),
+                notes: String::new(),
+            };
+
+            let mk_event = |id: &str, trip_id: &str, start: Option<DateTime<Utc>>| ItineraryEvent {
+                id: id.to_owned(),
+                trip_id: trip_id.to_owned(),
+                title: id.to_owned(),
+                start_time: start,
+                end_time: start,
+                timezone: "UTC".to_owned(),
+                end_timezone: String::new(),
+                location_name: String::new(),
+                address: String::new(),
+                city: String::new(),
+                provider: String::new(),
+                who: String::new(),
+                booking_ref: String::new(),
+                tracking_number: String::new(),
+                tracking_url: String::new(),
+                details: String::new(),
+                event_type: EventType::Flight,
+                source: "ai".to_owned(),
+                status: EventStatus::Scheduled,
+                status_note: String::new(),
+                check_in_status: CheckInStatus::Pending,
+                check_in_eta: None,
+                last_reminded_at: None,
+                reminder_count: 0,
+            };
+
+            let events = vec![
+                mk_event(
+                    "ev-old",
+                    "old-2025",
+                    Some(Utc.with_ymd_and_hms(2025, 4, 2, 10, 0, 0).unwrap()),
+                ),
+                mk_event(
+                    "ev-recent",
+                    "recent-2026",
+                    Some(Utc.with_ymd_and_hms(2026, 8, 2, 10, 0, 0).unwrap()),
+                ),
+                mk_event("ev-undated", "new-trip", None),
+            ];
+            let trips = vec![old_trip, recent_trip, undated_trip];
+
+            let (kept_events, kept_trips) = filter_context_by_lookback(&events, &trips, now, 180);
+            assert_eq!(kept_events.len(), 2);
+            assert!(kept_events.iter().all(|e| e.id != "ev-old"));
+            assert_eq!(kept_trips.len(), 2);
+            assert!(kept_trips.iter().all(|t| t.id != "old-2025"));
+
+            // 0 disables lookback pruning completely.
+            let (all_events, all_trips) = filter_context_by_lookback(&events, &trips, now, 0);
+            assert_eq!(all_events.len(), 3);
+            assert_eq!(all_trips.len(), 3);
         }
     }
 }
