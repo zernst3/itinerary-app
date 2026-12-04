@@ -1,0 +1,13 @@
+# Copy to terraform.tfvars (gitignored) and fill in non-secret values.
+# Pass secrets via environment variables (`export TF_VAR_...=...`) so secrets
+# never touch disk in the repo!
+
+resource_group_name = "ItineraryApp"
+location            = "eastus"
+public_app_url      = "https://itinerary.zachary-ernst.dev"
+admin_emails        = "zernst3@gmail.com,zernst3@live.com"
+traveler_name       = "Zach"
+mailgun_domain      = "mg.zachary-ernst.dev"
+vapid_subject       = "mailto:zernst3@gmail.com"
+vapid_public_key    = ""
+ghcr_username       = ""

@@ -1084,6 +1084,61 @@ pub mod server {
         }
     }
 
+    async fn healthz_handler() -> impl IntoResponse {
+        (StatusCode::OK, "ok")
+    }
+
+    async fn family_viewer_html_handler() -> axum::response::Response {
+        match tokio::fs::read("docs/index.html").await {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => (StatusCode::NOT_FOUND, "Viewer page not found").into_response(),
+        }
+    }
+
+    async fn family_snapshot_json_handler() -> axum::response::Response {
+        let publish_path = std::env::var("ITINERARY_PUBLISH_PATH")
+            .unwrap_or_else(|_| "docs/itinerary.enc.json".to_owned());
+        match tokio::fs::read(&publish_path).await {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => (
+                StatusCode::NOT_FOUND,
+                "No published itinerary found yet (open /admin and click Publish).",
+            )
+                .into_response(),
+        }
+    }
+
+    async fn family_doc_asset_handler(
+        path: &'static str,
+        content_type: &'static str,
+    ) -> axum::response::Response {
+        match tokio::fs::read(path).await {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, content_type)],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
     /// Build the `/api/*` router (Axum 0.8 `{id}` syntax). Factored out so
     /// tests verify all routes without needing `dx`'s `public/` directory.
     pub fn build_api_router(db: Arc<dyn ItineraryDb>) -> Router {
@@ -1099,6 +1154,22 @@ pub mod server {
         backup: Arc<BackupManager>,
     ) -> Router {
         Router::new()
+            .route("/healthz", get(healthz_handler))
+            .route("/", get(family_viewer_html_handler))
+            .route("/index.html", get(family_viewer_html_handler))
+            .route("/itinerary.enc.json", get(family_snapshot_json_handler))
+            .route(
+                "/manifest.json",
+                get(|| family_doc_asset_handler("docs/manifest.json", "application/manifest+json")),
+            )
+            .route(
+                "/sw.js",
+                get(|| family_doc_asset_handler("docs/sw.js", "application/javascript")),
+            )
+            .route(
+                "/robots.txt",
+                get(|| family_doc_asset_handler("docs/robots.txt", "text/plain; charset=utf-8")),
+            )
             .route("/api/auth/mode", get(auth_mode_handler))
             .route(
                 "/api/trips",
@@ -1140,7 +1211,7 @@ pub mod server {
             .with_state(db)
     }
 
-    /// Build the main Axum Router (API + Dioxus SSR + static assets).
+    /// Build the main Axum Router (API + encrypted family viewer + Dioxus SSR + static assets).
     pub fn build_router() -> Router {
         let db_path =
             std::env::var("ITINERARY_DB_PATH").unwrap_or_else(|_| "local_db.json".to_owned());
@@ -1156,6 +1227,7 @@ pub mod server {
 
         let router: Router<FullstackState> = Router::new()
             .nest_service("/static", ServeDir::new("assets"))
+            .nest_service("/icons", ServeDir::new("docs/icons"))
             .nest_service("/preview", ServeDir::new("docs"))
             .serve_static_assets()
             .register_server_functions();

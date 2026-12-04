@@ -1,26 +1,37 @@
-name: Build & Deploy to Azure Container Apps
+name: Deploy to Azure Container Apps
 
+# Mirrors rust-portfolio: build image -> push to ghcr.io -> roll out to Azure
+# Container Apps using passwordless OIDC (no static Azure credentials).
 on:
-  workflow_dispatch:
   push:
     branches: [main]
     paths:
       - 'src/**'
       - 'assets/**'
+      - 'docs/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'Dioxus.toml'
       - 'Dockerfile'
+  workflow_dispatch:
 
 permissions:
+  id-token: write # required for azure/login OIDC
   contents: read
-  packages: write
+  packages: write # required to push to ghcr.io
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}/itinerary
 
 jobs:
-  build-and-deploy:
+  deploy:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Log in to GitHub Container Registry (ghcr.io)
         uses: docker/login-action@v3
@@ -29,27 +40,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push container image
+      - name: Build and push image to GHCR
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:${{ github.sha }}
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
 
-      - name: Deploy to Azure Container Apps (Consumption plan, minReplicas=0)
-        if: ${{ secrets.AZURE_CREDENTIALS != '' && secrets.AZURE_RESOURCE_GROUP != '' && secrets.AZURE_CONTAINER_APP_NAME != '' }}
+      - name: Azure login (OIDC)
+        if: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_SUBSCRIPTION_ID != '' }}
         uses: azure/login@v2
         with:
-          creds: ${{ secrets.AZURE_CREDENTIALS }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Update Azure Container App revision
-        if: ${{ secrets.AZURE_CREDENTIALS != '' && secrets.AZURE_RESOURCE_GROUP != '' && secrets.AZURE_CONTAINER_APP_NAME != '' }}
+      - name: Roll out to Azure Container App
+        if: ${{ secrets.AZURE_CLIENT_ID != '' && vars.CONTAINER_APP_NAME != '' && vars.RESOURCE_GROUP != '' }}
         run: |
           az containerapp update \
-            --name "${{ secrets.AZURE_CONTAINER_APP_NAME }}" \
-            --resource-group "${{ secrets.AZURE_RESOURCE_GROUP }}" \
-            --image "ghcr.io/${{ github.repository }}:${{ github.sha }}" \
-            --min-replicas 0 \
-            --max-replicas 1
+            --name "${{ vars.CONTAINER_APP_NAME }}" \
+            --resource-group "${{ vars.RESOURCE_GROUP }}" \
+            --image "${{ env.IMAGE }}:${{ github.sha }}"

@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 #[derive(Clone, Routable, Debug, PartialEq)]
 #[rustfmt::skip]
 pub enum Route {
-    #[route("/")]
+    #[route("/timeline")]
     Timeline {},
     #[route("/login")]
     Login {},

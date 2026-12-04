@@ -72,43 +72,70 @@ pub mod auth_service {
         false
     }
 
-    pub async fn send_otp_email(email: &str, code: &str) -> anyhow::Result<()> {
-        let mailgun_key = std::env::var("MAILGUN_API_KEY");
-        let mailgun_domain = std::env::var("MAILGUN_DOMAIN");
+    pub async fn send_mailgun_text_email(
+        to: &str,
+        subject: &str,
+        text_body: &str,
+    ) -> anyhow::Result<()> {
+        let mailgun_key = std::env::var("MAILGUN_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mailgun_domain = std::env::var("MAILGUN_DOMAIN")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
 
-        if is_local_dev() || mailgun_key.is_err() || mailgun_domain.is_err() {
-            tracing::info!("[LOCAL DEV] OTP code for {email}: {code}");
+        let (Some(key), Some(domain)) = (mailgun_key, mailgun_domain) else {
+            tracing::info!("[MAILGUN UNCONFIGURED] Would email {to} | {subject}: {text_body}");
             return Ok(());
-        }
+        };
 
-        let key = mailgun_key?;
-        let domain = mailgun_domain?;
-        let client = reqwest::Client::new();
+        let base_url = std::env::var("MAILGUN_BASE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://api.mailgun.net/v3".to_owned());
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()?;
 
         let response = client
-            .post(format!("https://api.mailgun.net/v3/{domain}/messages"))
-            .basic_auth("api", Some(key))
+            .post(format!("{base_url}/{domain}/messages"))
+            .basic_auth("api", Some(&key))
             .form(&[
                 ("from", format!("Itinerary App <noreply@{domain}>")),
-                ("to", email.to_owned()),
-                ("subject", "Your Itinerary Access Code".to_owned()),
-                (
-                    "text",
-                    format!(
-                        "Your one-time login code is: {code}\nThis code expires in 10 minutes."
-                    ),
-                ),
+                ("to", to.to_owned()),
+                ("subject", subject.to_owned()),
+                ("text", text_body.to_owned()),
             ])
             .send()
             .await?;
 
         if !response.status().is_success() {
+            let status = response.status();
             let err = response.text().await.unwrap_or_default();
-            tracing::error!("Mailgun API error sending OTP: {err}");
-            return Err(anyhow::anyhow!("Failed to send email via Mailgun"));
+            tracing::error!("Mailgun API error HTTP {status}: {err}");
+            return Err(anyhow::anyhow!(
+                "Failed to send email via Mailgun (HTTP {status})"
+            ));
         }
 
         Ok(())
+    }
+
+    pub async fn send_otp_email(email: &str, code: &str) -> anyhow::Result<()> {
+        if is_local_dev() {
+            tracing::info!("[LOCAL DEV] OTP code for {email}: {code}");
+            return Ok(());
+        }
+        send_mailgun_text_email(
+            email,
+            "Your Itinerary Access Code",
+            &format!("Your one-time login code is: {code}\nThis code expires in 10 minutes."),
+        )
+        .await
     }
 
     pub fn generate_jwt(email: &str, role: &str) -> anyhow::Result<String> {

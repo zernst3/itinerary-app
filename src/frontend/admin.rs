@@ -392,9 +392,8 @@ pub fn Admin() -> Element {
                     msg.push_str(&format!(" Backup saved to {bk}."));
                 }
                 status_msg.set(Some(msg));
-                let _ = dioxus::document::eval(
-                    "window.open('/preview/index.html?preview=1', '_blank', 'noopener,noreferrer');",
-                );
+                let _ =
+                    dioxus::document::eval("window.open('/', '_blank', 'noopener,noreferrer');");
             }
             Err(e) => error_msg.set(Some(e)),
         }
@@ -654,15 +653,15 @@ pub fn Admin() -> Element {
                     class: "btn btn-secondary",
                     disabled: *publishing.read(),
                     onclick: on_publish_local,
-                    if *publishing.read() { "Encrypting..." } else { "Build & Open Preview ↗" }
+                    if *publishing.read() { "Encrypting..." } else { "Publish & Open Live Page ↗" }
                 }
                 a {
-                    href: "/preview/index.html?preview=1",
+                    href: "/",
                     target: "_blank",
                     rel: "noopener noreferrer",
                     class: "btn btn-secondary",
                     style: "text-decoration: none;",
-                    "Open Preview ↗"
+                    "Open Family Page ↗"
                 }
                 button {
                     class: "btn",

@@ -264,8 +264,23 @@ pub mod server_db {
         }
 
         async fn is_whitelisted(&self, email: &str) -> anyhow::Result<Option<String>> {
-            let data = self.state.read().await;
             let normalized = email.trim().to_lowercase();
+            if normalized.is_empty() {
+                return Ok(None);
+            }
+            // Bootstrap verified admin emails from `ADMIN_EMAILS` env var
+            // (comma-separated) so a fresh Azure deployment works immediately
+            // without manual DB seeding.
+            if let Ok(env_admins) = std::env::var("ADMIN_EMAILS") {
+                if env_admins
+                    .split(',')
+                    .map(|s| s.trim().to_lowercase())
+                    .any(|a| !a.is_empty() && a == normalized)
+                {
+                    return Ok(Some("admin".to_owned()));
+                }
+            }
+            let data = self.state.read().await;
             let role = data
                 .whitelist
                 .iter()
