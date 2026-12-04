@@ -95,7 +95,13 @@ pub fn Timeline() -> Element {
         .map(|e| e.trip_id.as_str())
         .filter(|id| !id.is_empty())
         .collect();
-    let show_trip_dividers = distinct_trip_ids.len() > 1;
+    let has_named_trip = distinct_trip_ids.iter().any(|tid| {
+        all_trips
+            .iter()
+            .find(|t| t.id == *tid)
+            .is_some_and(|t| !t.name.trim().is_empty() && t.name.trim() != "Upcoming Trip")
+    });
+    let show_trip_dividers = distinct_trip_ids.len() > 1 || has_named_trip;
     let trip_name_for = |tid: &str| -> String {
         all_trips
             .iter()

@@ -716,7 +716,11 @@
         ...currentAndUpcoming.map(e => ({ ev: e, isLive: Boolean(active && active.id === e.id), isPast: false })),
       ];
       const distinctTrips = new Set(visibleItems.map(x => x.ev.trip_id || 'default-trip'));
-      const showTripBreaks = distinctTrips.size > 1;
+      const hasNamedTrip = Array.from(distinctTrips).some(tid => {
+        const label = (tripNameById.get(tid) || '').trim();
+        return label && label !== 'Upcoming Trip';
+      });
+      const showTripBreaks = distinctTrips.size > 1 || hasNamedTrip;
       const cardsHtml = [];
       let prevTripId = null;
       for (const item of visibleItems) {
