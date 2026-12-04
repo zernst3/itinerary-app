@@ -2,17 +2,16 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <title>Travel Itinerary</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="description" content="Travel Itinerary PWA - Track flights, stays, and active schedules." />
     <meta name="theme-color" content="#0a1f1c" />
-    <link rel="manifest" href="/manifest.json" />
-    
+    <link rel="manifest" href="/static/manifest.json" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>✈️</text></svg>" />
+
     <!-- Mobile PWA meta tags -->
-    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Itinerary" />
-    <link rel="apple-touch-icon" href="/static/images/icon-192.png" />
   </head>
   <body>
     <div id="main"></div>
@@ -21,7 +20,7 @@
     <script>
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', () => {
-          navigator.serviceWorker.register('/assets/service-worker.js')
+          navigator.serviceWorker.register('/static/service-worker.js')
             .then(reg => console.log('ServiceWorker registered:', reg.scope))
             .catch(err => console.warn('ServiceWorker registration failed:', err));
         });

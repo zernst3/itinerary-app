@@ -9,5 +9,9 @@ title = "Travel Itinerary"
 watch_path = ["src", "assets"]
 
 [web.resource]
-assets = "assets"
-style = ["styles/index.css"]
+style = []
+script = []
+
+[web.resource.dev]
+style = []
+script = []

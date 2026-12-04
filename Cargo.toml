@@ -27,7 +27,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Always compiled (both native and wasm32)
-dioxus = { version = "0.7", features = ["router"] }
+dioxus = { version = "0.7", features = ["router", "fullstack"] }
 chorale-dioxus = "0.2.1"
 chorale-core = "0.2.1"
 serde = { version = "1", features = ["derive"] }

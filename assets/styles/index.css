@@ -34,12 +34,17 @@
   padding: 0;
 }
 
+html, body, #main {
+  width: 100%;
+  max-width: 100vw;
+  overflow-x: hidden;
+}
+
 body {
   background-color: var(--bg-primary);
   color: var(--text-primary);
   font-family: var(--font-display);
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
 }
 
 /* Custom Scrollbar */
@@ -59,6 +64,7 @@ body {
 
 /* Base Layout Container */
 .container {
+  width: 100%;
   max-width: var(--max-width);
   margin: 0 auto;
   padding: 2rem 1.2rem 8rem 1.2rem;
@@ -439,7 +445,15 @@ h2 {
 
 /* --- Admin, Form, Alert, Filter & Responsive Helpers (1440 / 768 / 375px) --- */
 .container-wide {
+  width: 100%;
   max-width: 1080px;
+}
+
+.admin-panel {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .action-bar,
@@ -536,8 +550,50 @@ h2 {
 
 .table-wrap {
   width: 100%;
+  max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+}
+
+/* Theme Chorale table cleanly to match the dark Admin UI */
+.table-wrap,
+.table-wrap > div,
+.table-wrap .chorale-table,
+.table-wrap table {
+  background: var(--bg-secondary) !important;
+  color: var(--text-primary) !important;
+  border-color: var(--border-color) !important;
+}
+
+.table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.table-wrap th {
+  background: var(--bg-card) !important;
+  color: var(--text-secondary) !important;
+  border-bottom: 1px solid var(--border-color) !important;
+  white-space: nowrap;
+}
+
+.table-wrap td {
+  background: var(--bg-secondary) !important;
+  color: var(--text-primary) !important;
+  border-bottom: 1px solid var(--border-color) !important;
+}
+
+.table-wrap tr:hover td {
+  background: hsla(170, 40%, 16%, 0.35) !important;
+}
+
+.table-wrap button {
+  background: var(--bg-card) !important;
+  color: var(--text-primary) !important;
+  border-color: var(--border-color) !important;
 }
 
 .detail-drawer {
@@ -558,7 +614,14 @@ h2 {
   .container {
     padding: 1.25rem 0.85rem 5rem;
   }
+  .nav-header {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
   .chat-input-area {
     flex-direction: column;
+  }
+  h1 {
+    font-size: 1.65rem;
   }
 }

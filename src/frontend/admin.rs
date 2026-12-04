@@ -823,6 +823,7 @@ fn ChoraleEventsPanel(
         div { class: "table-wrap",
             Table {
                 handle: table,
+                inline: true,
                 sort_enabled: true,
                 detail_renderer: Callback::new(move |row: EventTableRow| {
                     let ev = row.event.clone();
