@@ -1,8 +1,8 @@
-const CACHE_NAME = 'itinerary-cache-v1';
+const CACHE_NAME = 'itinerary-cache-v2';
 const ASSETS = [
   '/',
   '/static/styles/index.css',
-  '/manifest.json'
+  '/static/manifest.json'
 ];
 
 self.addEventListener('install', event => {
