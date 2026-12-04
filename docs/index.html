@@ -219,12 +219,12 @@
 
       <div class="filters" id="filter-bar">
         <button class="btn btn-sm" data-filter="all" type="button">All</button>
-        <button class="btn btn-secondary btn-sm" data-filter="upcoming" type="button">Upcoming</button>
         <button class="btn btn-secondary btn-sm" data-filter="transport" type="button">Transport</button>
         <button class="btn btn-secondary btn-sm" data-filter="stays" type="button">Stays</button>
         <button class="btn btn-secondary btn-sm" data-filter="experiences" type="button">Experiences</button>
       </div>
 
+      <div id="past-controls"></div>
       <div id="timeline-list"></div>
     </div>
   </div>
@@ -234,6 +234,9 @@
     let decryptedPayload = null;
     let currentFilter = 'all';
     let simulatedNowMs = null;
+    let showHeroNotes = false;
+    let lastHeroEventId = null;
+    let revealedPastCount = 0;
     const isPreviewMode =
       new URLSearchParams(window.location.search).get('preview') === '1' ||
       ['localhost', '127.0.0.1'].includes(window.location.hostname);
@@ -378,9 +381,20 @@
     function liveTrackerLink(ev) {
       if (!isTransport(ev)) return null;
       const t = (ev.event_type || '').toLowerCase();
-      const combined = `${ev.who || ''} ${ev.title || ''} ${ev.details || ''}`;
+      const trackingNum = (ev.tracking_number || '').trim();
+      const trackingUrl = (ev.tracking_url || '').trim();
+      const combined = `${trackingNum} ${ev.provider || ''} ${ev.who || ''} ${ev.title || ''} ${ev.details || ''}`;
       const lower = combined.toLowerCase();
 
+      // 1. Prefer an explicit https:// tracking URL extracted from the confirmation email or Gemini.
+      if (/^https?:\/\//i.test(trackingUrl)) {
+        const label = trackingNum
+          ? `Track ${trackingNum} Live ↗`
+          : `Track ${transportLabel(ev)} Live ↗`;
+        return { url: trackingUrl, label };
+      }
+
+      // 2. Deterministic FlightAware link for flights with an airline+number code.
       if (t === 'flight') {
         const m = combined.match(/\b([A-Z]{2})\s?(\d{1,4})\b/);
         if (m) {
@@ -391,7 +405,7 @@
             label: `Track Flight ${display} Live ↗`
           };
         }
-        const query = `${ev.who || ''} ${ev.title || ''} flight status`.trim();
+        const query = `${ev.provider || ''} ${trackingNum} ${ev.title || ''} flight status`.trim();
         return {
           url: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
           label: 'Track Flight Status ↗'
@@ -404,11 +418,13 @@
       if (lower.includes('amtrak')) {
         return { url: 'https://www.amtrak.com/track-your-train.html', label: 'Track Amtrak Live ↗' };
       }
-      if (t === 'train' || lower.includes('bus') || lower.includes('ferry')) {
-        const query = `${ev.who || ''} ${ev.title || ''} live status`.trim();
+      if (t === 'train' || lower.includes('bus') || lower.includes('ferry') || trackingNum) {
+        const query = `${ev.provider || ''} ${trackingNum} ${ev.title || ''} live status`.trim();
         return {
           url: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
-          label: `Check ${transportLabel(ev)} Live Status ↗`
+          label: trackingNum
+            ? `Check ${trackingNum} Live Status ↗`
+            : `Check ${transportLabel(ev)} Live Status ↗`
         };
       }
       return null;
@@ -421,34 +437,37 @@
       return { cls: 'badge exp', label: t };
     }
 
-    function matchesFilter(ev, filter, nowMs) {
+    function matchesFilter(ev, filter) {
       const t = (ev.event_type || '').toLowerCase();
-      if (filter === 'upcoming') {
-        const endMs = ev.end_time ? Date.parse(ev.end_time) : (Date.parse(ev.start_time) + 7200000);
-        return endMs >= nowMs;
-      }
       if (filter === 'transport') return ['flight', 'train', 'car', 'transit'].includes(t);
       if (filter === 'stays') return t === 'accommodation';
       if (filter === 'experiences') return ['dining', 'experience', 'activity'].includes(t);
       return true;
     }
 
-    function renderEventCard(ev, isLive) {
+    function eventEndMs(ev) {
+      return ev.end_time ? Date.parse(ev.end_time) : (Date.parse(ev.start_time) + 7200000);
+    }
+
+    function renderEventCard(ev, isLive, isPast) {
       const b = badgeInfo(ev.event_type);
       const url = mapsUrl(ev);
       const tracker = liveTrackerLink(ev);
       const place = placeText(ev);
+      const pastStyle = isPast ? 'opacity: 0.78;' : '';
       return `
-        <div class="card ${isLive ? 'live' : ''}">
+        <div class="card ${isLive ? 'live' : ''}" style="${pastStyle}">
           <div class="row-top">
-            <div class="muted">${escapeHtml(formatTime(ev.start_time, ev.timezone))}</div>
+            <div class="muted">${escapeHtml(formatTime(ev.start_time, ev.timezone))}${isPast ? ' · Completed' : ''}</div>
             <span class="${b.cls}">${escapeHtml(b.label)}</span>
           </div>
           <div class="title">${escapeHtml(ev.title)}</div>
           ${ev.end_time ? `<div class="muted" style="margin-bottom:0.35rem;">Ends: ${escapeHtml(formatTime(ev.end_time, ev.timezone))}</div>` : ''}
           <div class="meta-grid">
             <div><span class="meta-label">Where:</span>${escapeHtml(place)}</div>
-            ${ev.who ? `<div><span class="meta-label">Who:</span>${escapeHtml(ev.who)}</div>` : ''}
+            ${ev.provider ? `<div><span class="meta-label">Provider:</span>${escapeHtml(ev.provider)}</div>` : ''}
+            ${ev.who ? `<div><span class="meta-label">With:</span>${escapeHtml(ev.who)}</div>` : ''}
+            ${ev.tracking_number ? `<div><span class="meta-label">Tracking #:</span><span class="mono">${escapeHtml(ev.tracking_number)}</span></div>` : ''}
             ${ev.booking_ref ? `<div><span class="meta-label">Ref:</span><span class="mono">${escapeHtml(ev.booking_ref)}</span></div>` : ''}
             ${ev.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(ev.address)} ${url ? `<a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Maps ↗</a>` : ''}</div>` : (url ? `<div><a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Open in Google Maps ↗</a></div>` : '')}
             ${tracker ? `<div><a class="maps-link" href="${tracker.url}" target="_blank" rel="noopener noreferrer">${escapeHtml(tracker.label)}</a></div>` : ''}
@@ -484,25 +503,43 @@
 
       const heroEl = document.getElementById('hero-slot');
       if (active) {
+        if (lastHeroEventId !== active.id) {
+          lastHeroEventId = active.id;
+          showHeroNotes = false;
+        }
         const url = mapsUrl(active);
         const tracker = liveTrackerLink(active);
+        const hasNotes = Boolean((active.details || '').trim());
         heroEl.innerHTML = `
           <div class="card live">
             <div class="eyebrow"><span class="pulse"></span> Right Now</div>
             <div class="title">${escapeHtml(heroHeadline(name, active))}</div>
             <div class="muted" style="margin-bottom:0.4rem;">${escapeHtml(active.title)}</div>
             <div class="meta-grid">
-              ${active.who ? `<div><span class="meta-label">Who:</span>${escapeHtml(active.who)}</div>` : ''}
+              ${active.provider ? `<div><span class="meta-label">Provider:</span>${escapeHtml(active.provider)}</div>` : ''}
+              ${active.who ? `<div><span class="meta-label">With:</span>${escapeHtml(active.who)}</div>` : ''}
+              ${active.tracking_number ? `<div><span class="meta-label">Tracking #:</span><span class="mono">${escapeHtml(active.tracking_number)}</span></div>` : ''}
               ${active.end_time ? `<div><span class="meta-label">Until:</span>${escapeHtml(formatTime(active.end_time, active.timezone))}</div>` : ''}
               ${active.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(active.address)}</div>` : ''}
             </div>
-            ${(url || tracker) ? `<div style="margin-top:0.6rem; display:flex; flex-wrap:wrap; gap:0.9rem;">
+            ${(url || tracker || hasNotes) ? `<div style="margin-top:0.65rem; display:flex; flex-wrap:wrap; align-items:center; gap:0.75rem 0.9rem;">
               ${tracker ? `<a class="maps-link" href="${tracker.url}" target="_blank" rel="noopener noreferrer">${escapeHtml(tracker.label)}</a>` : ''}
               ${url ? `<a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Open location in Google Maps ↗</a>` : ''}
+              ${hasNotes ? `<button id="hero-notes-toggle" class="btn btn-secondary btn-sm" type="button">${showHeroNotes ? 'Hide notes' : 'Show notes'}</button>` : ''}
             </div>` : ''}
+            ${(hasNotes && showHeroNotes) ? `<div class="notes">${escapeHtml(active.details)}</div>` : ''}
           </div>
         `;
+        const notesBtn = document.getElementById('hero-notes-toggle');
+        if (notesBtn) {
+          notesBtn.addEventListener('click', () => {
+            showHeroNotes = !showHeroNotes;
+            renderAll();
+          });
+        }
       } else {
+        lastHeroEventId = null;
+        showHeroNotes = false;
         heroEl.innerHTML = '';
       }
 
@@ -532,11 +569,48 @@
         notesEl.innerHTML = '';
       }
 
-      const visible = events.filter(e => matchesFilter(e, currentFilter, nowMs));
+      const filtered = events.filter(e => matchesFilter(e, currentFilter));
+      const pastEvents = filtered.filter(e => eventEndMs(e) < nowMs);
+      const currentAndUpcoming = filtered.filter(e => eventEndMs(e) >= nowMs);
+      const clampedReveal = Math.min(revealedPastCount, pastEvents.length);
+      const shownPast = clampedReveal > 0 ? pastEvents.slice(pastEvents.length - clampedReveal) : [];
+      const hiddenPastCount = pastEvents.length - shownPast.length;
+
+      const pastControlsEl = document.getElementById('past-controls');
+      if (pastEvents.length > 0) {
+        const nextChunk = Math.min(5, hiddenPastCount);
+        pastControlsEl.innerHTML = `
+          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:0.5rem; margin-bottom:0.85rem;">
+            ${hiddenPastCount > 0 ? `<button id="show-prev-btn" class="btn btn-secondary btn-sm" type="button">Show previous ${nextChunk} (${hiddenPastCount} completed)</button>` : ''}
+            ${shownPast.length > 0 ? `<button id="hide-prev-btn" class="btn btn-secondary btn-sm" type="button">Hide completed</button>` : ''}
+          </div>
+        `;
+        const showBtn = document.getElementById('show-prev-btn');
+        if (showBtn) {
+          showBtn.addEventListener('click', () => {
+            revealedPastCount = Math.min(pastEvents.length, clampedReveal + 5);
+            renderAll();
+          });
+        }
+        const hideBtn = document.getElementById('hide-prev-btn');
+        if (hideBtn) {
+          hideBtn.addEventListener('click', () => {
+            revealedPastCount = 0;
+            renderAll();
+          });
+        }
+      } else {
+        pastControlsEl.innerHTML = '';
+      }
+
       const listEl = document.getElementById('timeline-list');
-      listEl.innerHTML = visible.length
-        ? visible.map(e => renderEventCard(e, active && active.id === e.id)).join('')
-        : '<div class="card muted">No events match this filter.</div>';
+      const cardsHtml = [
+        ...shownPast.map(e => renderEventCard(e, false, true)),
+        ...currentAndUpcoming.map(e => renderEventCard(e, active && active.id === e.id, false)),
+      ];
+      listEl.innerHTML = cardsHtml.length
+        ? cardsHtml.join('')
+        : '<div class="card muted">No upcoming events match this filter.</div>';
     }
 
     async function tryUnlock(rawPassphrase) {

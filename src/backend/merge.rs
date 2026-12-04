@@ -130,8 +130,11 @@ pub fn merge_two(base: &ItineraryEvent, patch: &ItineraryEvent) -> ItineraryEven
     merged.location_name = pick_filled(&merged.location_name, &patch.location_name);
     merged.address = pick_filled(&merged.address, &patch.address);
     merged.city = pick_filled(&merged.city, &patch.city);
+    merged.provider = pick_filled(&merged.provider, &patch.provider);
     merged.who = pick_filled(&merged.who, &patch.who);
     merged.booking_ref = pick_filled(&merged.booking_ref, &patch.booking_ref);
+    merged.tracking_number = pick_filled(&merged.tracking_number, &patch.tracking_number);
+    merged.tracking_url = pick_filled(&merged.tracking_url, &patch.tracking_url);
     merged.details = merge_details(&merged.details, &patch.details);
 
     merged
@@ -198,8 +201,11 @@ mod tests {
             location_name: "Alfama Flat".to_owned(),
             address: String::new(), // missing initially!
             city: "Lisbon, Portugal".to_owned(),
-            who: "Host: Maria".to_owned(),
+            provider: "Host: Maria".to_owned(),
+            who: String::new(),
             booking_ref: "HMXYZ123".to_owned(),
+            tracking_number: String::new(),
+            tracking_url: String::new(),
             details: "Booked 4 nights.".to_owned(),
             event_type: EventType::Accommodation,
             source: "ai".to_owned(),
@@ -216,8 +222,11 @@ mod tests {
                 location_name: String::new(),
                 address: "Rua das Escolas Gerais 42, 1100-213 Lisboa".to_owned(),
                 city: String::new(),
+                provider: String::new(),
                 who: String::new(),
                 booking_ref: "hmxyz123".to_owned(), // case-insensitive match!
+                tracking_number: String::new(),
+                tracking_url: String::new(),
                 details: "Lockbox code: 4829. WiFi: AlfamaGuest".to_owned(),
                 event_type: EventType::Accommodation,
                 source: "ai".to_owned(),
@@ -233,7 +242,7 @@ mod tests {
         assert_eq!(merged.id, "stay-1");
         assert_eq!(merged.title, "Airbnb Stay in Lisbon");
         assert_eq!(merged.address, "Rua das Escolas Gerais 42, 1100-213 Lisboa");
-        assert_eq!(merged.who, "Host: Maria");
+        assert_eq!(merged.provider, "Host: Maria");
         assert!(merged.details.contains("Booked 4 nights."));
         assert!(merged.details.contains("Lockbox code: 4829"));
     }
@@ -251,8 +260,11 @@ mod tests {
                 location_name: "Downtown Bistro".to_owned(),
                 address: String::new(),
                 city: "Lisbon".to_owned(),
+                provider: String::new(),
                 who: "Alex".to_owned(),
                 booking_ref: String::new(),
+                tracking_number: String::new(),
+                tracking_url: String::new(),
                 details: "Time TBD".to_owned(),
                 event_type: EventType::Dining,
                 source: "ai".to_owned(),
@@ -276,8 +288,11 @@ mod tests {
             location_name: "JFK Airport".to_owned(),
             address: String::new(),
             city: "New York".to_owned(),
-            who: "TAP Air Portugal".to_owned(),
+            provider: "TAP Air Portugal".to_owned(),
+            who: String::new(),
             booking_ref: "PNR777".to_owned(),
+            tracking_number: "TP 208".to_owned(),
+            tracking_url: String::new(),
             details: String::new(),
             event_type: EventType::Flight,
             source: "ai".to_owned(),
@@ -293,8 +308,11 @@ mod tests {
                 location_name: "Lisbon Airport".to_owned(),
                 address: String::new(),
                 city: "Lisbon".to_owned(),
-                who: "TAP Air Portugal".to_owned(),
+                provider: "TAP Air Portugal".to_owned(),
+                who: String::new(),
                 booking_ref: "PNR777".to_owned(),
+                tracking_number: "TP 209".to_owned(),
+                tracking_url: String::new(),
                 details: String::new(),
                 event_type: EventType::Flight,
                 source: "ai".to_owned(),

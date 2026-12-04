@@ -104,9 +104,15 @@ pub mod ai_client {
         #[serde(default)]
         city: String,
         #[serde(default)]
+        provider: String,
+        #[serde(default)]
         who: String,
         #[serde(default)]
         booking_ref: String,
+        #[serde(default)]
+        tracking_number: String,
+        #[serde(default)]
+        tracking_url: String,
         #[serde(default)]
         details: String,
     }
@@ -159,13 +165,25 @@ pub mod ai_client {
                                 "type": "STRING",
                                 "description": "City and country/state (e.g. 'Lisbon, Portugal' or 'Chicago, IL'). Empty string if unknown."
                             },
+                            "provider": {
+                                "type": "STRING",
+                                "description": "External carrier, vendor, or host: airline (e.g. 'Delta', 'TAP Air Portugal'), bus/rail operator ('FlixBus', 'PKP Intercity', 'Lux Express'), hotel/property name, or Airbnb host name/phone."
+                            },
                             "who": {
                                 "type": "STRING",
-                                "description": "Who is involved: airline, train operator, car rental company, host name, contact person/phone, or travel companions."
+                                "description": "Travel companions or friends/family Zach is meeting or staying with (people Zach knows personally). Leave empty string if solo or none mentioned — do NOT put airlines or hotels here."
                             },
                             "booking_ref": {
                                 "type": "STRING",
-                                "description": "Confirmation number, PNR, flight/train number, or reservation code. Empty string if none."
+                                "description": "Confirmation number, PNR, or reservation code. Empty string if none."
+                            },
+                            "tracking_number": {
+                                "type": "STRING",
+                                "description": "For transportation only: flight number (e.g. 'UA 104', 'TP 208'), train number (e.g. 'PKP EIP 1300', 'Amtrak 174'), or bus/ferry route number (e.g. 'FlixBus 042', 'Lux Express 314'). Empty string for non-transport events."
+                            },
+                            "tracking_url": {
+                                "type": "STRING",
+                                "description": "For transportation only: exact https:// live-tracking URL found inside the confirmation email, OR the carrier's well-known official live-tracking page (e.g. 'https://www.flightaware.com/live/flight/UA104', 'https://www.flixbus.com/track', 'https://portalpasazera.pl/'). Leave empty string if unsure — never invent a broken URL."
                             },
                             "details": {
                                 "type": "STRING",
@@ -191,7 +209,8 @@ pub mod ai_client {
              3. Experiences: use 'experience' for tours/museums/tickets/concerts, 'activity' for everything else.\n\
              4. Timezones & UTC: convert all local event times to accurate ISO-8601 UTC ('...Z'), accounting for DST on the event date, and set 'timezone' to the event's IANA timezone (e.g. 'Europe/Paris'). If the year is omitted, assume {reference_year} unless context indicates otherwise.\n\
              5. Incomplete information: NEVER fail and NEVER invent missing details. If a date/time is missing or ambiguous, set start_time_iso/end_time_iso to null. If an address, host, or booking ref is absent, leave it as an empty string.\n\
-             6. Follow-up updates: check the EXISTING EVENTS list below. If the new message provides additional details (such as a street address, lockbox code, seat, updated time, or host contact) for an existing event, set 'updates_event_id' to that event's exact id.\n"
+             6. Transportation tracking & provider vs companions: put external airlines/operators/hotels/hosts in 'provider', and ONLY personal travel companions/friends in 'who' (empty if solo). For flights, trains, buses, and ferries, put the flight/train/bus number in 'tracking_number' (e.g. 'DL 412', 'FlixBus 042', 'PKP IC 1300'), and any live-tracking https:// URL from the email (or the carrier's official live tracker if known with high confidence) in 'tracking_url'. Leave 'tracking_url' empty if unsure.\n\
+             7. Follow-up updates: check the EXISTING EVENTS list below. If the new message provides additional details (such as a street address, lockbox code, seat, updated time, or host contact) for an existing event, set 'updates_event_id' to that event's exact id.\n"
         );
 
         if !existing.is_empty() {
@@ -291,8 +310,11 @@ pub mod ai_client {
                 location_name: raw.location_name.trim().to_owned(),
                 address: raw.address.trim().to_owned(),
                 city: raw.city.trim().to_owned(),
+                provider: raw.provider.trim().to_owned(),
                 who: raw.who.trim().to_owned(),
                 booking_ref: raw.booking_ref.trim().to_owned(),
+                tracking_number: raw.tracking_number.trim().to_owned(),
+                tracking_url: sanitize_http_url(&raw.tracking_url),
                 details: raw.details.trim().to_owned(),
                 event_type: EventType::from_wire(&raw.event_type),
                 source: source.to_owned(),
@@ -321,6 +343,15 @@ pub mod ai_client {
             }
         }
         None
+    }
+
+    fn sanitize_http_url(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            trimmed.to_owned()
+        } else {
+            String::new()
+        }
     }
 
     /// Parse raw email/chat text into structured itinerary events using Gemini
@@ -421,8 +452,11 @@ pub mod ai_client {
                 location_name: String::new(),
                 address: String::new(),
                 city: String::new(),
+                provider: String::new(),
                 who: String::new(),
                 booking_ref: String::new(),
+                tracking_number: String::new(),
+                tracking_url: String::new(),
                 details: raw_text.trim().to_owned(),
                 event_type: EventType::Activity,
                 source: source.to_owned(),

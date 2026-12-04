@@ -107,12 +107,23 @@ pub struct ItineraryEvent {
     pub address: String,
     #[serde(default)]
     pub city: String,
-    /// Host, provider, airline, or person Zach is staying with / meeting.
+    /// Airline, hotel, Airbnb host, train/bus operator, or tour/venue provider.
+    #[serde(default)]
+    pub provider: String,
+    /// People Zach is traveling with or meeting (companions). Blank when solo.
     #[serde(default)]
     pub who: String,
-    /// Confirmation number, booking code, flight number, etc.
+    /// Confirmation number, booking code, PNR, or reservation code.
     #[serde(default)]
     pub booking_ref: String,
+    /// Flight number (`UA 104`), train number (`PKP EIP 1300`), or bus route
+    /// (`FlixBus 042`, `Lux Express 314`) used for live tracking.
+    #[serde(default)]
+    pub tracking_number: String,
+    /// Optional official carrier live-tracking URL (`https://...`), extracted
+    /// from the confirmation email or known carrier tracker.
+    #[serde(default)]
+    pub tracking_url: String,
     /// Free-form notes: check-in rules, lockbox code, seat, gate, phone, etc.
     #[serde(default)]
     pub details: String,
@@ -176,11 +187,11 @@ impl ItineraryEvent {
         if self.end_time.is_none() {
             optional.push("end time".to_owned());
         }
-        if self.address.trim().is_empty() {
+        if self.event_type != EventType::Flight && self.address.trim().is_empty() {
             optional.push("address".to_owned());
         }
-        if self.who.trim().is_empty() {
-            optional.push("who/provider".to_owned());
+        if self.provider.trim().is_empty() && self.who.trim().is_empty() {
+            optional.push("provider/host".to_owned());
         }
 
         MissingInfo { critical, optional }
@@ -338,8 +349,11 @@ mod tests {
             location_name: "Penn Station".to_owned(),
             address: "234 W 31st St, New York, NY".to_owned(),
             city: "New York, NY".to_owned(),
-            who: "Amtrak Acela".to_owned(),
+            provider: "Amtrak Acela".to_owned(),
+            who: String::new(),
             booking_ref: "AMK992".to_owned(),
+            tracking_number: "Acela 2154".to_owned(),
+            tracking_url: String::new(),
             details: "Car 4 Seat 12A".to_owned(),
             event_type: EventType::Train,
             source: "ai".to_owned(),
@@ -366,6 +380,11 @@ mod tests {
         assert!(info.critical.contains(&"start date/time".to_owned()));
         assert!(info.optional.contains(&"address".to_owned()));
         assert!(!ev.is_active_at(Utc.with_ymd_and_hms(2026, 9, 10, 15, 0, 0).unwrap()));
+
+        // Flights do NOT need a street address and must not flag "Optional: address".
+        ev.event_type = EventType::Flight;
+        let flight_info = ev.missing_info();
+        assert!(!flight_info.optional.contains(&"address".to_owned()));
     }
 
     #[test]

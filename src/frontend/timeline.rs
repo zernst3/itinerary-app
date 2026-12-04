@@ -8,7 +8,7 @@ use crate::models::{ItineraryEvent, TripNotes};
 use crate::routes::Route;
 
 enum TimelineRow {
-    Event(ItineraryEvent),
+    Event(Box<ItineraryEvent>),
     PlanningNote {
         key: String,
         title: String,
@@ -89,7 +89,7 @@ pub fn Timeline() -> Element {
 
     let mut timeline_rows = Vec::new();
     for (i, current_event) in dated_events.iter().enumerate() {
-        timeline_rows.push(TimelineRow::Event(current_event.clone()));
+        timeline_rows.push(TimelineRow::Event(Box::new(current_event.clone())));
 
         if let Some(next) = dated_events.get(i + 1) {
             if let (Some(curr_end), Some(next_start)) = (
@@ -159,8 +159,14 @@ pub fn Timeline() -> Element {
                             div { class: "eyebrow-teal", "RIGHT NOW" }
                             h2 { "{event.title}" }
                             p { class: "muted-line", "At {event.display_place()}" }
+                            if !event.provider.is_empty() {
+                                p { class: "muted-line", "Provider: {event.provider}" }
+                            }
                             if !event.who.is_empty() {
-                                p { class: "muted-line", "Who: {event.who}" }
+                                p { class: "muted-line", "With: {event.who}" }
+                            }
+                            if !event.tracking_number.is_empty() {
+                                p { class: "muted-line mono", "Tracking #: {event.tracking_number}" }
                             }
                             if let Some(url) = event.google_maps_url() {
                                 a {
@@ -233,8 +239,14 @@ pub fn Timeline() -> Element {
                                             }
                                             div { class: "event-meta",
                                                 span { "Where: {place}" }
+                                                if !event.provider.is_empty() {
+                                                    span { "Provider: {event.provider}" }
+                                                }
                                                 if !event.who.is_empty() {
-                                                    span { "Who: {event.who}" }
+                                                    span { "With: {event.who}" }
+                                                }
+                                                if !event.tracking_number.is_empty() {
+                                                    span { class: "mono", "Tracking #: {event.tracking_number}" }
                                                 }
                                                 if !event.booking_ref.is_empty() {
                                                     span { class: "mono", "Ref: {event.booking_ref}" }

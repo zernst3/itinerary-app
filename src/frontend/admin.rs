@@ -101,10 +101,18 @@ fn event_columns() -> Vec<ColumnDef<EventTableRow>> {
         })
         .sortable()
         .initial_width(180.0),
-        ColumnDef::new(ColumnId("who"), "Who", |r: &EventTableRow| {
-            CellValue::Text(r.event.who.clone())
-        })
-        .initial_width(140.0),
+        ColumnDef::new(
+            ColumnId("provider"),
+            "Provider / Host",
+            |r: &EventTableRow| {
+                CellValue::Text(if r.event.provider.is_empty() {
+                    r.event.who.clone()
+                } else {
+                    r.event.provider.clone()
+                })
+            },
+        )
+        .initial_width(145.0),
     ]
 }
 
@@ -161,8 +169,11 @@ pub fn Admin() -> Element {
     let mut form_location = use_signal(String::new);
     let mut form_city = use_signal(String::new);
     let mut form_address = use_signal(String::new);
+    let mut form_provider = use_signal(String::new);
     let mut form_who = use_signal(String::new);
     let mut form_ref = use_signal(String::new);
+    let mut form_tracking_num = use_signal(String::new);
+    let mut form_tracking_url = use_signal(String::new);
     let mut form_details = use_signal(String::new);
     let mut saving_form = use_signal(|| false);
 
@@ -210,8 +221,11 @@ pub fn Admin() -> Element {
         form_location.set(ev.location_name);
         form_city.set(ev.city);
         form_address.set(ev.address);
+        form_provider.set(ev.provider);
         form_who.set(ev.who);
         form_ref.set(ev.booking_ref);
+        form_tracking_num.set(ev.tracking_number);
+        form_tracking_url.set(ev.tracking_url);
         form_details.set(ev.details);
         show_form.set(true);
     };
@@ -226,8 +240,11 @@ pub fn Admin() -> Element {
         form_location.set(String::new());
         form_city.set(String::new());
         form_address.set(String::new());
+        form_provider.set(String::new());
         form_who.set(String::new());
         form_ref.set(String::new());
+        form_tracking_num.set(String::new());
+        form_tracking_url.set(String::new());
         form_details.set(String::new());
         show_form.set(true);
     };
@@ -399,8 +416,11 @@ pub fn Admin() -> Element {
             location_name: form_location.read().trim().to_owned(),
             address: form_address.read().trim().to_owned(),
             city: form_city.read().trim().to_owned(),
+            provider: form_provider.read().trim().to_owned(),
             who: form_who.read().trim().to_owned(),
             booking_ref: form_ref.read().trim().to_owned(),
+            tracking_number: form_tracking_num.read().trim().to_owned(),
+            tracking_url: form_tracking_url.read().trim().to_owned(),
             details: form_details.read().trim().to_owned(),
             event_type: EventType::from_wire(&form_type.read()),
             source: "manual".to_owned(),
@@ -638,10 +658,19 @@ pub fn Admin() -> Element {
                             }
                         }
                         div { class: "input-group",
-                            label { class: "input-label", "Who (Host, Airline, Companion, Phone)" }
+                            label { class: "input-label", "Provider / Host (Airline, Hotel, Bus/Rail, Host)" }
                             input {
                                 class: "input-field",
-                                placeholder: "Host: Maria (+351 ...)",
+                                placeholder: "Delta / FlixBus / Host: Maria (+351 ...)",
+                                value: "{form_provider}",
+                                oninput: move |e| form_provider.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "With / Companions (optional)" }
+                            input {
+                                class: "input-field",
+                                placeholder: "People you're traveling with / meeting",
                                 value: "{form_who}",
                                 oninput: move |e| form_who.set(e.value()),
                             }
@@ -653,6 +682,24 @@ pub fn Admin() -> Element {
                                 placeholder: "PNR / Confirmation #",
                                 value: "{form_ref}",
                                 oninput: move |e| form_ref.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "Tracking # (Flight / Train / Bus #)" }
+                            input {
+                                class: "input-field mono",
+                                placeholder: "e.g. DL 412, FlixBus 042, PKP EIP 1300",
+                                value: "{form_tracking_num}",
+                                oninput: move |e| form_tracking_num.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group",
+                            label { class: "input-label", "Live Tracking URL (optional)" }
+                            input {
+                                class: "input-field",
+                                placeholder: "https://...",
+                                value: "{form_tracking_url}",
+                                oninput: move |e| form_tracking_url.set(e.value()),
                             }
                         }
                     }
@@ -844,6 +891,34 @@ fn ChoraleEventsPanel(
                                                 rel: "noopener noreferrer",
                                                 class: "nav-link",
                                                 "(Open in Maps ↗)"
+                                            }
+                                        }
+                                    }
+                                }
+                                if !ev.provider.is_empty() {
+                                    div {
+                                        strong { "Provider / Host: " }
+                                        "{ev.provider}"
+                                    }
+                                }
+                                if !ev.who.is_empty() {
+                                    div {
+                                        strong { "With: " }
+                                        "{ev.who}"
+                                    }
+                                }
+                                if !ev.tracking_number.is_empty() {
+                                    div {
+                                        strong { "Tracking #: " }
+                                        span { class: "mono", "{ev.tracking_number}" }
+                                        if !ev.tracking_url.is_empty() {
+                                            " "
+                                            a {
+                                                href: "{ev.tracking_url}",
+                                                target: "_blank",
+                                                rel: "noopener noreferrer",
+                                                class: "nav-link",
+                                                "(Live Tracker ↗)"
                                             }
                                         }
                                     }
