@@ -20,6 +20,9 @@ pub struct AppConfig {
     pub email_thread_max_active: usize,
     /// Maximum Q&A messages stored per email thread (`EMAIL_THREAD_MAX_HISTORY`, default `12`).
     pub email_thread_max_history: usize,
+    /// Maximum processed inbound email Message-IDs retained for duplicate
+    /// suppression (`EMAIL_DEDUP_MAX_IDS`, default `200`).
+    pub email_dedup_max_ids: usize,
     /// Maximum inbound webhook payload size in bytes (`EMAIL_INGEST_MAX_BODY_MB`, default `10` MiB).
     pub email_ingest_max_body_bytes: usize,
     /// Admin OTP login code validity in seconds (`OTP_TTL_SECS`, default `600`).
@@ -48,6 +51,7 @@ impl Default for AppConfig {
             email_thread_ttl_hours: 72,
             email_thread_max_active: 50,
             email_thread_max_history: 12,
+            email_dedup_max_ids: 200,
             email_ingest_max_body_bytes: 10 * 1024 * 1024,
             otp_ttl_secs: 600,
             checkin_arrival_interval_mins: 15,
@@ -124,6 +128,11 @@ impl AppConfig {
                 "EMAIL_THREAD_MAX_HISTORY",
                 defaults.email_thread_max_history,
                 2,
+            ),
+            email_dedup_max_ids: parse_env_usize(
+                "EMAIL_DEDUP_MAX_IDS",
+                defaults.email_dedup_max_ids,
+                10,
             ),
             email_ingest_max_body_bytes: max_body_mb.saturating_mul(1024 * 1024),
             otp_ttl_secs: parse_env_u64("OTP_TTL_SECS", defaults.otp_ttl_secs, 60),

@@ -232,6 +232,7 @@ Inbound mail forwarded to `trips@<MAILGUN_DOMAIN>` is routed by Mailgun to `POST
 | `EMAIL_THREAD_TTL_HOURS` | `72` | Expiration lifetime (hours) for `"Needs Review"` email threads |
 | `EMAIL_THREAD_MAX_ACTIVE` | `50` | Max active email clarification threads retained in DB |
 | `EMAIL_THREAD_MAX_HISTORY` | `12` | Max Q&A turns stored per email thread |
+| `EMAIL_DEDUP_MAX_IDS` | `200` | Max processed inbound email Message-IDs retained for duplicate refusal |
 | `EMAIL_INGEST_MAX_BODY_MB` | `10` | Max inbound Mailgun webhook body size (MiB) |
 | `OTP_TTL_SECS` | `600` | Admin login OTP code lifetime (seconds) |
 | `CHECKIN_ARRIVAL_INTERVAL_MINS` | `15` | Minutes between arrival check-in reminders |

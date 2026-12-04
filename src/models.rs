@@ -117,6 +117,11 @@ pub struct Trip {
     pub end_date: String,
     #[serde(default)]
     pub notes: String,
+    /// Private free-text planning context for the AI agent (e.g. "In Europe
+    /// until March 1, bouncing between Italy and Poland"). Included in Gemini
+    /// prompts to judge trip continuity and NEVER published to the family page.
+    #[serde(default)]
+    pub ai_context: String,
 }
 
 /// A single travel itinerary event carrying full Who / What / Where / When
@@ -582,6 +587,13 @@ pub struct TripDecision {
     pub start_date: String,
     #[serde(default)]
     pub end_date: String,
+    /// Optional new title when the traveler asks to rename an existing trip.
+    #[serde(default)]
+    pub rename_to: String,
+    /// Optional amalgamated private trip planning context to save on the trip
+    /// for future AI calls (never published to family).
+    #[serde(default)]
+    pub ai_context_update: String,
     #[serde(default)]
     pub reason: String,
     #[serde(default)]

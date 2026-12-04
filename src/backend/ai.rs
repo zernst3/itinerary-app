@@ -219,7 +219,15 @@ pub mod ai_client {
                         },
                         "end_date": {
                             "type": "STRING",
-                            "description": "Optional YYYY-MM-DD end date when action='create_new'; empty string otherwise."
+                            "description": "Optional YYYY-MM-DD end date when creating a trip or when the traveler mentions when the trip ends (e.g. 'in Europe until March 1' -> '2027-03-01'); empty string otherwise."
+                        },
+                        "rename_to": {
+                            "type": "STRING",
+                            "description": "Optional new title if the traveler explicitly asks to rename an existing trip (e.g. 'Rename this trip to Europe Winter 2026-2027'). Empty string otherwise."
+                        },
+                        "ai_context_update": {
+                            "type": "STRING",
+                            "description": "Optional concise private trip-planning summary amalgamating any existing trip context with new high-level plans the traveler shared (e.g. 'In Europe until 2027-03-01, bouncing between Italy, Austria, and Poland'). Empty string if no new planning context was shared."
                         },
                         "reason": {
                             "type": "STRING",
@@ -405,7 +413,9 @@ pub mod ai_client {
              8. Trip assignment, continuity & new-trip detection: ALWAYS populate 'trip_decision' with your #1 best recommendation (either action='existing' with exact trip_id + trip_name, OR action='create_new' with a concise descriptive trip_name like 'Europe — Mar 2027'), a 1-sentence 'reason', and any plausible runner-up options in 'alternatives'.\n\
                 - Same-trip continuity: if existing events ALREADY bridge the dates between an earlier leg and this booking (e.g. hotels/accommodations, stays, or connecting transit between a one-way flight to Rome and a later one-way flight home from Warsaw), treat it as the same existing trip with confidence='high' (assuming event details are clear).\n\
                 - Ambiguous gap or possible new trip: if there is an unbridged gap (e.g. a one-way flight to Rome and a later one-way return from Warsaw with NO room & board / stays bridging the time in between), OR the dates fall well outside every existing trip's dates, OR only an empty placeholder trip named 'Upcoming Trip' exists, do NOT silently guess — set confidence='medium', put your #1 best guess in 'trip_decision', list the other plausible option(s) in 'trip_decision.alternatives', and ask 1 concise question in 'questions' stating what you think #1 is so the traveler can reply 'yes' or give specifics.\n\
-                - Clarification follow-ups: if the conversation history shows the traveler already confirmed or specified which trip to use (or requested a new trip name), apply their choice in 'trip_decision' and set confidence='high' unless event details themselves are still ambiguous.\n"
+                - Clarification follow-ups: if the conversation history shows the traveler already confirmed or specified which trip to use (or requested a new trip name), apply their choice in 'trip_decision' and set confidence='high' unless event details themselves are still ambiguous.\n\
+                - Trip renames & private planning context: if the traveler asks to rename a trip, set trip_decision.rename_to (and leave events=[] if no bookings were added). If the traveler shares high-level trip intentions (e.g. 'I plan to be in Europe until March 1'), set trip_decision.ai_context_update to a concise amalgamated summary combining the trip's existing context with the new details, update start_date/end_date if mentioned, and use each trip's saved context when judging whether future emails belong to that trip.\n\
+             9. Duplicate prevention: ALWAYS check EXISTING EVENTS before emitting action='add'. If the email describes a booking that already exists (same booking_ref, same flight/train number & date, or same start time + provider/city) and supplies NO new missing fields, do NOT emit a duplicate — return events=[] (or action='update' with updates_event_id ONLY if filling blank fields).\n"
         );
 
         if !trip_events.is_empty() {
@@ -443,8 +453,13 @@ pub mod ai_client {
             prompt
                 .push_str("\n=== EXISTING TRIPS (use exact trip_id when action='existing') ===\n");
             for t in other_trips {
+                let ctx_part = if t.ai_context.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" | context={}", t.ai_context.trim())
+                };
                 prompt.push_str(&format!(
-                    "- id={} | name={} ({} to {})\n",
+                    "- id={} | name={} ({} to {}){ctx_part}\n",
                     t.id,
                     t.name,
                     if t.start_date.is_empty() {
@@ -539,6 +554,8 @@ pub mod ai_client {
             td.trip_name = td.trip_name.trim().to_owned();
             td.start_date = td.start_date.trim().to_owned();
             td.end_date = td.end_date.trim().to_owned();
+            td.rename_to = td.rename_to.trim().to_owned();
+            td.ai_context_update = td.ai_context_update.trim().to_owned();
             td.reason = td.reason.trim().to_owned();
             td.alternatives = td
                 .alternatives
@@ -1187,6 +1204,7 @@ pub mod ai_client {
                 start_date: "2025-04-01".to_owned(),
                 end_date: "2025-04-15".to_owned(),
                 notes: String::new(),
+                ai_context: String::new(),
             };
             let recent_trip = Trip {
                 id: "recent-2026".to_owned(),
@@ -1194,6 +1212,7 @@ pub mod ai_client {
                 start_date: "2026-08-01".to_owned(),
                 end_date: "2026-08-10".to_owned(),
                 notes: String::new(),
+                ai_context: String::new(),
             };
             let undated_trip = Trip {
                 id: "new-trip".to_owned(),
@@ -1201,6 +1220,7 @@ pub mod ai_client {
                 start_date: String::new(),
                 end_date: String::new(),
                 notes: String::new(),
+                ai_context: String::new(),
             };
 
             let mk_event = |id: &str, trip_id: &str, start: Option<DateTime<Utc>>| ItineraryEvent {

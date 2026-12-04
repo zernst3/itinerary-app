@@ -399,31 +399,51 @@ pub mod mailgun_webhook {
         }
     }
 
-    /// Resolve a `TripDecision` against existing trips, creating a new `Trip`
-    /// (or cleanly renaming an empty default `"Upcoming Trip"` placeholder)
-    /// when `action == "create_new"`.
+    struct ResolvedTrip {
+        id: String,
+        name: String,
+        created_new: bool,
+        renamed_from: Option<String>,
+        context_saved: bool,
+        dates_updated: bool,
+        trips: Vec<Trip>,
+    }
+
+    impl ResolvedTrip {
+        fn has_metadata_change(&self) -> bool {
+            self.created_new
+                || self.renamed_from.is_some()
+                || self.context_saved
+                || self.dates_updated
+        }
+    }
+
+    /// Resolve a `TripDecision` against existing trips:
+    /// - Creates a new `Trip` (or cleanly renames an empty default placeholder)
+    ///   when `action == "create_new"`.
+    /// - Applies explicit renames (`rename_to`), date-range updates, and private
+    ///   `ai_context` updates to existing trips.
     async fn resolve_or_create_trip(
         db: &Arc<dyn ItineraryDb>,
         trips: &[Trip],
         existing_events: &[ItineraryEvent],
         decision: Option<&TripDecision>,
         fallback_trip_id: &str,
-    ) -> (String, String, bool, Vec<Trip>) {
+    ) -> ResolvedTrip {
         if let Some(td) = decision {
             if td.action == "create_new" && !td.trip_name.trim().is_empty() {
-                let desired_name = td.trip_name.trim().to_owned();
+                let desired_name = if td.rename_to.trim().is_empty() {
+                    td.trip_name.trim().to_owned()
+                } else {
+                    td.rename_to.trim().to_owned()
+                };
 
                 // Reuse existing trip if a trip with the same name already exists.
                 if let Some(existing_match) = trips
                     .iter()
                     .find(|t| t.name.trim().eq_ignore_ascii_case(&desired_name))
                 {
-                    return (
-                        existing_match.id.clone(),
-                        existing_match.name.clone(),
-                        false,
-                        trips.to_vec(),
-                    );
+                    return apply_trip_metadata_updates(db, trips, existing_match, td).await;
                 }
 
                 // If the only trip in the DB is the blank default placeholder with
@@ -441,6 +461,7 @@ pub mod mailgun_webhook {
                         start_date: String::new(),
                         end_date: String::new(),
                         notes: String::new(),
+                        ai_context: String::new(),
                     });
                     renamed.name = desired_name.clone();
                     if !td.start_date.trim().is_empty() {
@@ -448,6 +469,9 @@ pub mod mailgun_webhook {
                     }
                     if !td.end_date.trim().is_empty() {
                         renamed.end_date = td.end_date.trim().to_owned();
+                    }
+                    if !td.ai_context_update.trim().is_empty() {
+                        renamed.ai_context = td.ai_context_update.trim().to_owned();
                     }
                     renamed
                 } else {
@@ -457,6 +481,7 @@ pub mod mailgun_webhook {
                         start_date: td.start_date.trim().to_owned(),
                         end_date: td.end_date.trim().to_owned(),
                         notes: String::new(),
+                        ai_context: td.ai_context_update.trim().to_owned(),
                     }
                 };
 
@@ -467,23 +492,38 @@ pub mod mailgun_webhook {
                         next.push(new_trip.clone());
                         next
                     });
-                    return (new_trip.id, new_trip.name, true, updated_trips);
+                    return ResolvedTrip {
+                        id: new_trip.id,
+                        name: new_trip.name,
+                        created_new: true,
+                        renamed_from: None,
+                        context_saved: !new_trip.ai_context.is_empty(),
+                        dates_updated: !new_trip.start_date.is_empty()
+                            || !new_trip.end_date.is_empty(),
+                        trips: updated_trips,
+                    };
                 }
             }
 
-            // `action == "existing"` (or fallback): match by trip_id, then by trip_name.
-            if let Some(ref tid) = td.trip_id {
-                if let Some(found) = trips.iter().find(|t| t.id == *tid) {
-                    return (found.id.clone(), found.name.clone(), false, trips.to_vec());
-                }
-            }
-            if !td.trip_name.trim().is_empty() {
-                if let Some(found) = trips
-                    .iter()
-                    .find(|t| t.name.trim().eq_ignore_ascii_case(td.trip_name.trim()))
-                {
-                    return (found.id.clone(), found.name.clone(), false, trips.to_vec());
-                }
+            // `action == "existing"` (or fallback): match by trip_id, then by trip_name, then fallback.
+            let matched_existing = td
+                .trip_id
+                .as_deref()
+                .and_then(|tid| trips.iter().find(|t| t.id == tid))
+                .or_else(|| {
+                    let tn = td.trip_name.trim();
+                    if tn.is_empty() {
+                        None
+                    } else {
+                        trips
+                            .iter()
+                            .find(|t| t.name.trim().eq_ignore_ascii_case(tn))
+                    }
+                })
+                .or_else(|| trips.iter().find(|t| t.id == fallback_trip_id));
+
+            if let Some(found) = matched_existing {
+                return apply_trip_metadata_updates(db, trips, found, td).await;
             }
         }
 
@@ -491,12 +531,69 @@ pub mod mailgun_webhook {
             .iter()
             .find(|t| t.id == fallback_trip_id)
             .map_or_else(|| "Upcoming Trip".to_owned(), |t| t.name.clone());
-        (
-            fallback_trip_id.to_owned(),
-            fallback_name,
-            false,
-            trips.to_vec(),
-        )
+        ResolvedTrip {
+            id: fallback_trip_id.to_owned(),
+            name: fallback_name,
+            created_new: false,
+            renamed_from: None,
+            context_saved: false,
+            dates_updated: false,
+            trips: trips.to_vec(),
+        }
+    }
+
+    async fn apply_trip_metadata_updates(
+        db: &Arc<dyn ItineraryDb>,
+        trips: &[Trip],
+        existing_trip: &Trip,
+        td: &TripDecision,
+    ) -> ResolvedTrip {
+        let mut updated = existing_trip.clone();
+        let mut renamed_from = None;
+        let mut context_saved = false;
+        let mut dates_updated = false;
+
+        let new_name = td.rename_to.trim();
+        if !new_name.is_empty() && !new_name.eq_ignore_ascii_case(updated.name.trim()) {
+            renamed_from = Some(updated.name.clone());
+            updated.name = new_name.to_owned();
+        }
+        let new_start = td.start_date.trim();
+        if !new_start.is_empty() && new_start != updated.start_date.trim() {
+            updated.start_date = new_start.to_owned();
+            dates_updated = true;
+        }
+        let new_end = td.end_date.trim();
+        if !new_end.is_empty() && new_end != updated.end_date.trim() {
+            updated.end_date = new_end.to_owned();
+            dates_updated = true;
+        }
+        let new_ctx = td.ai_context_update.trim();
+        if !new_ctx.is_empty() && new_ctx != updated.ai_context.trim() {
+            updated.ai_context = new_ctx.to_owned();
+            context_saved = true;
+        }
+
+        let mut next_trips = trips.to_vec();
+        if (renamed_from.is_some() || context_saved || dates_updated)
+            && db.save_trip(updated.clone()).await.is_ok()
+        {
+            next_trips = db.get_trips().await.unwrap_or_else(|_| {
+                next_trips.retain(|t| t.id != updated.id);
+                next_trips.push(updated.clone());
+                next_trips
+            });
+        }
+
+        ResolvedTrip {
+            id: updated.id,
+            name: updated.name,
+            created_new: false,
+            renamed_from,
+            context_saved,
+            dates_updated,
+            trips: next_trips,
+        }
     }
 
     fn format_trip_recommendation_block(decision: Option<&TripDecision>) -> String {
@@ -546,14 +643,12 @@ pub mod mailgun_webhook {
 
     struct PublishReplyContext<'a> {
         existing: &'a [ItineraryEvent],
-        trips: &'a [Trip],
-        target_trip_id: &'a str,
-        target_trip_name: &'a str,
-        created_new_trip: bool,
+        resolved: &'a ResolvedTrip,
         clean_sender: &'a str,
         base_subject: &'a str,
         admin_url: &'a str,
-        reply_opts: &'a MailgunReplyOptions,
+        incoming_msg_id: &'a str,
+        prior_msg_ids: &'a [String],
         active_thread_id: Option<&'a str>,
     }
 
@@ -563,7 +658,7 @@ pub mod mailgun_webhook {
         ctx: &PublishReplyContext<'_>,
     ) -> axum::response::Response {
         let report =
-            apply_incoming_events_with_policy(ctx.existing, incoming, ctx.target_trip_id, false);
+            apply_incoming_events_with_policy(ctx.existing, incoming, &ctx.resolved.id, false);
         for event in &report.saved_events {
             if let Err(e) = db.save_event(event.clone()).await {
                 tracing::error!("Failed to save parsed event: {e:?}");
@@ -571,71 +666,151 @@ pub mod mailgun_webhook {
             }
         }
 
-        if let Some(tid) = ctx.active_thread_id {
-            let _ = db.delete_email_thread(tid).await;
-        }
+        // Mark this Message-Id processed so Mailgun retries can never re-run it.
+        let _ = db.mark_email_processed(ctx.incoming_msg_id).await;
 
-        // Auto-refresh encrypted snapshot so family page updates immediately.
-        if let Ok(passphrase) = std::env::var("ITINERARY_VIEWER_PASSPHRASE") {
-            if passphrase.trim().len() >= 6 {
-                let events_now = db.get_events().await.unwrap_or_default();
-                let notes_now = db.get_notes().await.unwrap_or_default();
-                let traveler =
-                    std::env::var("ITINERARY_TRAVELER_NAME").unwrap_or_else(|_| "Zach".to_owned());
-                let out_path = PathBuf::from(
-                    std::env::var("ITINERARY_PUBLISH_PATH")
-                        .unwrap_or_else(|_| "docs/itinerary.enc.json".to_owned()),
-                );
-                let _ = publish_encrypted_snapshot(
-                    &events_now,
-                    ctx.trips,
-                    &notes_now,
-                    &out_path,
-                    passphrase.trim(),
-                    &traveler,
-                    None,
-                    None,
-                );
+        let changed_anything =
+            report.added > 0 || report.updated > 0 || ctx.resolved.has_metadata_change();
+
+        // Auto-refresh encrypted snapshot whenever anything changed.
+        if changed_anything {
+            if let Ok(passphrase) = std::env::var("ITINERARY_VIEWER_PASSPHRASE") {
+                if passphrase.trim().len() >= 6 {
+                    let events_now = db.get_events().await.unwrap_or_default();
+                    let notes_now = db.get_notes().await.unwrap_or_default();
+                    let traveler = std::env::var("ITINERARY_TRAVELER_NAME")
+                        .unwrap_or_else(|_| "Zach".to_owned());
+                    let out_path = PathBuf::from(
+                        std::env::var("ITINERARY_PUBLISH_PATH")
+                            .unwrap_or_else(|_| "docs/itinerary.enc.json".to_owned()),
+                    );
+                    let _ = publish_encrypted_snapshot(
+                        &events_now,
+                        &ctx.resolved.trips,
+                        &notes_now,
+                        &out_path,
+                        passphrase.trim(),
+                        &traveler,
+                        None,
+                        None,
+                    );
+                }
             }
         }
 
-        let trip_note = if ctx.created_new_trip {
-            format!("Created new trip \"{}\" and ", ctx.target_trip_name)
+        let summary = if !changed_anything && report.duplicates_skipped > 0 {
+            format!(
+                "Duplicate detected — skipped {} event(s) already on trip \"{}\" (nothing changed).",
+                report.duplicates_skipped, ctx.resolved.name
+            )
         } else {
-            format!("Trip \"{}\": ", ctx.target_trip_name)
-        };
-        let summary = format!(
-            "{trip_note}added {} event(s) and updated {} event(s).{}",
-            report.added,
-            report.updated,
+            let mut parts: Vec<String> = Vec::new();
+            if ctx.resolved.created_new {
+                parts.push(format!("Created new trip \"{}\"", ctx.resolved.name));
+            } else if let Some(ref old_name) = ctx.resolved.renamed_from {
+                parts.push(format!(
+                    "Renamed trip from \"{old_name}\" to \"{}\"",
+                    ctx.resolved.name
+                ));
+            } else {
+                parts.push(format!("Trip \"{}\"", ctx.resolved.name));
+            }
+            if ctx.resolved.dates_updated {
+                parts.push("updated trip dates".to_owned());
+            }
+            if ctx.resolved.context_saved {
+                parts.push("saved private AI trip context".to_owned());
+            }
+            if report.added > 0 || report.updated > 0 || !ctx.resolved.has_metadata_change() {
+                parts.push(format!(
+                    "added {} event(s) and updated {} event(s)",
+                    report.added, report.updated
+                ));
+            }
+            if report.duplicates_skipped > 0 {
+                parts.push(format!(
+                    "skipped {} duplicate(s)",
+                    report.duplicates_skipped
+                ));
+            }
+            let base_line = format!("{}.", parts.join("; "));
             if report.flagged_critical.is_empty() {
-                String::new()
+                base_line
             } else {
                 format!(
-                    "\n\nNeeds manual fill-in: {}",
+                    "{base_line}\n\nNeeds manual fill-in: {}",
                     report.flagged_critical.join("; ")
                 )
             }
+        };
+
+        // Keep a lightweight thread anchor so replying directly to "Itinerary Updated"
+        // lets the traveler rename the trip or add private trip planning context!
+        let thread_id = ctx.active_thread_id.map_or_else(
+            || {
+                let full = uuid::Uuid::new_v4().simple().to_string();
+                full.chars().take(8).collect()
+            },
+            str::to_owned,
         );
+        let domain = std::env::var("MAILGUN_DOMAIN")
+            .ok()
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "mg.zachary-ernst.dev".to_owned());
+        let our_msg_id = format!(
+            "<updated-{thread_id}-{}@{domain}>",
+            chrono::Utc::now().timestamp()
+        );
+        let mut msg_ids = ctx.prior_msg_ids.to_vec();
+        for id in [ctx.incoming_msg_id.to_owned(), our_msg_id.clone()] {
+            if !id.trim().is_empty() && !msg_ids.iter().any(|x| x.eq_ignore_ascii_case(&id)) {
+                msg_ids.push(id);
+            }
+        }
+        let reply_opts = build_reply_options(ctx.incoming_msg_id, &msg_ids, Some(our_msg_id));
+
+        let _ = db
+            .save_email_thread(EmailDraftThread {
+                id: thread_id,
+                sender_email: ctx.clean_sender.to_owned(),
+                subject: ctx.base_subject.to_owned(),
+                trip_id: ctx.resolved.id.clone(),
+                suggested_trip: None,
+                history: vec![ChatMessage {
+                    role: "assistant".to_owned(),
+                    content: summary.clone(),
+                }],
+                pending_drafts: Vec::new(),
+                message_ids: msg_ids,
+                updated_at: chrono::Utc::now(),
+            })
+            .await;
+
         let _ = send_mailgun_threaded_email(
             ctx.clean_sender,
             &format!("Re: Itinerary Updated: {}", ctx.base_subject),
-            &format!("{summary}\n\nView Admin: {}/admin", ctx.admin_url),
-            ctx.reply_opts,
+            &format!(
+                "{summary}\n\nReply to this email anytime to rename this trip or share planning context (e.g. \"I plan to be in Europe until March 1\").\nView Admin: {}/admin",
+                ctx.admin_url
+            ),
+            &reply_opts,
         )
         .await;
 
         tracing::info!(
             added = report.added,
             updated = report.updated,
-            "Processed inbound email and published snapshot"
+            duplicates_skipped = report.duplicates_skipped,
+            trip = %ctx.resolved.name,
+            "Processed inbound email"
         );
 
         (
             StatusCode::OK,
             format!(
-                "Processed: {} added, {} updated",
-                report.added, report.updated
+                "Processed: {} added, {} updated, {} duplicates skipped",
+                report.added, report.updated, report.duplicates_skipped
             ),
         )
             .into_response()
@@ -754,6 +929,20 @@ pub mod mailgun_webhook {
             }
         }
 
+        // 3b. Suppress duplicate Mailgun deliveries for an already-processed Message-Id.
+        if !incoming_msg_id.trim().is_empty()
+            && db
+                .has_processed_email(&incoming_msg_id)
+                .await
+                .unwrap_or(false)
+        {
+            tracing::info!(
+                message_id = %incoming_msg_id,
+                "Ignoring duplicate Mailgun delivery for already-processed email"
+            );
+            return (StatusCode::OK, "Duplicate email ignored").into_response();
+        }
+
         // 4. Resolve active clarification thread (if this email is a reply).
         let ref_id = extract_thread_ref(&subject);
         let mut reply_msg_ids = extract_message_ids(&in_reply_to);
@@ -814,6 +1003,8 @@ pub mod mailgun_webhook {
                     trip_name: name,
                     start_date: String::new(),
                     end_date: String::new(),
+                    rename_to: String::new(),
+                    ai_context_update: String::new(),
                     reason: "Requested explicitly by traveler".to_owned(),
                     alternatives: Vec::new(),
                 });
@@ -832,25 +1023,22 @@ pub mod mailgun_webhook {
                     let chosen_decision = explicit_new_trip
                         .as_ref()
                         .or(thread.suggested_trip.as_ref());
-                    let (resolved_id, resolved_name, created_new, updated_trips) =
-                        resolve_or_create_trip(
-                            &db,
-                            &trips,
-                            &existing,
-                            chosen_decision,
-                            &thread.trip_id,
-                        )
-                        .await;
+                    let resolved = resolve_or_create_trip(
+                        &db,
+                        &trips,
+                        &existing,
+                        chosen_decision,
+                        &thread.trip_id,
+                    )
+                    .await;
                     let ctx = PublishReplyContext {
                         existing: &existing,
-                        trips: &updated_trips,
-                        target_trip_id: &resolved_id,
-                        target_trip_name: &resolved_name,
-                        created_new_trip: created_new,
+                        resolved: &resolved,
                         clean_sender: &clean_sender,
                         base_subject: &base_subject,
                         admin_url: &admin_url,
-                        reply_opts: &reply_opts,
+                        incoming_msg_id: &incoming_msg_id,
+                        prior_msg_ids: &thread.message_ids,
                         active_thread_id: Some(&thread.id),
                     };
                     return publish_and_reply_updated(&db, incoming, &ctx).await;
@@ -1031,28 +1219,24 @@ pub mod mailgun_webhook {
                 let prior_ids = active_thread
                     .as_ref()
                     .map_or_else(Vec::new, |t| t.message_ids.clone());
-                let reply_opts = build_reply_options(&incoming_msg_id, &prior_ids, None);
 
-                let (resolved_id, resolved_name, created_new, updated_trips) =
-                    resolve_or_create_trip(
-                        &db,
-                        &trips,
-                        &existing,
-                        outcome.trip_decision.as_ref(),
-                        &target_trip_id,
-                    )
-                    .await;
+                let resolved = resolve_or_create_trip(
+                    &db,
+                    &trips,
+                    &existing,
+                    outcome.trip_decision.as_ref(),
+                    &target_trip_id,
+                )
+                .await;
 
                 let ctx = PublishReplyContext {
                     existing: &existing,
-                    trips: &updated_trips,
-                    target_trip_id: &resolved_id,
-                    target_trip_name: &resolved_name,
-                    created_new_trip: created_new,
+                    resolved: &resolved,
                     clean_sender: &clean_sender,
                     base_subject: &base_subject,
                     admin_url: &admin_url,
-                    reply_opts: &reply_opts,
+                    incoming_msg_id: &incoming_msg_id,
+                    prior_msg_ids: &prior_ids,
                     active_thread_id: active_thread.as_ref().map(|t| t.id.as_str()),
                 };
                 publish_and_reply_updated(&db, outcome.items, &ctx).await
@@ -1361,48 +1545,92 @@ pub mod mailgun_webhook {
                 trip_name: "Rome — Feb 2027".to_owned(),
                 start_date: "2027-02-18".to_owned(),
                 end_date: "2027-02-28".to_owned(),
+                rename_to: String::new(),
+                ai_context_update: String::new(),
                 reason: "First real trip".to_owned(),
                 alternatives: Vec::new(),
             };
-            let (id1, name1, created1, trips1) =
+            let res1 =
                 resolve_or_create_trip(&db, &trips, &[], Some(&create_rome), DEFAULT_TRIP_ID).await;
-            assert!(created1);
-            assert_eq!(id1, DEFAULT_TRIP_ID);
-            assert_eq!(name1, "Rome — Feb 2027");
-            assert_eq!(trips1.len(), 1);
+            assert!(res1.created_new);
+            assert_eq!(res1.id, DEFAULT_TRIP_ID);
+            assert_eq!(res1.name, "Rome — Feb 2027");
+            assert_eq!(res1.trips.len(), 1);
 
-            // 2. Second new trip creates a distinct trip record.
+            // 2. Rename existing trip + update end_date + save private ai_context!
+            let rename_and_ctx = TripDecision {
+                action: "existing".to_owned(),
+                trip_id: Some(res1.id.clone()),
+                trip_name: res1.name.clone(),
+                start_date: String::new(),
+                end_date: "2027-03-01".to_owned(),
+                rename_to: "Europe Winter 2026-2027".to_owned(),
+                ai_context_update: "In Europe until March 1, visiting Italy & Poland".to_owned(),
+                reason: "User requested rename and shared planning context".to_owned(),
+                alternatives: Vec::new(),
+            };
+            let res_renamed =
+                resolve_or_create_trip(&db, &res1.trips, &[], Some(&rename_and_ctx), &res1.id)
+                    .await;
+            assert!(!res_renamed.created_new);
+            assert_eq!(res_renamed.renamed_from.as_deref(), Some("Rome — Feb 2027"));
+            assert_eq!(res_renamed.name, "Europe Winter 2026-2027");
+            assert!(res_renamed.dates_updated);
+            assert!(res_renamed.context_saved);
+            assert_eq!(res_renamed.trips[0].end_date, "2027-03-01");
+            assert!(res_renamed.trips[0].ai_context.contains("until March 1"));
+
+            // 3. Second new trip creates a distinct trip record.
             let create_warsaw = TripDecision {
                 action: "create_new".to_owned(),
                 trip_id: None,
                 trip_name: "Warsaw — Mar 2027".to_owned(),
                 start_date: "2027-03-10".to_owned(),
                 end_date: "2027-03-20".to_owned(),
+                rename_to: String::new(),
+                ai_context_update: String::new(),
                 reason: "Separate trip".to_owned(),
-                alternatives: vec!["Add to existing trip: Rome — Feb 2027".to_owned()],
+                alternatives: vec!["Add to existing trip: Europe Winter 2026-2027".to_owned()],
             };
-            let (id2, name2, created2, trips2) =
-                resolve_or_create_trip(&db, &trips1, &[], Some(&create_warsaw), &id1).await;
-            assert!(created2);
-            assert_ne!(id2, id1);
-            assert_eq!(name2, "Warsaw — Mar 2027");
-            assert_eq!(trips2.len(), 2);
+            let res2 = resolve_or_create_trip(
+                &db,
+                &res_renamed.trips,
+                &[],
+                Some(&create_warsaw),
+                &res_renamed.id,
+            )
+            .await;
+            assert!(res2.created_new);
+            assert_ne!(res2.id, res_renamed.id);
+            assert_eq!(res2.name, "Warsaw — Mar 2027");
+            assert_eq!(res2.trips.len(), 2);
 
-            // 3. Requesting same trip name again reuses existing trip (no duplicate).
-            let (id3, name3, created3, trips3) =
-                resolve_or_create_trip(&db, &trips2, &[], Some(&create_warsaw), &id1).await;
-            assert!(!created3);
-            assert_eq!(id3, id2);
-            assert_eq!(name3, "Warsaw — Mar 2027");
-            assert_eq!(trips3.len(), 2);
+            // 4. Requesting same trip name again reuses existing trip (no duplicate).
+            let res3 = resolve_or_create_trip(
+                &db,
+                &res2.trips,
+                &[],
+                Some(&create_warsaw),
+                &res_renamed.id,
+            )
+            .await;
+            assert!(!res3.created_new);
+            assert_eq!(res3.id, res2.id);
+            assert_eq!(res3.name, "Warsaw — Mar 2027");
+            assert_eq!(res3.trips.len(), 2);
 
-            // 4. Formatting recommendation block includes #1, why, and alternatives.
+            // 5. Processed Message-Id deduplication prevents re-processing retries.
+            assert!(!db.has_processed_email("<abc@live.com>").await.unwrap());
+            db.mark_email_processed("<abc@live.com>").await.unwrap();
+            assert!(db.has_processed_email("<ABC@LIVE.COM>").await.unwrap());
+
+            // 6. Formatting recommendation block includes #1, why, and alternatives.
             let rec_block = format_trip_recommendation_block(Some(&create_warsaw));
             assert!(
                 rec_block.contains("My #1 recommendation: Create new trip \"Warsaw — Mar 2027\"")
             );
             assert!(rec_block.contains("Other possibilities:"));
-            assert!(rec_block.contains("Rome — Feb 2027"));
+            assert!(rec_block.contains("Europe Winter 2026-2027"));
 
             let _ = std::fs::remove_file(tmp);
         }

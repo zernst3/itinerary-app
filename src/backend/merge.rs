@@ -57,6 +57,7 @@ pub struct MergeReport {
     pub added: usize,
     pub updated: usize,
     pub canceled: usize,
+    pub duplicates_skipped: usize,
     pub saved_events: Vec<ItineraryEvent>,
     pub flagged_critical: Vec<String>,
     pub overwrite_conflicts: Vec<String>,
@@ -179,6 +180,10 @@ pub fn apply_incoming_events_with_policy(
             } else {
                 merge_two(&working[idx], &item.event)
             };
+            if merged == working[idx] {
+                report.duplicates_skipped += 1;
+                continue;
+            }
             working[idx] = merged.clone();
             report.updated += 1;
             merged
@@ -239,12 +244,48 @@ fn find_matching_index(existing: &[ItineraryEvent], incoming: &IncomingEvent) ->
     let inc_title = normalize(&incoming.event.title);
     let inc_loc = normalize(&incoming.event.location_name);
     if !inc_title.is_empty() && !inc_loc.is_empty() {
-        return existing.iter().position(|e| {
+        if let Some(idx) = existing.iter().position(|e| {
             normalize(&e.title) == inc_title && normalize(&e.location_name) == inc_loc
-        });
+        }) {
+            return Some(idx);
+        }
     }
 
-    // 4. For explicit cancel actions, allow exact normalized title match if unique.
+    // 4. Same event_type + matching tracking_number (e.g. flight/train number)
+    //    within 24 hours — catches re-forwarded receipts even when titles differ.
+    let inc_track = normalize(&incoming.event.tracking_number);
+    if !inc_track.is_empty() {
+        if let Some(inc_start) = incoming.event.start_time {
+            if let Some(idx) = existing.iter().position(|e| {
+                e.event_type == incoming.event.event_type
+                    && normalize(&e.tracking_number) == inc_track
+                    && e.start_time
+                        .is_some_and(|st| (st - inc_start).num_seconds().abs() <= 24 * 60 * 60)
+            }) {
+                return Some(idx);
+            }
+        }
+    }
+
+    // 5. Same event_type + start_time within 15 min + matching city or provider
+    //    — catches duplicate emails where AI rephrased title or omitted PNR.
+    if let Some(inc_start) = incoming.event.start_time {
+        let inc_city = normalize(&incoming.event.city);
+        let inc_provider = normalize(&incoming.event.provider);
+        if !inc_city.is_empty() || !inc_provider.is_empty() {
+            if let Some(idx) = existing.iter().position(|e| {
+                e.event_type == incoming.event.event_type
+                    && e.start_time
+                        .is_some_and(|st| (st - inc_start).num_seconds().abs() <= 15 * 60)
+                    && ((!inc_city.is_empty() && normalize(&e.city) == inc_city)
+                        || (!inc_provider.is_empty() && normalize(&e.provider) == inc_provider))
+            }) {
+                return Some(idx);
+            }
+        }
+    }
+
+    // 6. For explicit cancel actions, allow exact normalized title match if unique.
     if incoming.normalized_action() == "cancel" && !inc_title.is_empty() {
         let matches: Vec<usize> = existing
             .iter()
@@ -633,5 +674,39 @@ mod tests {
             apply_incoming_events_with_policy(&[existing], vec![revise_req], "trip-dec", true);
         assert_eq!(applied.updated, 1);
         assert_eq!(applied.saved_events[0].start_time, Some(new_start));
+    }
+
+    #[test]
+    fn skips_duplicate_event_even_with_rephrased_title_and_no_booking_ref() {
+        let mut existing = blank_event("flt-1", "Flight ORD -> FCO", EventType::Flight);
+        existing.trip_id = "trip-rome".to_owned();
+        existing.start_time = Some(Utc.with_ymd_and_hms(2026, 12, 18, 22, 0, 0).unwrap());
+        existing.tracking_number = "UA 970".to_owned();
+        existing.provider = "United Airlines".to_owned();
+        existing.city = "Chicago, IL".to_owned();
+
+        // Rephrased title, omitted booking_ref, same flight number & date -> refused as duplicate.
+        let mut dup = blank_event(
+            "flt-tmp",
+            "United Flight Chicago to Rome",
+            EventType::Flight,
+        );
+        dup.start_time = Some(Utc.with_ymd_and_hms(2026, 12, 18, 22, 0, 0).unwrap());
+        dup.tracking_number = "UA970".to_owned();
+        dup.provider = "United Airlines".to_owned();
+        dup.city = "Chicago, IL".to_owned();
+
+        let incoming = IncomingEvent {
+            action: "add".to_owned(),
+            updates_event_id: None,
+            cancel_reason: String::new(),
+            event: dup,
+        };
+        let report =
+            apply_incoming_events_with_policy(&[existing], vec![incoming], "trip-rome", false);
+        assert_eq!(report.added, 0);
+        assert_eq!(report.updated, 0);
+        assert_eq!(report.duplicates_skipped, 1);
+        assert!(report.saved_events.is_empty());
     }
 }

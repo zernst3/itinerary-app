@@ -189,6 +189,7 @@ pub fn publish_encrypted_snapshot(
             start_date: t.start_date.clone(),
             end_date: t.end_date.clone(),
             notes: strip_sensitive_travel_pii(t.notes.trim()),
+            ai_context: String::new(),
         })
         .collect();
 
@@ -293,6 +294,7 @@ mod tests {
             start_date: "2026-10-01".to_owned(),
             end_date: "2026-10-05".to_owned(),
             notes: "Reach me on WhatsApp".to_owned(),
+            ai_context: "Private AI planning context".to_owned(),
         }];
 
         let out_path = std::env::temp_dir().join(format!(
@@ -326,6 +328,10 @@ mod tests {
         assert_eq!(decoded.events.len(), 1);
         assert_eq!(decoded.trips.len(), 1);
         assert_eq!(decoded.trips[0].name, "Paris Autumn");
+        assert!(
+            decoded.trips[0].ai_context.is_empty(),
+            "private AI planning context must never be published to family viewer"
+        );
         assert!(decoded.events[0].booking_ref.is_empty());
         assert_eq!(decoded.events[0].title, "Secret Hotel");
         assert!(!decoded.events[0].details.contains("9876543210"));

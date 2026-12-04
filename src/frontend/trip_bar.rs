@@ -35,6 +35,7 @@ pub fn TripBar(
             start_date: start_date.read().trim().to_owned(),
             end_date: end_date.read().trim().to_owned(),
             notes: String::new(),
+            ai_context: String::new(),
         };
         let tok = get_token();
         match api::post_json::<_, Trip>("/api/trips", tok.as_deref(), &payload).await {

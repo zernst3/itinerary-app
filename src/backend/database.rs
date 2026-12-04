@@ -45,6 +45,8 @@ pub mod server_db {
         ) -> anyhow::Result<Option<EmailDraftThread>>;
         async fn save_email_thread(&self, thread: EmailDraftThread) -> anyhow::Result<()>;
         async fn delete_email_thread(&self, id: &str) -> anyhow::Result<()>;
+        async fn has_processed_email(&self, message_id: &str) -> anyhow::Result<bool>;
+        async fn mark_email_processed(&self, message_id: &str) -> anyhow::Result<()>;
         fn local_file_path(&self) -> Option<PathBuf> {
             None
         }
@@ -62,6 +64,8 @@ pub mod server_db {
         push_subscriptions: Vec<PushSubscriptionRecord>,
         #[serde(default)]
         email_threads: Vec<EmailDraftThread>,
+        #[serde(default)]
+        processed_email_ids: Vec<String>,
     }
 
     pub struct LocalJsonDb {
@@ -79,6 +83,7 @@ pub mod server_db {
                 notes: String::new(),
                 push_subscriptions: Vec::new(),
                 email_threads: Vec::new(),
+                processed_email_ids: Vec::new(),
             };
 
             if file_path.exists() {
@@ -119,6 +124,7 @@ pub mod server_db {
                     start_date: String::new(),
                     end_date: String::new(),
                     notes: initial_data.notes.clone(),
+                    ai_context: String::new(),
                 });
             }
             let fallback_trip_id = initial_data
@@ -394,6 +400,42 @@ pub mod server_db {
             if changed {
                 self.save().await?;
             }
+            Ok(())
+        }
+
+        async fn has_processed_email(&self, message_id: &str) -> anyhow::Result<bool> {
+            let trimmed = message_id.trim();
+            if trimmed.is_empty() {
+                return Ok(false);
+            }
+            let data = self.state.read().await;
+            Ok(data
+                .processed_email_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(trimmed)))
+        }
+
+        async fn mark_email_processed(&self, message_id: &str) -> anyhow::Result<()> {
+            let trimmed = message_id.trim();
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            let max_ids = AppConfig::from_env().email_dedup_max_ids;
+            let mut data = self.state.write().await;
+            if data
+                .processed_email_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(trimmed))
+            {
+                return Ok(());
+            }
+            data.processed_email_ids.push(trimmed.to_owned());
+            if data.processed_email_ids.len() > max_ids {
+                let excess = data.processed_email_ids.len() - max_ids;
+                data.processed_email_ids.drain(0..excess);
+            }
+            drop(data);
+            self.save().await?;
             Ok(())
         }
 
