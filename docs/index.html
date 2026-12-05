@@ -72,11 +72,7 @@
     .mono { font-family: var(--font-mono); font-size: 0.85rem; }
     .muted { color: var(--text-secondary); font-size: 0.9rem; }
     .time-pair {
-      display: inline-flex;
-      flex-wrap: wrap;
-      align-items: baseline;
-      gap: 0.2rem 0.45rem;
-      max-width: 100%;
+      display: inline;
     }
     .your-time {
       display: inline;
@@ -196,11 +192,10 @@
     }
     .row-top {
       display: flex;
-      justify-content: space-between;
+      flex-direction: column;
       align-items: flex-start;
-      flex-wrap: wrap;
-      gap: 0.5rem;
-      margin-bottom: 0.45rem;
+      gap: 0.42rem;
+      margin-bottom: 0.5rem;
     }
     .title {
       font-family: var(--font-display);
@@ -464,7 +459,7 @@
       if (!p.viewer) {
         return `<span class="your-time">${escapeHtml(p.primary)}</span>`;
       }
-      return `<span class="time-pair"><span>${escapeHtml(p.primary)}</span><span class="your-time">(${escapeHtml(p.viewer)})</span></span>`;
+      return `<span class="time-pair"><span>${escapeHtml(p.primary)}</span> <span class="your-time">(${escapeHtml(p.viewer)})</span></span>`;
     }
 
     function arrivalTimezone(ev) {

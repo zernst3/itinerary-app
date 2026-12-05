@@ -195,11 +195,11 @@ h2 {
   font-size: 0.8rem;
   font-weight: 500;
   color: var(--accent-teal);
-  margin-bottom: 0.25rem;
+  margin-bottom: 0.45rem;
   display: flex;
-  justify-content: space-between;
+  flex-direction: column;
   align-items: flex-start;
-  gap: 0.5rem;
+  gap: 0.4rem;
 }
 
 .card.active .event-time {
@@ -669,11 +669,11 @@ h2 {
 }
 
 .time-pair {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.2rem 0.45rem;
-  max-width: 100%;
+  display: inline;
+}
+
+.time-pair span + .your-time {
+  margin-left: 0.35rem;
 }
 
 .your-time {
