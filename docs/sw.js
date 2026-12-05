@@ -1,10 +1,9 @@
-const CACHE_NAME = 'itinerary-viewer-v3';
+const CACHE_NAME = 'itinerary-viewer-v4';
 const ASSETS = [
-  './',
-  './index.html',
-  './manifest.json',
-  './icons/icon-192.png',
-  './icons/icon-512.png'
+  '/',
+  '/manifest.json',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png'
 ];
 
 self.addEventListener('install', event => {
@@ -24,15 +23,38 @@ self.addEventListener('activate', event => {
 });
 
 self.addEventListener('fetch', event => {
-  // Always hit network first for the encrypted itinerary snapshot so family sees fresh updates.
-  if (event.request.url.includes('itinerary.enc.json')) {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+
+  // Never cache API calls or dynamic encrypted snapshots.
+  if (url.pathname.startsWith('/api/') || url.pathname.endsWith('itinerary.enc.json')) {
     event.respondWith(
-      fetch(event.request).catch(() => caches.match(event.request))
+      fetch(req).catch(() => caches.match(req))
     );
     return;
   }
+
+  // Network-first for HTML navigations so fresh deployments appear immediately
+  // without needing a manual hard refresh, falling back to cache offline.
+  if (req.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
+    event.respondWith(
+      fetch(req)
+        .then(resp => {
+          if (resp && resp.ok && (url.pathname === '/' || url.pathname === '/index.html')) {
+            const copy = resp.clone();
+            caches.open(CACHE_NAME).then(c => c.put(req, copy)).catch(() => {});
+          }
+          return resp;
+        })
+        .catch(() => caches.match(req))
+    );
+    return;
+  }
+
   event.respondWith(
-    caches.match(event.request).then(cached => cached || fetch(event.request))
+    caches.match(req).then(cached => cached || fetch(req))
   );
 });
 
@@ -40,7 +62,7 @@ self.addEventListener('push', event => {
   let payload = {
     title: 'Travel Itinerary Update',
     body: 'New live update posted on the itinerary. Tap to view.',
-    url: './index.html',
+    url: '/',
     tag: 'itinerary-family-update'
   };
   if (event.data) {
@@ -54,22 +76,25 @@ self.addEventListener('push', event => {
   event.waitUntil(
     self.registration.showNotification(payload.title, {
       body: payload.body,
-      icon: './icons/icon-192.png',
-      badge: './icons/icon-192.png',
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
       tag: payload.tag || 'itinerary-family-update',
       renotify: true,
-      data: { url: payload.url || './index.html' }
+      data: { url: payload.url || '/' }
     })
   );
 });
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || './index.html';
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async clientList => {
       for (const client of clientList) {
         if ('focus' in client) {
+          if ('navigate' in client && targetUrl) {
+            try { await client.navigate(targetUrl); } catch (_) {}
+          }
           return client.focus();
         }
       }

@@ -16,7 +16,7 @@ pub fn App() -> Element {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = dioxus::document::eval(
-                "if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/static/service-worker.js').catch(() => {}); }",
+                "if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js').catch(() => {}); }",
             );
         }
     });

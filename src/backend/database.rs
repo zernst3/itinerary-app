@@ -262,7 +262,7 @@ pub mod server_db {
         async fn save_push_subscription(&self, sub: PushSubscriptionRecord) -> anyhow::Result<()> {
             let mut data = self.state.write().await;
             data.push_subscriptions
-                .retain(|s| s.endpoint != sub.endpoint);
+                .retain(|s| !(s.endpoint == sub.endpoint && s.role == sub.role));
             data.push_subscriptions.push(sub);
             drop(data);
             self.save().await?;
@@ -502,6 +502,62 @@ pub mod server_db {
                 .unwrap();
             assert_eq!(restored.status, EventStatus::Scheduled);
             assert!(restored.status_note.is_empty());
+
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        #[tokio::test]
+        async fn push_subscriptions_allow_both_admin_and_family_roles_on_same_device() {
+            use crate::models::PushSubscriptionRole;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_push_roles_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db = LocalJsonDb::new(&tmp);
+            let shared_endpoint = "https://fcm.googleapis.com/fcm/send/device-123".to_owned();
+
+            db.save_push_subscription(PushSubscriptionRecord {
+                id: "sub-admin".to_owned(),
+                role: PushSubscriptionRole::Admin,
+                endpoint: shared_endpoint.clone(),
+                p256dh: "k1".to_owned(),
+                auth: "a1".to_owned(),
+                label: "Pixel Admin".to_owned(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+
+            db.save_push_subscription(PushSubscriptionRecord {
+                id: "sub-family".to_owned(),
+                role: PushSubscriptionRole::Family,
+                endpoint: shared_endpoint.clone(),
+                p256dh: "k1".to_owned(),
+                auth: "a1".to_owned(),
+                label: "Pixel Family".to_owned(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+
+            // Re-registering Admin deduplicates only Admin, leaving Family intact.
+            db.save_push_subscription(PushSubscriptionRecord {
+                id: "sub-admin-2".to_owned(),
+                role: PushSubscriptionRole::Admin,
+                endpoint: shared_endpoint,
+                p256dh: "k2".to_owned(),
+                auth: "a2".to_owned(),
+                label: "Pixel Admin Refreshed".to_owned(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+
+            let subs = db.get_push_subscriptions().await.unwrap();
+            assert_eq!(subs.len(), 2);
+            assert!(subs.iter().any(|s| s.role == PushSubscriptionRole::Admin));
+            assert!(subs.iter().any(|s| s.role == PushSubscriptionRole::Family));
 
             let _ = std::fs::remove_file(&tmp);
         }
