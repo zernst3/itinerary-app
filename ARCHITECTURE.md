@@ -127,7 +127,8 @@ Inbound mail forwarded to `trips@<MAILGUN_DOMAIN>` is routed by Mailgun to `POST
 2. **Webhook Signature Verification:** Constant-time HMAC-SHA256 verification (`timestamp + token`) against `MAILGUN_WEBHOOK_SIGNING_KEY`. Rejected before touching the database if invalid.
 3. **DMARC Guard:** Rejects messages with `dmarc=fail` or `dmarc=temperror` in `Authentication-Results` / `X-Mailgun-Dmarc` / `message-headers`.
 4. **Verified Sender Whitelist:** Only senders matching an `"admin"` entry (bootstrapped from `ADMIN_EMAILS` env var or DB whitelist) are accepted.
-5. **Additive-Only Policy:** Emailed instructions can never overwrite/cancel existing events or alter access permissions.
+5. **Fast Async Acknowledgement:** Once signature, DMARC, sender whitelist, `Message-Id` dedup, and non-empty body checks pass (<5 ms), `/api/ingest` immediately returns `200 OK` to Mailgun (staying safely under Mailgun's 10-second webhook timeout even from a scale-to-zero cold start) and runs Gemini extraction, DB persistence, encrypted publish, and the outbound Mailgun reply asynchronously in a background Tokio task.
+6. **Additive-Only Policy:** Emailed instructions can never overwrite/cancel existing events or alter access permissions.
 
 ### Multi-Turn `"Needs Review"` Email Threading
 - When Gemini returns `confidence != "high"`, clarifying `questions`, or policy conflicts, the server saves an `EmailDraftThread` (strictly scoped to that verified sender, expiring after `EMAIL_THREAD_TTL_HOURS`) and sends a threaded reply with:

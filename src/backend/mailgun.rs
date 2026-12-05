@@ -943,7 +943,71 @@ pub mod mailgun_webhook {
             return (StatusCode::OK, "Duplicate email ignored").into_response();
         }
 
-        // 4. Resolve active clarification thread (if this email is a reply).
+        // 4. Verify non-empty email body synchronously, mark Message-Id received,
+        //    and immediately hand off AI extraction + DB save + outbound reply
+        //    to a background Tokio task so Mailgun ALWAYS receives `200 OK` well
+        //    within its strict 10-second webhook timeout (even on scale-to-zero
+        //    cold starts or slow Gemini retries).
+        let is_reply_subject = subject.trim().to_ascii_lowercase().starts_with("re:");
+        let initial_body = if is_reply_subject && !stripped_text.trim().is_empty() {
+            stripped_text.clone()
+        } else {
+            select_email_body(&body_plain, &stripped_text, &body_html, &stripped_html)
+        };
+        if initial_body.trim().is_empty() {
+            tracing::warn!(sender = %clean_sender, "Rejected inbound email with empty body");
+            return (StatusCode::BAD_REQUEST, "Empty email body").into_response();
+        }
+
+        // Record Message-Id before spawning so concurrent/duplicate deliveries
+        // can never double-process the same email.
+        let _ = db.mark_email_processed(&incoming_msg_id).await;
+
+        let job = ValidatedInboundEmail {
+            clean_sender,
+            subject,
+            body_plain,
+            stripped_text,
+            body_html,
+            stripped_html,
+            incoming_msg_id,
+            in_reply_to,
+            references,
+        };
+        let db_bg = Arc::clone(&db);
+        tokio::spawn(async move {
+            process_inbound_email(db_bg, job).await;
+        });
+
+        tracing::info!("Accepted inbound email for background processing (fast 200 OK)");
+        (StatusCode::OK, "Accepted for background processing").into_response()
+    }
+
+    struct ValidatedInboundEmail {
+        clean_sender: String,
+        subject: String,
+        body_plain: String,
+        stripped_text: String,
+        body_html: String,
+        stripped_html: String,
+        incoming_msg_id: String,
+        in_reply_to: String,
+        references: String,
+    }
+
+    async fn process_inbound_email(db: Arc<dyn ItineraryDb>, job: ValidatedInboundEmail) {
+        let ValidatedInboundEmail {
+            clean_sender,
+            subject,
+            body_plain,
+            stripped_text,
+            body_html,
+            stripped_html,
+            incoming_msg_id,
+            in_reply_to,
+            references,
+        } = job;
+
         let ref_id = extract_thread_ref(&subject);
         let mut reply_msg_ids = extract_message_ids(&in_reply_to);
         for id in extract_message_ids(&references) {
@@ -956,19 +1020,15 @@ pub mod mailgun_webhook {
             .await
             .unwrap_or(None);
 
-        // Prefer Mailgun's quote-stripped reply text whenever this is a reply
-        // (matched active thread OR subject starts with "Re:") so Gemini reads
-        // only Zach's fresh message instead of quoted email history.
         let is_reply_subject = subject.trim().to_ascii_lowercase().starts_with("re:");
         let email_body =
             if (active_thread.is_some() || is_reply_subject) && !stripped_text.trim().is_empty() {
-                stripped_text.clone()
+                stripped_text
             } else {
                 select_email_body(&body_plain, &stripped_text, &body_html, &stripped_html)
             };
         if email_body.trim().is_empty() {
-            tracing::warn!(sender = %clean_sender, "Rejected inbound email with empty body");
-            return (StatusCode::BAD_REQUEST, "Empty email body").into_response();
+            return;
         }
 
         let base_subject = active_thread
@@ -996,7 +1056,7 @@ pub mod mailgun_webhook {
                 )
                 .await;
                 tracing::info!(thread_id = %thread.id, "Discarded email draft thread via reply");
-                return (StatusCode::OK, "Draft discarded").into_response();
+                return;
             }
 
             let explicit_new_trip =
@@ -1044,7 +1104,8 @@ pub mod mailgun_webhook {
                         prior_msg_ids: &thread.message_ids,
                         active_thread_id: Some(&thread.id),
                     };
-                    return publish_and_reply_updated(&db, incoming, &ctx).await;
+                    let _ = publish_and_reply_updated(&db, incoming, &ctx).await;
+                    return;
                 }
                 let _ = send_mailgun_threaded_email(
                     &clean_sender,
@@ -1056,8 +1117,7 @@ pub mod mailgun_webhook {
                     &reply_opts,
                 )
                 .await;
-                return (StatusCode::OK, "Override blocked by additive-only policy")
-                    .into_response();
+                return;
             }
         }
 
@@ -1226,7 +1286,7 @@ pub mod mailgun_webhook {
                         confidence = %outcome.confidence,
                         "Flagged inbound email for review and saved clarification thread"
                     );
-                    return (StatusCode::OK, "Flagged for review; notified sender").into_response();
+                    return;
                 }
 
                 let prior_ids = active_thread
@@ -1252,42 +1312,34 @@ pub mod mailgun_webhook {
                     prior_msg_ids: &prior_ids,
                     active_thread_id: active_thread.as_ref().map(|t| t.id.as_str()),
                 };
-                publish_and_reply_updated(&db, outcome.items, &ctx).await
+                let _ = publish_and_reply_updated(&db, outcome.items, &ctx).await;
             }
             Err(e) => {
-                if is_transient_ai_error(&e) {
-                    tracing::warn!(
-                        error = %e,
-                        "Transient Gemini error after retries/fallback; returning 503 for silent Mailgun retry"
-                    );
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Temporary AI service busy; retry later",
-                    )
-                        .into_response();
-                }
-
-                tracing::error!("AI parsing failed permanently: {e:?}");
                 let prior_ids = active_thread
                     .as_ref()
                     .map_or_else(Vec::new, |t| t.message_ids.clone());
                 let reply_opts = build_reply_options(&incoming_msg_id, &prior_ids, None);
+                let body = if is_transient_ai_error(&e) {
+                    tracing::warn!(
+                        error = %e,
+                        "Gemini temporarily unavailable after retries and fallback model"
+                    );
+                    format!(
+                        "Gemini was temporarily busy even after automatic retries and fallback ({e}).\nPlease forward this email again in a couple minutes, or paste it in Admin: {admin_url}/admin"
+                    )
+                } else {
+                    tracing::error!("AI parsing failed permanently: {e:?}");
+                    format!(
+                        "Could not parse the forwarded email automatically ({e}).\nPaste it directly in Admin: {admin_url}/admin"
+                    )
+                };
                 let _ = send_mailgun_threaded_email(
                     &clean_sender,
                     &format!("Re: Itinerary Needs Review: {base_subject}"),
-                    &format!(
-                        "Could not parse the forwarded email automatically ({e}).\nPaste it directly in Admin: {admin_url}/admin"
-                    ),
+                    &body,
                     &reply_opts,
                 )
                 .await;
-                // Return 200 OK after notifying the traveler so Mailgun stops
-                // retrying a permanent failure and doesn't send duplicate alerts.
-                (
-                    StatusCode::OK,
-                    format!("Permanent AI Parsing Error (sender notified): {e}"),
-                )
-                    .into_response()
             }
         }
     }
