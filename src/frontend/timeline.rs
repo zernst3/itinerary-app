@@ -245,9 +245,11 @@ pub fn Timeline() -> Element {
                                     }
                                     p { class: "muted-line",
                                         span { class: "time-pair",
-                                            span { "{next_primary}" }
                                             if let Some(yt) = next_yours {
-                                                span { class: "your-time", "{yt}" }
+                                                span { "{next_primary}" }
+                                                span { class: "your-time", "({yt})" }
+                                            } else {
+                                                span { class: "your-time", "{next_primary}" }
                                             }
                                         }
                                         " · {next.display_place()}"
@@ -309,9 +311,11 @@ pub fn Timeline() -> Element {
                                         div { class: if is_active { "card active" } else { "card" },
                                             div { class: "event-time",
                                                 span { class: "time-pair",
-                                                    span { "{time_primary}" }
                                                     if let Some(yt) = time_yours {
-                                                        span { class: "your-time", "{yt}" }
+                                                        span { "{time_primary}" }
+                                                        span { class: "your-time", "({yt})" }
+                                                    } else {
+                                                        span { class: "your-time", "{time_primary}" }
                                                     }
                                                 }
                                                 span { class: "{badge_class}", "{type_label}" }
@@ -324,9 +328,11 @@ pub fn Timeline() -> Element {
                                                 div { class: "muted-line",
                                                     "Ends: "
                                                     span { class: "time-pair",
-                                                        span { "{end_p}" }
                                                         if let Some(ey) = end_y {
-                                                            span { class: "your-time", "{ey}" }
+                                                            span { "{end_p}" }
+                                                            span { class: "your-time", "({ey})" }
+                                                        } else {
+                                                            span { class: "your-time", "{end_p}" }
                                                         }
                                                     }
                                                 }

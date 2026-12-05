@@ -25,7 +25,7 @@ pub fn App() -> Element {
         document::Stylesheet { href: "/static/styles/index.css" }
         document::Link { rel: "manifest", href: "/static/manifest.json" }
         document::Link { rel: "apple-touch-icon", href: "/static/icons/apple-touch-icon.png" }
-        document::Meta { name: "theme-color", content: "#0a1f1c" }
+        document::Meta { name: "theme-color", content: "#003135" }
         Router::<Route> {}
     }
 }
