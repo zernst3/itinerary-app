@@ -865,15 +865,24 @@
 
     // Support 1-tap `#pass=...` share link (immediately stripped from URL bar) or saved passphrase.
     let activeVapidPublicKey = '';
+    let pushSubscribed = false;
+    function updateNotifyBtn() {
+      const btn = document.getElementById('notify-btn');
+      if (!btn) return;
+      btn.textContent = pushSubscribed ? 'Unsubscribe from Notifications' : 'Get Live Notifications';
+    }
     async function initPushOptIn() {
       if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
       try {
-        await navigator.serviceWorker.register('./sw.js');
+        await navigator.serviceWorker.register('/sw.js');
         const res = await fetch('/api/push/vapid-key');
         if (!res.ok) return;
         const data = await res.json();
         if (data && data.configured && data.public_key) {
           activeVapidPublicKey = data.public_key;
+          const reg = await navigator.serviceWorker.ready;
+          pushSubscribed = !!(await reg.pushManager.getSubscription());
+          updateNotifyBtn();
           document.getElementById('notify-btn').classList.remove('hidden');
         }
       } catch (_) {}
@@ -883,16 +892,37 @@
       const statusEl = document.getElementById('notify-status');
       statusEl.classList.remove('hidden');
       try {
+        await navigator.serviceWorker.register('/sw.js');
+        const reg = await navigator.serviceWorker.ready;
+        if (pushSubscribed) {
+          const existing = await reg.pushManager.getSubscription();
+          if (existing) {
+            const endpoint = existing.endpoint;
+            await existing.unsubscribe();
+            await fetch('/api/push/unsubscribe', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ endpoint })
+            });
+          }
+          pushSubscribed = false;
+          updateNotifyBtn();
+          statusEl.textContent = 'Live update notifications disabled on this device.';
+          return;
+        }
         const perm = await Notification.requestPermission();
         if (perm !== 'granted') {
           statusEl.textContent = 'Notifications were not enabled.';
           return;
         }
-        const reg = await navigator.serviceWorker.ready;
         const b64 = activeVapidPublicKey.replace(/-/g, '+').replace(/_/g, '/');
         const pad = '='.repeat((4 - b64.length % 4) % 4);
         const raw = atob(b64 + pad);
         const keyBytes = Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
+        const stale = await reg.pushManager.getSubscription();
+        if (stale) {
+          try { await stale.unsubscribe(); } catch (_) {}
+        }
         const sub = await reg.pushManager.subscribe({
           userVisibleOnly: true,
           applicationServerKey: keyBytes
@@ -909,11 +939,15 @@
             label: 'family-viewer'
           })
         });
-        statusEl.textContent = resp.ok
-          ? 'Live update notifications enabled on this device!'
-          : 'Could not enable notifications right now.';
-      } catch (_) {
-        statusEl.textContent = 'Could not enable notifications on this browser.';
+        if (resp.ok) {
+          pushSubscribed = true;
+          updateNotifyBtn();
+          statusEl.textContent = 'Live update notifications enabled on this device!';
+        } else {
+          statusEl.textContent = 'Could not enable notifications right now (' + resp.status + ').';
+        }
+      } catch (e) {
+        statusEl.textContent = 'Could not update notifications: ' + (e && e.message ? e.message : String(e));
       }
     });
 

@@ -39,30 +39,31 @@ pub mod server {
     use std::sync::Arc;
 
     use axum::{
+        Json, Router,
         extract::{Path, State},
-        http::{header, StatusCode},
+        http::{StatusCode, header},
         response::IntoResponse,
         routing::{delete, get, post},
-        Json, Router,
     };
-    use dioxus::server::{render_handler, DioxusRouterExt, FullstackState, ServeConfig};
+    use dioxus::server::{DioxusRouterExt, FullstackState, ServeConfig, render_handler};
     use tower_http::services::ServeDir;
 
+    use crate::App;
     use crate::backend::ai_client::{parse_chat_turn, parse_text_to_events};
     use crate::backend::auth::auth_service::{is_local_dev, verify_jwt};
     use crate::backend::backup::{BackupConfig, BackupManager, BackupRunOutcome};
     use crate::backend::checkin_push::{
-        dispatch_web_pushes, evaluate_checkin_reminders, ReminderPolicy, VapidConfig,
+        ReminderPolicy, VapidConfig, dispatch_web_pushes, evaluate_checkin_reminders,
     };
     use crate::backend::config::AppConfig;
-    use crate::backend::database::server_db::{ItineraryDb, LocalJsonDb, DEFAULT_TRIP_ID};
-    use crate::backend::github_sync::{push_encrypted_snapshot_to_github, GitHubSyncConfig};
+    use crate::backend::database::server_db::{DEFAULT_TRIP_ID, ItineraryDb, LocalJsonDb};
+    use crate::backend::github_sync::{GitHubSyncConfig, push_encrypted_snapshot_to_github};
     use crate::backend::inbox::{
         archive_processed_file, list_pending_files, read_confirmation_text,
     };
     use crate::backend::merge::{
-        apply_incoming_events, apply_incoming_events_with_policy, detect_policy_conflicts,
-        IncomingEvent,
+        IncomingEvent, apply_incoming_events, apply_incoming_events_with_policy,
+        detect_policy_conflicts,
     };
     use crate::backend::publish::publish_encrypted_snapshot;
     use crate::models::{
@@ -71,7 +72,6 @@ pub mod server {
         ItineraryEvent, PendingDraftItem, PublishResponse, PushSubscribeRequest,
         PushSubscriptionRecord, PushSubscriptionRole, Trip, TripNotes,
     };
-    use crate::App;
 
     /// Enforce admin JWT unless running in local-only mode (`LOCAL_DEV=true`).
     fn authorize_admin(headers: &axum::http::HeaderMap) -> Result<String, StatusCode> {
@@ -785,6 +785,29 @@ pub mod server {
         }
     }
 
+    #[derive(serde::Deserialize)]
+    struct PushUnsubscribeRequest {
+        endpoint: String,
+    }
+
+    async fn push_unsubscribe_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        Json(req): Json<PushUnsubscribeRequest>,
+    ) -> axum::response::Response {
+        let endpoint = req.endpoint.trim();
+        if endpoint.is_empty() {
+            return (StatusCode::BAD_REQUEST, "Missing push endpoint").into_response();
+        }
+        match db.remove_push_subscription(endpoint).await {
+            Ok(()) => (StatusCode::OK, "Unsubscribed").into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to remove push subscription: {e}"),
+            )
+                .into_response(),
+        }
+    }
+
     async fn checkin_handler(
         State(db): State<Arc<dyn ItineraryDb>>,
         headers: axum::http::HeaderMap,
@@ -1208,6 +1231,7 @@ pub mod server {
             .route("/api/publish/push", post(publish_and_push_handler))
             .route("/api/push/vapid-key", get(vapid_key_handler))
             .route("/api/push/subscribe", post(push_subscribe_handler))
+            .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
             .route("/api/checkin/{id}", post(checkin_handler))
             .route("/api/cron/checkins", post(cron_checkins_handler))
             .route("/api/backup/status", get(backup_status_handler))

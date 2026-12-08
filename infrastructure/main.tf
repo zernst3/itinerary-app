@@ -242,7 +242,7 @@ resource "azurerm_container_app" "main" {
   }
 
   template {
-    min_replicas = 0 # scale to zero when idle — stays within Azure's free monthly grant
+    min_replicas = 1 # stay warm so Mailgun 10s webhooks, push notifications, and background backups never hit cold-start timeouts
     max_replicas = 1
 
     volume {
