@@ -7,7 +7,8 @@
 pub mod server_db {
     use crate::backend::config::AppConfig;
     use crate::models::{
-        EmailDraftThread, EventStatus, ItineraryEvent, PushSubscriptionRecord, Trip, WhitelistEmail,
+        EmailDraftThread, EventStatus, ItineraryEvent, PushSubscriptionRecord,
+        PushSubscriptionRole, Trip, WhitelistEmail,
     };
     use std::fs::File;
     use std::io::{Read, Write};
@@ -33,6 +34,13 @@ pub mod server_db {
         async fn get_push_subscriptions(&self) -> anyhow::Result<Vec<PushSubscriptionRecord>>;
         async fn save_push_subscription(&self, sub: PushSubscriptionRecord) -> anyhow::Result<()>;
         async fn remove_push_subscription(&self, endpoint: &str) -> anyhow::Result<()>;
+        /// Remove only the `role` registration for `endpoint`, leaving any other
+        /// role on the same device (admin vs family) subscribed.
+        async fn remove_push_subscription_role(
+            &self,
+            endpoint: &str,
+            role: PushSubscriptionRole,
+        ) -> anyhow::Result<()>;
         async fn is_whitelisted(&self, email: &str) -> anyhow::Result<Option<String>>;
         async fn add_whitelist(&self, email: &str, role: &str) -> anyhow::Result<()>;
         async fn get_notes(&self) -> anyhow::Result<String>;
@@ -273,6 +281,23 @@ pub mod server_db {
             let mut data = self.state.write().await;
             let before = data.push_subscriptions.len();
             data.push_subscriptions.retain(|s| s.endpoint != endpoint);
+            let changed = data.push_subscriptions.len() != before;
+            drop(data);
+            if changed {
+                self.save().await?;
+            }
+            Ok(())
+        }
+
+        async fn remove_push_subscription_role(
+            &self,
+            endpoint: &str,
+            role: PushSubscriptionRole,
+        ) -> anyhow::Result<()> {
+            let mut data = self.state.write().await;
+            let before = data.push_subscriptions.len();
+            data.push_subscriptions
+                .retain(|s| !(s.endpoint == endpoint && s.role == role));
             let changed = data.push_subscriptions.len() != before;
             drop(data);
             if changed {
@@ -558,6 +583,17 @@ pub mod server_db {
             assert_eq!(subs.len(), 2);
             assert!(subs.iter().any(|s| s.role == PushSubscriptionRole::Admin));
             assert!(subs.iter().any(|s| s.role == PushSubscriptionRole::Family));
+
+            // Unsubscribing Admin on this device must keep the Family registration.
+            db.remove_push_subscription_role(
+                "https://fcm.googleapis.com/fcm/send/device-123",
+                PushSubscriptionRole::Admin,
+            )
+            .await
+            .unwrap();
+            let subs = db.get_push_subscriptions().await.unwrap();
+            assert_eq!(subs.len(), 1);
+            assert_eq!(subs[0].role, PushSubscriptionRole::Family);
 
             let _ = std::fs::remove_file(&tmp);
         }

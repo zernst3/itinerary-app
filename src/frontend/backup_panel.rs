@@ -1,5 +1,6 @@
-//! Compact Google Drive / local backup status card with a 1-click
-//! **Back up now** button, composed onto the Admin Console.
+//! Compact backup status card with a 1-click **Back up now** button,
+//! composed onto the Admin Console. On Azure the server writes snapshots to
+//! `BACKUP_DIR` on the persistent `/data` file share.
 
 use dioxus::prelude::*;
 
@@ -52,9 +53,17 @@ pub fn BackupPanel() -> Element {
 
     rsx! {
         div { class: "admin-panel", style: "margin-top: 1.5rem;",
-            h2 { style: "margin-bottom: 0.4rem;", "Automatic Backups (Google Drive)" }
-            p { class: "muted-line", style: "margin-bottom: 0.75rem;",
-                "Checks local_db.json periodically while open and writes a dated snapshot only when your itinerary has changed."
+            div { class: "section-header", style: "margin-bottom: 0.4rem;",
+                h2 { "Automatic Backups" }
+                button {
+                    class: "btn btn-secondary btn-sm",
+                    disabled: *backing_up.read(),
+                    onclick: on_backup_now,
+                    if *backing_up.read() { "Backing up..." } else { "Back up now" }
+                }
+            }
+            p { class: "muted-line", style: "margin-bottom: 0.6rem;",
+                "The server saves a dated copy of the itinerary database whenever it changes, so a bad edit can be rolled back."
             }
 
             if let Some(snap) = status_data.read().clone() {
@@ -67,7 +76,9 @@ pub fn BackupPanel() -> Element {
                         format!("Auto-backup every {}s when changed", snap.interval_secs)
                     };
                     let latest = match (&snap.last_filename, snap.last_size_bytes) {
-                        (Some(name), Some(sz)) => format!("{name} ({})", format_bytes(sz)),
+                        (Some(name), Some(sz)) => {
+                            format!("{name} ({}) — {}", format_bytes(sz), snap.last_outcome)
+                        }
                         _ => "No backups saved yet".to_owned(),
                     };
                     rsx! {
@@ -81,34 +92,15 @@ pub fn BackupPanel() -> Element {
                         }
                         div { class: "muted-line", style: "margin-bottom: 0.75rem;",
                             strong { "Latest: " }
-                            "{latest} — {snap.last_outcome}"
+                            "{latest}"
                         }
                         if let Some(err) = &snap.last_error {
                             div { class: "alert-box alert-error", "Last auto-backup error: {err}" }
-                        }
-                        div { class: "action-bar", style: "margin-bottom: 0.75rem;",
-                            button {
-                                class: "btn btn-secondary",
-                                disabled: *backing_up.read(),
-                                onclick: on_backup_now,
-                                if *backing_up.read() { "Backing up..." } else { "Back up now" }
-                            }
                         }
                         if let Some(res) = banner.read().clone() {
                             match res {
                                 Ok(msg) => rsx! { div { class: "alert-box alert-ok", "{msg}" } },
                                 Err(msg) => rsx! { div { class: "alert-box alert-error", "{msg}" } },
-                            }
-                        }
-                        if !snap.recent_files.is_empty() {
-                            div { class: "muted-line", style: "margin-top: 0.5rem;",
-                                strong { "Recent snapshots: " }
-                                for (i, f) in snap.recent_files.iter().take(5).enumerate() {
-                                    span { key: "{f.filename}", class: "mono",
-                                        if i > 0 { " · " }
-                                        "{f.filename} ({format_bytes(f.size_bytes)})"
-                                    }
-                                }
                             }
                         }
                     }

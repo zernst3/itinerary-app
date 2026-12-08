@@ -5,7 +5,6 @@ use crate::frontend::api;
 use crate::frontend::login::get_token;
 use crate::models::{
     CheckInAction, CheckInRequest, CheckInResponse, CheckInStatus, EventStatus, ItineraryEvent,
-    VapidKeyResponse,
 };
 
 fn parse_eta_input(raw: &str) -> Option<DateTime<Utc>> {
@@ -62,34 +61,6 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
     let mut send_to_ai = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut local_err = use_signal(|| Option::<String>::None);
-    let mut push_msg = use_signal(|| Option::<(bool, String)>::None);
-    let mut push_subscribed = use_signal(|| false);
-    let mut vapid_info = use_signal(|| Option::<VapidKeyResponse>::None);
-
-    let _load_vapid = use_resource(move || async move {
-        if let Ok(v) = api::get_json::<VapidKeyResponse>("/api/push/vapid-key").await {
-            vapid_info.set(Some(v));
-        }
-        if let Ok(val) = dioxus::document::eval(
-            r#"return await (async () => {
-                try {
-                    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return false;
-                    const reg = (await navigator.serviceWorker.getRegistration('/sw.js'))
-                        || (await navigator.serviceWorker.getRegistration());
-                    if (!reg) return false;
-                    return !!(await reg.pushManager.getSubscription());
-                } catch (_) {
-                    return false;
-                }
-            })();"#,
-        )
-        .await
-        {
-            if val.as_bool() == Some(true) {
-                push_subscribed.set(true);
-            }
-        }
-    });
 
     let scheduled: Vec<ItineraryEvent> = events
         .iter()
@@ -180,134 +151,6 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
         busy.set(false);
     };
 
-    let on_enable_push = move |_| async move {
-        push_msg.set(None);
-        if *push_subscribed.read() {
-            let unsub_js = r#"return await (async () => {
-                try {
-                    const reg = (await navigator.serviceWorker.getRegistration('/sw.js'))
-                        || (await navigator.serviceWorker.getRegistration());
-                    const sub = reg ? await reg.pushManager.getSubscription() : null;
-                    if (sub) {
-                        const endpoint = sub.endpoint;
-                        await sub.unsubscribe();
-                        await fetch('/api/push/unsubscribe', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ endpoint })
-                        });
-                    }
-                    return 'UNSUB:Push reminders disabled on this device.';
-                } catch (e) {
-                    return 'ERR:Could not unsubscribe: ' + (e && e.message ? e.message : String(e));
-                }
-            })();"#;
-            match dioxus::document::eval(unsub_js).await {
-                Ok(val) => {
-                    let s = val.as_str().unwrap_or("UNSUB:Push reminders disabled.");
-                    if let Some(msg) = s.strip_prefix("UNSUB:") {
-                        push_subscribed.set(false);
-                        push_msg.set(Some((false, msg.to_owned())));
-                    } else {
-                        push_msg.set(Some((true, s.trim_start_matches("ERR:").to_owned())));
-                    }
-                }
-                Err(_) => push_msg.set(Some((
-                    true,
-                    "Could not unsubscribe from push notifications.".to_owned(),
-                ))),
-            }
-            return;
-        }
-
-        let Some(v) = vapid_info.read().clone() else {
-            push_msg.set(Some((false, "Checking push configuration...".to_owned())));
-            return;
-        };
-        if !v.configured || v.public_key.is_empty() {
-            push_msg.set(Some((
-                true,
-                "Set VAPID_PUBLIC_KEY & VAPID_PRIVATE_KEY in .env (or Azure secrets) to enable phone push reminders.".to_owned(),
-            )));
-            return;
-        }
-        let pub_key = v.public_key;
-        let tok = get_token().unwrap_or_default();
-        let js = format!(
-            r#"return await (async () => {{
-                const reportErr = async (msg) => {{
-                    try {{
-                        await fetch('/api/push/log-error', {{
-                            method: 'POST',
-                            headers: {{ 'Content-Type': 'application/json' }},
-                            body: JSON.stringify({{ role: 'admin', error: msg, user_agent: navigator.userAgent }})
-                        }});
-                    }} catch (_) {{}}
-                    return 'ERR:' + msg;
-                }};
-                try {{
-                    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {{
-                        return await reportErr('Web Push requires Safari installed to Home Screen (Share -> Add to Home Screen) on iOS, or a push-capable browser.');
-                    }}
-                    const perm = await Notification.requestPermission();
-                    if (perm !== 'granted') return await reportErr('Notification permission denied.');
-                    await navigator.serviceWorker.register('/sw.js');
-                    const reg = await navigator.serviceWorker.ready;
-                    const b64 = '{pub_key}'.replace(/-/g, '+').replace(/_/g, '/');
-                    const pad = '='.repeat((4 - b64.length % 4) % 4);
-                    const raw = atob(b64 + pad);
-                    const keyBytes = Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
-                    let sub = await reg.pushManager.getSubscription();
-                    if (sub) {{
-                        try {{
-                            await sub.unsubscribe();
-                        }} catch (_) {{}}
-                    }}
-                    sub = await reg.pushManager.subscribe({{
-                        userVisibleOnly: true,
-                        applicationServerKey: keyBytes
-                    }});
-                    const j = sub.toJSON();
-                    const headers = {{ 'Content-Type': 'application/json' }};
-                    const token = '{tok}';
-                    if (token) headers['Authorization'] = 'Bearer ' + token;
-                    const resp = await fetch('/api/push/subscribe', {{
-                        method: 'POST',
-                        headers,
-                        body: JSON.stringify({{
-                            role: 'admin',
-                            endpoint: sub.endpoint,
-                            p256dh: (j.keys && j.keys.p256dh) || '',
-                            auth: (j.keys && j.keys.auth) || '',
-                            label: navigator.userAgent.slice(0, 60)
-                        }})
-                    }});
-                    if (!resp.ok) return await reportErr('Failed to save push subscription (' + resp.status + ').');
-                    return 'OK:Push reminders enabled on this device!';
-                }} catch (e) {{
-                    return await reportErr(e && e.message ? e.message : String(e));
-                }}
-            }})();"#
-        );
-        match dioxus::document::eval(&js).await {
-            Ok(val) => {
-                let s = val
-                    .as_str()
-                    .unwrap_or("ERR:Could not register push subscription.");
-                if let Some(msg) = s.strip_prefix("OK:") {
-                    push_subscribed.set(true);
-                    push_msg.set(Some((false, msg.to_owned())));
-                } else {
-                    push_msg.set(Some((true, s.trim_start_matches("ERR:").to_owned())));
-                }
-            }
-            Err(_) => push_msg.set(Some((
-                true,
-                "Could not register push subscription.".to_owned(),
-            ))),
-        }
-    };
-
     let active_drawer = *open_action.read();
     let status_badge = match ev.check_in_status {
         CheckInStatus::Pending => "Awaiting Check-In",
@@ -326,11 +169,6 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                 }
                 div { class: "action-bar", style: "margin-bottom: 0;",
                     span { class: "status-badge accommodation", "{status_badge}" }
-                    button {
-                        class: "btn btn-secondary btn-sm",
-                        onclick: on_enable_push,
-                        if *push_subscribed.read() { "Unsubscribe from Push" } else { "Enable Push Reminders" }
-                    }
                 }
             }
 
@@ -355,13 +193,6 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
             }
             if let Some(err) = local_err.read().clone() {
                 div { class: "alert-box alert-error", style: "margin-bottom: 0.65rem;", "{err}" }
-            }
-            if let Some((is_err, pm)) = push_msg.read().clone() {
-                div {
-                    class: if is_err { "alert-box alert-error" } else { "alert-box alert-ok" },
-                    style: "margin-bottom: 0.65rem;",
-                    "{pm}"
-                }
             }
 
             div { class: "checkin-btn-grid",

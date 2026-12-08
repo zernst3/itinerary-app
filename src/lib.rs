@@ -9,6 +9,21 @@ pub mod backend;
 use dioxus::prelude::*;
 use routes::Route;
 
+/// FNV-1a hash of the stylesheet, computed at compile time. Appended to the
+/// stylesheet URL so every CSS change gets a new URL and phones never keep
+/// rendering with a stale cached copy.
+const STYLESHEET_VERSION: u64 = {
+    let bytes = include_str!("../assets/styles/index.css").as_bytes();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    hash
+};
+
 /// Root App component rendering the Dioxus Router + PWA metadata.
 #[component]
 pub fn App() -> Element {
@@ -22,7 +37,7 @@ pub fn App() -> Element {
     });
 
     rsx! {
-        document::Stylesheet { href: "/static/styles/index.css" }
+        document::Stylesheet { href: "/static/styles/index.css?v={STYLESHEET_VERSION:x}" }
         document::Link { rel: "manifest", href: "/static/manifest.json" }
         document::Link { rel: "apple-touch-icon", href: "/static/icons/apple-touch-icon.png" }
         document::Meta { name: "theme-color", content: "#003135" }
@@ -112,6 +127,48 @@ pub mod server {
         Ok(session.email)
     }
 
+    /// Re-encrypt and publish the family viewer snapshot after an admin change,
+    /// so `/itinerary.enc.json` never lags the database. No-op (returns
+    /// `(false, None)`) when `ITINERARY_VIEWER_PASSPHRASE` is unset or too short.
+    async fn republish_snapshot(db: &Arc<dyn ItineraryDb>) -> (bool, Option<String>) {
+        let Ok(passphrase) = std::env::var("ITINERARY_VIEWER_PASSPHRASE") else {
+            return (false, None);
+        };
+        if passphrase.trim().len() < 6 {
+            return (false, None);
+        }
+        let events_now = db.get_events().await.unwrap_or_default();
+        let trips_now = db.get_trips().await.unwrap_or_default();
+        let notes_now = db.get_notes().await.unwrap_or_default();
+        let traveler_name =
+            std::env::var("ITINERARY_TRAVELER_NAME").unwrap_or_else(|_| "Zach".to_owned());
+        let output_path = PathBuf::from(
+            std::env::var("ITINERARY_PUBLISH_PATH")
+                .unwrap_or_else(|_| "docs/itinerary.enc.json".to_owned()),
+        );
+        if let Err(e) = publish_encrypted_snapshot(
+            &events_now,
+            &trips_now,
+            &notes_now,
+            &output_path,
+            passphrase.trim(),
+            &traveler_name,
+            None,
+            None,
+        ) {
+            tracing::error!("Auto-publish of family snapshot failed: {e:?}");
+            return (false, None);
+        }
+        let push_message = match GitHubSyncConfig::from_env() {
+            Some(gh_cfg) => match push_encrypted_snapshot_to_github(&gh_cfg, &output_path).await {
+                Ok(m) => Some(m),
+                Err(e) => Some(format!("GitHub sync failed: {e}")),
+            },
+            None => None,
+        };
+        (true, push_message)
+    }
+
     async fn auth_mode_handler() -> impl IntoResponse {
         Json(serde_json::json!({ "local_dev": is_local_dev() }))
     }
@@ -141,7 +198,10 @@ pub mod server {
             return status.into_response();
         }
         match db.save_notes(payload.notes.clone()).await {
-            Ok(()) => (StatusCode::OK, Json(payload)).into_response(),
+            Ok(()) => {
+                republish_snapshot(&db).await;
+                (StatusCode::OK, Json(payload)).into_response()
+            }
             Err(e) => {
                 tracing::error!("Failed to save notes: {e:?}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
@@ -180,7 +240,10 @@ pub mod server {
             event.source = "manual".to_owned();
         }
         match db.save_event(event.clone()).await {
-            Ok(()) => (StatusCode::OK, Json(event)).into_response(),
+            Ok(()) => {
+                republish_snapshot(&db).await;
+                (StatusCode::OK, Json(event)).into_response()
+            }
             Err(e) => {
                 tracing::error!("Failed to save event: {e:?}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
@@ -220,7 +283,10 @@ pub mod server {
             trip.id = format!("trip-{}", uuid::Uuid::new_v4());
         }
         match db.save_trip(trip.clone()).await {
-            Ok(()) => (StatusCode::OK, Json(trip)).into_response(),
+            Ok(()) => {
+                republish_snapshot(&db).await;
+                (StatusCode::OK, Json(trip)).into_response()
+            }
             Err(e) => {
                 tracing::error!("Failed to save trip: {e:?}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
@@ -238,7 +304,10 @@ pub mod server {
             return status.into_response();
         }
         match db.set_event_status(&id, req.status, req.status_note).await {
-            Ok(Some(ev)) => (StatusCode::OK, Json(ev)).into_response(),
+            Ok(Some(ev)) => {
+                republish_snapshot(&db).await;
+                (StatusCode::OK, Json(ev)).into_response()
+            }
             Ok(None) => (StatusCode::NOT_FOUND, "Event not found").into_response(),
             Err(e) => {
                 tracing::error!("Failed to update event status: {e:?}");
@@ -257,7 +326,10 @@ pub mod server {
         }
 
         match db.delete_event(&id).await {
-            Ok(()) => StatusCode::OK.into_response(),
+            Ok(()) => {
+                republish_snapshot(&db).await;
+                StatusCode::OK.into_response()
+            }
             Err(e) => {
                 tracing::error!("Failed to delete event: {e:?}");
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -470,6 +542,9 @@ pub mod server {
                 tracing::error!("Failed to save event via chat: {e:?}");
                 saved_ok = false;
             }
+        }
+        if !report.saved_events.is_empty() {
+            republish_snapshot(&db).await;
         }
 
         let mut reply = if !saved_ok {
@@ -788,6 +863,54 @@ pub mod server {
     #[derive(serde::Deserialize)]
     struct PushUnsubscribeRequest {
         endpoint: String,
+        /// When set, only that role's registration is removed so a device can
+        /// keep family notifications while turning off admin reminders (or vice
+        /// versa). Omitted by older clients, which remove every role.
+        #[serde(default)]
+        role: Option<PushSubscriptionRole>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct PushStatusRequest {
+        endpoint: String,
+    }
+
+    #[derive(serde::Serialize)]
+    struct PushStatusResponse {
+        admin: bool,
+        family: bool,
+    }
+
+    /// Which roles this device's push endpoint is registered for. The browser
+    /// holds a single push subscription per origin, shared by the admin console
+    /// and the family viewer, so each page asks the server instead of treating
+    /// "the browser has a subscription" as "this role is subscribed".
+    async fn push_status_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        Json(req): Json<PushStatusRequest>,
+    ) -> axum::response::Response {
+        let endpoint = req.endpoint.trim();
+        if endpoint.is_empty() {
+            return (StatusCode::BAD_REQUEST, "Missing push endpoint").into_response();
+        }
+        match db.get_push_subscriptions().await {
+            Ok(subs) => {
+                let has = |role: PushSubscriptionRole| {
+                    subs.iter()
+                        .any(|s| s.endpoint == endpoint && s.role == role)
+                };
+                Json(PushStatusResponse {
+                    admin: has(PushSubscriptionRole::Admin),
+                    family: has(PushSubscriptionRole::Family),
+                })
+                .into_response()
+            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to read push subscriptions: {e}"),
+            )
+                .into_response(),
+        }
     }
 
     #[derive(serde::Deserialize)]
@@ -819,7 +942,11 @@ pub mod server {
         if endpoint.is_empty() {
             return (StatusCode::BAD_REQUEST, "Missing push endpoint").into_response();
         }
-        match db.remove_push_subscription(endpoint).await {
+        let result = match req.role {
+            Some(role) => db.remove_push_subscription_role(endpoint, role).await,
+            None => db.remove_push_subscription(endpoint).await,
+        };
+        match result {
             Ok(()) => (StatusCode::OK, "Unsubscribed").into_response(),
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -951,42 +1078,8 @@ pub mod server {
             }
         }
 
-        // Auto-republish encrypted snapshot when passphrase is set (and sync via GitHub API if configured).
-        let mut published = false;
-        let mut push_message = None;
-        if let Ok(passphrase) = std::env::var("ITINERARY_VIEWER_PASSPHRASE") {
-            if passphrase.trim().len() >= 6 {
-                let events_now = db.get_events().await.unwrap_or_default();
-                let trips_now = db.get_trips().await.unwrap_or_default();
-                let notes_now = db.get_notes().await.unwrap_or_default();
-                let traveler_name =
-                    std::env::var("ITINERARY_TRAVELER_NAME").unwrap_or_else(|_| "Zach".to_owned());
-                let output_path = PathBuf::from(
-                    std::env::var("ITINERARY_PUBLISH_PATH")
-                        .unwrap_or_else(|_| "docs/itinerary.enc.json".to_owned()),
-                );
-                if publish_encrypted_snapshot(
-                    &events_now,
-                    &trips_now,
-                    &notes_now,
-                    &output_path,
-                    passphrase.trim(),
-                    &traveler_name,
-                    None,
-                    None,
-                )
-                .is_ok()
-                {
-                    published = true;
-                    if let Some(gh_cfg) = GitHubSyncConfig::from_env() {
-                        match push_encrypted_snapshot_to_github(&gh_cfg, &output_path).await {
-                            Ok(m) => push_message = Some(m),
-                            Err(e) => push_message = Some(format!("GitHub sync failed: {e}")),
-                        }
-                    }
-                }
-            }
-        }
+        // Auto-republish encrypted snapshot (and sync via GitHub API if configured).
+        let (published, push_message) = republish_snapshot(&db).await;
 
         // Notify subscribed family devices via Web Push.
         let family_subs: Vec<PushSubscriptionRecord> = db
@@ -1253,6 +1346,7 @@ pub mod server {
             .route("/api/push/vapid-key", get(vapid_key_handler))
             .route("/api/push/subscribe", post(push_subscribe_handler))
             .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
+            .route("/api/push/status", post(push_status_handler))
             .route("/api/push/log-error", post(push_log_error_handler))
             .route("/api/client-error", post(push_log_error_handler))
             .route("/api/checkin/{id}", post(checkin_handler))
@@ -1286,7 +1380,16 @@ pub mod server {
         let api_router = build_api_router_with_backup(db, backup);
 
         let router: Router<FullstackState> = Router::new()
-            .nest_service("/static", ServeDir::new("assets"))
+            // `no-cache` makes browsers revalidate (cheap 304s) instead of
+            // heuristically reusing a stale stylesheet/manifest after a deploy.
+            .nest_service(
+                "/static",
+                tower_http::set_header::SetResponseHeader::overriding(
+                    ServeDir::new("assets"),
+                    header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-cache"),
+                ),
+            )
             .nest_service("/icons", ServeDir::new("docs/icons"))
             .nest_service("/preview", ServeDir::new("docs"))
             .serve_static_assets()

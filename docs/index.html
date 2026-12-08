@@ -888,6 +888,24 @@
       if (!btn) return;
       btn.textContent = pushSubscribed ? 'Unsubscribe from Notifications' : 'Get Live Notifications';
     }
+    // The browser holds ONE push subscription per origin, shared with the admin
+    // console. Family vs admin notifications are separate server-side roles on
+    // that endpoint, so ask the server which roles it is registered for.
+    async function familyRoleActive(sub) {
+      if (!sub) return false;
+      try {
+        const r = await fetch('/api/push/status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint: sub.endpoint })
+        });
+        if (!r.ok) return false;
+        const j = await r.json();
+        return !!(j && j.family);
+      } catch (_) {
+        return false;
+      }
+    }
     async function initPushOptIn() {
       if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
       try {
@@ -898,7 +916,7 @@
         if (data && data.configured && data.public_key) {
           activeVapidPublicKey = data.public_key;
           const reg = await navigator.serviceWorker.ready;
-          pushSubscribed = !!(await reg.pushManager.getSubscription());
+          pushSubscribed = await familyRoleActive(await reg.pushManager.getSubscription());
           updateNotifyBtn();
           document.getElementById('notify-btn').classList.remove('hidden');
         }
@@ -915,15 +933,26 @@
           const existing = await reg.pushManager.getSubscription();
           if (existing) {
             const endpoint = existing.endpoint;
-            await existing.unsubscribe();
-            await fetch('/api/push/unsubscribe', {
+            const r = await fetch('/api/push/unsubscribe', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ endpoint })
+              body: JSON.stringify({ endpoint, role: 'family' })
             });
+            if (!r.ok) throw new Error('unsubscribe failed (' + r.status + ')');
+            // Drop the browser subscription only if admin reminders don't use it either.
+            try {
+              const st = await fetch('/api/push/status', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ endpoint })
+              });
+              const j = st.ok ? await st.json() : null;
+              if (j && !j.admin && !j.family) await existing.unsubscribe();
+            } catch (_) {}
           }
           pushSubscribed = false;
           updateNotifyBtn();
+          statusEl.style.color = '';
           statusEl.textContent = 'Live update notifications disabled on this device.';
           return;
         }
@@ -936,14 +965,24 @@
         const pad = '='.repeat((4 - b64.length % 4) % 4);
         const raw = atob(b64 + pad);
         const keyBytes = Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
-        const stale = await reg.pushManager.getSubscription();
-        if (stale) {
-          try { await stale.unsubscribe(); } catch (_) {}
+        // Reuse the shared subscription (re-creating it would change the endpoint
+        // and silently break admin reminders) unless it uses another VAPID key.
+        let sub = await reg.pushManager.getSubscription();
+        if (sub) {
+          const cur = sub.options && sub.options.applicationServerKey
+            ? new Uint8Array(sub.options.applicationServerKey) : null;
+          const same = cur && cur.length === keyBytes.length && cur.every((b, i) => b === keyBytes[i]);
+          if (!same) {
+            try { await sub.unsubscribe(); } catch (_) {}
+            sub = null;
+          }
         }
-        const sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: keyBytes
-        });
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: keyBytes
+          });
+        }
         const j = sub.toJSON();
         const resp = await fetch('/api/push/subscribe', {
           method: 'POST',

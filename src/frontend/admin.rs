@@ -8,6 +8,7 @@ use crate::frontend::api;
 use crate::frontend::backup_panel::BackupPanel;
 use crate::frontend::checkin_panel::CheckInPanel;
 use crate::frontend::login::{clear_auth, get_token};
+use crate::frontend::push_settings::AdminPushSettings;
 use crate::frontend::trip_bar::TripBar;
 use crate::models::{
     ChatMessage, ChatRequest, ChatResponse, CheckInStatus, EventStatus, EventStatusUpdateRequest,
@@ -529,7 +530,7 @@ pub fn Admin() -> Element {
 
             h1 { "Itinerary Admin Console" }
             p { class: "muted-line", style: "margin-bottom: 1rem;",
-                "Parse emails with Gemini, drop files into ./inbox/, add manual stays (friends' apartments, dinners), and publish an encrypted snapshot to GitHub Pages."
+                "Forward booking emails or paste them below for Gemini to parse, add manual stays and plans, and check in while traveling. Changes publish to the family viewer automatically."
             }
 
             TripBar {
@@ -981,7 +982,8 @@ pub fn Admin() -> Element {
                 }
             }
 
-            // Section 3: Change-Detected Automatic Backups (Google Drive)
+            // Section 3: Device & data settings
+            AdminPushSettings {}
             BackupPanel {}
         }
     }
