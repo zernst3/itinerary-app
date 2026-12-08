@@ -4,8 +4,30 @@
 //! URLs, zero reqwest-wasm quirks). On native SSR, returns cleanly without
 //! making network calls during initial server render.
 
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+/// Fire-and-forget client error log to `/api/client-error` so every frontend
+/// failure is visible in Azure Container Apps console logs.
+#[cfg(target_arch = "wasm32")]
+pub async fn report_client_error(source: &str, error: &str) {
+    if source.contains("/api/client-error") || source.contains("/api/push/log-error") {
+        return;
+    }
+    #[derive(Serialize)]
+    struct ClientErrorPayload<'a> {
+        source: &'a str,
+        error: &'a str,
+    }
+    if let Ok(req) = gloo_net::http::Request::post("/api/client-error")
+        .json(&ClientErrorPayload { source, error })
+    {
+        let _ = req.send().await;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn report_client_error(_source: &str, _error: &str) {}
 
 #[cfg(target_arch = "wasm32")]
 pub async fn get_json<T: DeserializeOwned>(path: &str) -> Result<T, String> {
@@ -26,17 +48,28 @@ pub async fn get_json_authed<T: DeserializeOwned>(
     if let Some(tok) = token.filter(|t| !t.is_empty()) {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Connection error: {e}"))?;
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("Connection error: {e}");
+            report_client_error(path, &msg).await;
+            return Err(msg);
+        }
+    };
     if !resp.ok() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {body}", resp.status()));
+        let msg = format!("HTTP {}: {body}", resp.status());
+        report_client_error(path, &msg).await;
+        return Err(msg);
     }
-    resp.json::<T>()
-        .await
-        .map_err(|e| format!("Response parse error: {e}"))
+    match resp.json::<T>().await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let msg = format!("Response parse error: {e}");
+            report_client_error(path, &msg).await;
+            Err(msg)
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -57,19 +90,36 @@ pub async fn post_json<B: Serialize, T: DeserializeOwned>(
     if let Some(tok) = token.filter(|t| !t.is_empty()) {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
-    let resp = req
-        .json(body)
-        .map_err(|e| format!("Encode error: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("Connection error: {e}"))?;
+    let built = match req.json(body) {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = format!("Encode error: {e}");
+            report_client_error(path, &msg).await;
+            return Err(msg);
+        }
+    };
+    let resp = match built.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("Connection error: {e}");
+            report_client_error(path, &msg).await;
+            return Err(msg);
+        }
+    };
     if !resp.ok() {
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {err_body}", resp.status()));
+        let msg = format!("HTTP {}: {err_body}", resp.status());
+        report_client_error(path, &msg).await;
+        return Err(msg);
     }
-    resp.json::<T>()
-        .await
-        .map_err(|e| format!("Response parse error: {e}"))
+    match resp.json::<T>().await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let msg = format!("Response parse error: {e}");
+            report_client_error(path, &msg).await;
+            Err(msg)
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -87,17 +137,28 @@ pub async fn post_empty<T: DeserializeOwned>(path: &str, token: Option<&str>) ->
     if let Some(tok) = token.filter(|t| !t.is_empty()) {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Connection error: {e}"))?;
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("Connection error: {e}");
+            report_client_error(path, &msg).await;
+            return Err(msg);
+        }
+    };
     if !resp.ok() {
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {err_body}", resp.status()));
+        let msg = format!("HTTP {}: {err_body}", resp.status());
+        report_client_error(path, &msg).await;
+        return Err(msg);
     }
-    resp.json::<T>()
-        .await
-        .map_err(|e| format!("Response parse error: {e}"))
+    match resp.json::<T>().await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let msg = format!("Response parse error: {e}");
+            report_client_error(path, &msg).await;
+            Err(msg)
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -114,13 +175,19 @@ pub async fn delete_req(path: &str, token: Option<&str>) -> Result<(), String> {
     if let Some(tok) = token.filter(|t| !t.is_empty()) {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Connection error: {e}"))?;
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("Connection error: {e}");
+            report_client_error(path, &msg).await;
+            return Err(msg);
+        }
+    };
     if !resp.ok() {
         let err_body = resp.text().await.unwrap_or_default();
-        return Err(format!("HTTP {}: {err_body}", resp.status()));
+        let msg = format!("HTTP {}: {err_body}", resp.status());
+        report_client_error(path, &msg).await;
+        return Err(msg);
     }
     Ok(())
 }

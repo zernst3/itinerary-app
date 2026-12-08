@@ -863,6 +863,23 @@
       if (next) setSimulatedTime(Date.parse(next.start_time) + 60000);
     });
 
+    function reportClientError(source, msg) {
+      try {
+        fetch('/api/client-error', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source, error: String(msg), user_agent: navigator.userAgent })
+        }).catch(() => {});
+      } catch (_) {}
+    }
+    window.addEventListener('error', (ev) => {
+      reportClientError('viewer:window.error', ev && ev.message ? ev.message : 'Uncaught error');
+    });
+    window.addEventListener('unhandledrejection', (ev) => {
+      const r = ev && ev.reason;
+      reportClientError('viewer:unhandledrejection', r && r.message ? r.message : String(r));
+    });
+
     // Support 1-tap `#pass=...` share link (immediately stripped from URL bar) or saved passphrase.
     let activeVapidPublicKey = '';
     let pushSubscribed = false;

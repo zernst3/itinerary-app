@@ -529,9 +529,9 @@ h2 {
 }
 
 .alert-error {
-  background: rgba(150, 71, 52, 0.48);
-  border: 1px solid var(--accent-coral-bright);
-  color: #fff5f0;
+  background: rgba(185, 28, 28, 0.48);
+  border: 1px solid #f87171;
+  color: #fee2e2;
 }
 
 .alert-ok {
