@@ -84,9 +84,10 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
             })();"#,
         )
         .await
-            && val.as_bool() == Some(true)
         {
-            push_subscribed.set(true);
+            if val.as_bool() == Some(true) {
+                push_subscribed.set(true);
+            }
         }
     });
 
