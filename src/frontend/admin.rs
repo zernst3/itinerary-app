@@ -1,5 +1,5 @@
 use chorale_core::{CellValue, ColumnDef, ColumnId, RowId, TableState};
-use chorale_dioxus::{use_table, Table, UseTableHandle};
+use chorale_dioxus::{Table, UseTableHandle, use_table};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use dioxus::prelude::*;
 use serde::Deserialize;
@@ -11,8 +11,7 @@ use crate::frontend::login::{clear_auth, get_token};
 use crate::frontend::trip_bar::TripBar;
 use crate::models::{
     ChatMessage, ChatRequest, ChatResponse, CheckInStatus, EventStatus, EventStatusUpdateRequest,
-    EventType, InboxScanResponse, ItineraryEvent, PendingDraftItem, PublishResponse, Trip,
-    TripNotes,
+    EventType, ItineraryEvent, PendingDraftItem, Trip, TripNotes,
 };
 use crate::routes::Route;
 
@@ -166,8 +165,6 @@ pub fn Admin() -> Element {
     let mut pending_drafts = use_signal(Vec::<PendingDraftItem>::new);
     let mut pending_confidence = use_signal(String::new);
     let mut pending_questions = use_signal(Vec::<String>::new);
-    let mut scanning_inbox = use_signal(|| false);
-    let mut publishing = use_signal(|| false);
     let mut error_msg = use_signal(|| Option::<String>::None);
     let mut status_msg = use_signal(|| Option::<String>::None);
     let mut trip_notes = use_signal(String::new);
@@ -349,85 +346,6 @@ pub fn Admin() -> Element {
         sending_chat.set(false);
     };
 
-    let on_scan_inbox = move |_| async move {
-        scanning_inbox.set(true);
-        error_msg.set(None);
-        status_msg.set(None);
-        let tok = get_token();
-        match api::post_empty::<InboxScanResponse>("/api/inbox/scan", tok.as_deref()).await {
-            Ok(res) => {
-                let mut msg = format!(
-                    "Inbox scan complete: {} file(s) processed ({} added, {} updated).",
-                    res.files_processed, res.added, res.updated
-                );
-                if !res.flagged_critical.is_empty() {
-                    msg.push_str(&format!(
-                        " Needs attention: {}.",
-                        res.flagged_critical.join("; ")
-                    ));
-                }
-                if !res.errors.is_empty() {
-                    error_msg.set(Some(res.errors.join(" | ")));
-                }
-                status_msg.set(Some(msg));
-                fetch_admin_events().await;
-            }
-            Err(e) => error_msg.set(Some(e)),
-        }
-        scanning_inbox.set(false);
-    };
-
-    let on_publish_local = move |_| async move {
-        publishing.set(true);
-        error_msg.set(None);
-        status_msg.set(None);
-        let tok = get_token();
-        match api::post_empty::<PublishResponse>("/api/publish", tok.as_deref()).await {
-            Ok(res) => {
-                let mut msg = format!(
-                    "Encrypted {} event(s) to {} (skipped {} undated draft(s)). Opening preview...",
-                    res.event_count, res.output_path, res.undated_skipped_count
-                );
-                if let Some(bk) = res.backup_path {
-                    msg.push_str(&format!(" Backup saved to {bk}."));
-                }
-                status_msg.set(Some(msg));
-                let _ =
-                    dioxus::document::eval("window.open('/', '_blank', 'noopener,noreferrer');");
-            }
-            Err(e) => error_msg.set(Some(e)),
-        }
-        publishing.set(false);
-    };
-
-    let on_publish_push = move |_| async move {
-        publishing.set(true);
-        error_msg.set(None);
-        status_msg.set(None);
-        let tok = get_token();
-        match api::post_empty::<PublishResponse>("/api/publish/push", tok.as_deref()).await {
-            Ok(res) => {
-                let mut msg = format!(
-                    "Encrypted {} event(s) to {} (skipped {} undated draft(s)).",
-                    res.event_count, res.output_path, res.undated_skipped_count
-                );
-                if let Some(push_msg) = res.push_message {
-                    msg.push_str(&format!(" {push_msg}"));
-                }
-                if let Some(bk) = res.backup_path {
-                    msg.push_str(&format!(" Backup saved to {bk}."));
-                }
-                if res.pushed {
-                    status_msg.set(Some(msg));
-                } else {
-                    error_msg.set(Some(msg));
-                }
-            }
-            Err(e) => error_msg.set(Some(e)),
-        }
-        publishing.set(false);
-    };
-
     let on_save_manual = move |_| async move {
         let title = form_title.read().trim().to_owned();
         if title.is_empty() {
@@ -524,10 +442,7 @@ pub fn Admin() -> Element {
         };
         let tok = get_token();
         match api::post_json::<_, TripNotes>("/api/notes", tok.as_deref(), &payload).await {
-            Ok(_) => status_msg.set(Some(
-                "Custom trip notes saved. Click Publish to include them on the live page."
-                    .to_owned(),
-            )),
+            Ok(_) => status_msg.set(Some("Custom trip notes saved and live.".to_owned())),
             Err(e) => error_msg.set(Some(e)),
         }
         saving_notes.set(false);
@@ -642,32 +557,6 @@ pub fn Admin() -> Element {
                     class: "btn",
                     onclick: move |_| reset_form(),
                     "+ Add Manual Event"
-                }
-                button {
-                    class: "btn btn-secondary",
-                    disabled: *scanning_inbox.read(),
-                    onclick: on_scan_inbox,
-                    if *scanning_inbox.read() { "Scanning ./inbox/..." } else { "Scan ./inbox/ Folder" }
-                }
-                button {
-                    class: "btn btn-secondary",
-                    disabled: *publishing.read(),
-                    onclick: on_publish_local,
-                    if *publishing.read() { "Encrypting..." } else { "Publish & Open Live Page ↗" }
-                }
-                a {
-                    href: "/",
-                    target: "_blank",
-                    rel: "noopener noreferrer",
-                    class: "btn btn-secondary",
-                    style: "text-decoration: none;",
-                    "Open Family Page ↗"
-                }
-                button {
-                    class: "btn",
-                    disabled: *publishing.read(),
-                    onclick: on_publish_push,
-                    if *publishing.read() { "Publishing..." } else { "Publish & Push to GitHub" }
                 }
             }
 

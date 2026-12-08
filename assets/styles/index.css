@@ -589,17 +589,24 @@ h2 {
   width: 100%;
   max-width: 100%;
   overflow-x: auto;
+  overflow-y: visible;
   -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y;
   border-radius: 12px;
   border: 1px solid var(--border-color);
   background: var(--bg-secondary);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
 }
 
-/* Theme Chorale table cleanly without stacking opaque layers */
+/* Theme Chorale table cleanly without stacking opaque layers or blocking mobile touch scroll */
 .table-wrap > div,
-.table-wrap > div > div,
+.table-wrap > div > div {
+  overflow: visible !important;
+  max-width: none !important;
+  background: transparent !important;
+  color: var(--text-primary) !important;
+  border-color: var(--border-color) !important;
+}
+
 .table-wrap .chorale-table,
 .table-wrap table {
   background: transparent !important;
@@ -609,6 +616,7 @@ h2 {
 
 .table-wrap table {
   width: 100%;
+  min-width: 640px;
   border-collapse: collapse;
 }
 
