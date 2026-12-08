@@ -62,7 +62,7 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
     let mut send_to_ai = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut local_err = use_signal(|| Option::<String>::None);
-    let mut push_msg = use_signal(|| Option::<String>::None);
+    let mut push_msg = use_signal(|| Option::<(bool, String)>::None);
     let mut push_subscribed = use_signal(|| false);
     let mut vapid_info = use_signal(|| Option::<VapidKeyResponse>::None);
 
@@ -206,38 +206,50 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                     let s = val.as_str().unwrap_or("UNSUB:Push reminders disabled.");
                     if let Some(msg) = s.strip_prefix("UNSUB:") {
                         push_subscribed.set(false);
-                        push_msg.set(Some(msg.to_owned()));
+                        push_msg.set(Some((false, msg.to_owned())));
                     } else {
-                        push_msg.set(Some(s.trim_start_matches("ERR:").to_owned()));
+                        push_msg.set(Some((true, s.trim_start_matches("ERR:").to_owned())));
                     }
                 }
-                Err(_) => push_msg.set(Some(
+                Err(_) => push_msg.set(Some((
+                    true,
                     "Could not unsubscribe from push notifications.".to_owned(),
-                )),
+                ))),
             }
             return;
         }
 
         let Some(v) = vapid_info.read().clone() else {
-            push_msg.set(Some("Checking push configuration...".to_owned()));
+            push_msg.set(Some((false, "Checking push configuration...".to_owned())));
             return;
         };
         if !v.configured || v.public_key.is_empty() {
-            push_msg.set(Some(
+            push_msg.set(Some((
+                true,
                 "Set VAPID_PUBLIC_KEY & VAPID_PRIVATE_KEY in .env (or Azure secrets) to enable phone push reminders.".to_owned(),
-            ));
+            )));
             return;
         }
         let pub_key = v.public_key;
         let tok = get_token().unwrap_or_default();
         let js = format!(
             r#"return await (async () => {{
+                const reportErr = async (msg) => {{
+                    try {{
+                        await fetch('/api/push/log-error', {{
+                            method: 'POST',
+                            headers: {{ 'Content-Type': 'application/json' }},
+                            body: JSON.stringify({{ role: 'admin', error: msg, user_agent: navigator.userAgent }})
+                        }});
+                    }} catch (_) {{}}
+                    return 'ERR:' + msg;
+                }};
                 try {{
                     if (!('serviceWorker' in navigator) || !('PushManager' in window)) {{
-                        return 'ERR:Web Push requires Safari installed to Home Screen (Share -> Add to Home Screen) on iOS, or a push-capable browser.';
+                        return await reportErr('Web Push requires Safari installed to Home Screen (Share -> Add to Home Screen) on iOS, or a push-capable browser.');
                     }}
                     const perm = await Notification.requestPermission();
-                    if (perm !== 'granted') return 'ERR:Notification permission denied.';
+                    if (perm !== 'granted') return await reportErr('Notification permission denied.');
                     await navigator.serviceWorker.register('/sw.js');
                     const reg = await navigator.serviceWorker.ready;
                     const b64 = '{pub_key}'.replace(/-/g, '+').replace(/_/g, '/');
@@ -269,10 +281,10 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                             label: navigator.userAgent.slice(0, 60)
                         }})
                     }});
-                    if (!resp.ok) return 'ERR:Failed to save push subscription (' + resp.status + ').';
+                    if (!resp.ok) return await reportErr('Failed to save push subscription (' + resp.status + ').');
                     return 'OK:Push reminders enabled on this device!';
                 }} catch (e) {{
-                    return 'ERR:' + (e && e.message ? e.message : String(e));
+                    return await reportErr(e && e.message ? e.message : String(e));
                 }}
             }})();"#
         );
@@ -283,12 +295,15 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                     .unwrap_or("ERR:Could not register push subscription.");
                 if let Some(msg) = s.strip_prefix("OK:") {
                     push_subscribed.set(true);
-                    push_msg.set(Some(msg.to_owned()));
+                    push_msg.set(Some((false, msg.to_owned())));
                 } else {
-                    push_msg.set(Some(s.trim_start_matches("ERR:").to_owned()));
+                    push_msg.set(Some((true, s.trim_start_matches("ERR:").to_owned())));
                 }
             }
-            Err(_) => push_msg.set(Some("Could not register push subscription.".to_owned())),
+            Err(_) => push_msg.set(Some((
+                true,
+                "Could not register push subscription.".to_owned(),
+            ))),
         }
     };
 
@@ -340,8 +355,12 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
             if let Some(err) = local_err.read().clone() {
                 div { class: "alert-box alert-error", style: "margin-bottom: 0.65rem;", "{err}" }
             }
-            if let Some(pm) = push_msg.read().clone() {
-                div { class: "alert-box alert-ok", style: "margin-bottom: 0.65rem;", "{pm}" }
+            if let Some((is_err, pm)) = push_msg.read().clone() {
+                div {
+                    class: if is_err { "alert-box alert-error" } else { "alert-box alert-ok" },
+                    style: "margin-bottom: 0.65rem;",
+                    "{pm}"
+                }
             }
 
             div { class: "checkin-btn-grid",

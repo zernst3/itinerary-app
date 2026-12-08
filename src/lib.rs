@@ -790,6 +790,26 @@ pub mod server {
         endpoint: String,
     }
 
+    #[derive(serde::Deserialize)]
+    struct PushClientErrorRequest {
+        role: String,
+        error: String,
+        #[serde(default)]
+        user_agent: String,
+    }
+
+    async fn push_log_error_handler(
+        Json(req): Json<PushClientErrorRequest>,
+    ) -> axum::response::Response {
+        tracing::warn!(
+            role = %req.role.chars().take(24).collect::<String>(),
+            error = %req.error.chars().take(300).collect::<String>(),
+            user_agent = %req.user_agent.chars().take(120).collect::<String>(),
+            "Client push notification error"
+        );
+        (StatusCode::OK, "Logged").into_response()
+    }
+
     async fn push_unsubscribe_handler(
         State(db): State<Arc<dyn ItineraryDb>>,
         Json(req): Json<PushUnsubscribeRequest>,
@@ -1232,6 +1252,7 @@ pub mod server {
             .route("/api/push/vapid-key", get(vapid_key_handler))
             .route("/api/push/subscribe", post(push_subscribe_handler))
             .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
+            .route("/api/push/log-error", post(push_log_error_handler))
             .route("/api/checkin/{id}", post(checkin_handler))
             .route("/api/cron/checkins", post(cron_checkins_handler))
             .route("/api/backup/status", get(backup_status_handler))

@@ -942,12 +942,19 @@
         if (resp.ok) {
           pushSubscribed = true;
           updateNotifyBtn();
+          statusEl.style.color = '';
           statusEl.textContent = 'Live update notifications enabled on this device!';
         } else {
-          statusEl.textContent = 'Could not enable notifications right now (' + resp.status + ').';
+          const msg = 'Could not enable notifications right now (' + resp.status + ').';
+          statusEl.style.color = '#f87171';
+          statusEl.textContent = msg;
+          fetch('/api/push/log-error', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'family', error: msg, user_agent: navigator.userAgent }) }).catch(() => {});
         }
       } catch (e) {
-        statusEl.textContent = 'Could not update notifications: ' + (e && e.message ? e.message : String(e));
+        const msg = 'Could not update notifications: ' + (e && e.message ? e.message : String(e));
+        statusEl.style.color = '#f87171';
+        statusEl.textContent = msg;
+        fetch('/api/push/log-error', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'family', error: msg, user_agent: navigator.userAgent }) }).catch(() => {});
       }
     });
 
