@@ -20,9 +20,40 @@ enum TimelineRow {
     },
 }
 
+/// The viewer's IANA time zone, read from the browser. chrono's `Local` has no
+/// zone name in wasm, so formatting it with `%Z` prints a bare offset such as
+/// "-05:00" instead of "EST".
+fn viewer_tz() -> Option<Tz> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let opts = js_sys::Intl::DateTimeFormat::new(&js_sys::Array::new(), &js_sys::Object::new())
+            .resolved_options();
+        let name = js_sys::Reflect::get(&opts, &"timeZone".into())
+            .ok()?
+            .as_string()?;
+        name.parse::<Tz>().ok()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        None
+    }
+}
+
 fn format_event_time_parts(dt: DateTime<Utc>, tz_name: &str) -> (String, Option<String>) {
     let local_dt: DateTime<Local> = DateTime::from(dt);
-    let viewer_fmt = format!("{}", local_dt.format("%a %b %d, %I:%M %p %Z"));
+    let (viewer_fmt, viewer_naive) = match viewer_tz() {
+        Some(vtz) => {
+            let v = dt.with_timezone(&vtz);
+            (
+                format!("{}", v.format("%a %b %d, %I:%M %p %Z")),
+                v.naive_local(),
+            )
+        }
+        None => (
+            format!("{}", local_dt.format("%a %b %d, %I:%M %p %Z")),
+            local_dt.naive_local(),
+        ),
+    };
     if let Ok(event_tz) = tz_name.trim().parse::<Tz>() {
         let in_event_tz = dt.with_timezone(&event_tz);
         let primary = format!(
@@ -31,7 +62,7 @@ fn format_event_time_parts(dt: DateTime<Utc>, tz_name: &str) -> (String, Option<
             in_event_tz.format("%Z"),
         );
         // Omit redundant "Your time" when viewer is already in the same local time.
-        if primary == viewer_fmt || in_event_tz.naive_local() == local_dt.naive_local() {
+        if primary == viewer_fmt || in_event_tz.naive_local() == viewer_naive {
             return (primary, None);
         }
         return (primary, Some(format!("Your time: {viewer_fmt}")));

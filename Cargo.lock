@@ -1953,6 +1953,7 @@ dependencies = [
  "gloo-net",
  "hex",
  "hmac",
+ "js-sys",
  "rand 0.8.6",
  "reqwest",
  "ring",
