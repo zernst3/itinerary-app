@@ -64,17 +64,21 @@ variable "mailgun_domain" {
   default     = "mg.zachary-ernst.dev"
 }
 
-variable "mailgun_api_key" {
-  description = "Mailgun sending API key (TF_VAR_mailgun_api_key). Stored in Key Vault."
+variable "mailgun_api_key_secret_id" {
+  description = "Versionless id of mailgun-api-key in the shared vault (shared-infra repo output mailgun_api_key_secret_id). The container always reads its latest version."
   type        = string
-  sensitive   = true
+  default     = "https://kvsharedupp3t9.vault.azure.net/secrets/mailgun-api-key"
 }
 
 variable "mailgun_webhook_signing_key" {
-  description = "Mailgun HTTP Webhook Signing Key for /api/ingest (TF_VAR_mailgun_webhook_signing_key)."
+  description = "Mailgun HTTP Webhook Signing Key for /api/ingest (TF_VAR_mailgun_webhook_signing_key). Required: it used to fall back to the API key, which no longer passes through Terraform."
   type        = string
   sensitive   = true
-  default     = ""
+
+  validation {
+    condition     = length(var.mailgun_webhook_signing_key) > 0
+    error_message = "Set TF_VAR_mailgun_webhook_signing_key (Mailgun > Sending > Webhooks > HTTP webhook signing key)."
+  }
 }
 
 variable "gemini_api_key" {

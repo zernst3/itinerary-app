@@ -86,16 +86,13 @@ resource "azurerm_role_assignment" "kv_deployer" {
   principal_id         = data.azurerm_client_config.current.object_id
 }
 
-resource "azurerm_key_vault_secret" "mailgun" {
-  name         = "mailgun-api-key"
-  value        = var.mailgun_api_key
-  key_vault_id = azurerm_key_vault.main.id
-  depends_on   = [azurerm_role_assignment.kv_deployer]
-}
-
+# The Mailgun API key is not stored here: it lives once in the shared vault
+# (shared-infra repo), which grants this app's identity Key Vault Secrets User,
+# so rotating it there covers every app. The webhook signing key is this app's
+# own and stays here.
 resource "azurerm_key_vault_secret" "mailgun_webhook" {
   name         = "mailgun-webhook-signing-key"
-  value        = var.mailgun_webhook_signing_key != "" ? var.mailgun_webhook_signing_key : var.mailgun_api_key
+  value        = var.mailgun_webhook_signing_key
   key_vault_id = azurerm_key_vault.main.id
   depends_on   = [azurerm_role_assignment.kv_deployer]
 }
@@ -151,6 +148,13 @@ resource "azurerm_container_app_environment" "main" {
   resource_group_name        = azurerm_resource_group.main.name
   log_analytics_workspace_id = azurerm_log_analytics_workspace.main.id
   tags                       = local.tags
+
+  # Azure gave this environment the built-in Consumption workload profile.
+  # Declared here so Terraform stops planning to remove it from the live app.
+  workload_profile {
+    name                  = "Consumption"
+    workload_profile_type = "Consumption"
+  }
 }
 
 resource "azurerm_container_app_environment_storage" "data" {
@@ -168,6 +172,7 @@ resource "azurerm_container_app" "main" {
   container_app_environment_id = azurerm_container_app_environment.main.id
   resource_group_name          = azurerm_resource_group.main.name
   revision_mode                = "Single"
+  workload_profile_name        = "Consumption"
   tags                         = local.tags
 
   identity {
@@ -187,7 +192,7 @@ resource "azurerm_container_app" "main" {
   secret {
     name                = "mailgun-api-key"
     identity            = azurerm_user_assigned_identity.app.id
-    key_vault_secret_id = azurerm_key_vault_secret.mailgun.versionless_id
+    key_vault_secret_id = var.mailgun_api_key_secret_id
   }
   secret {
     name                = "mailgun-webhook-signing-key"
