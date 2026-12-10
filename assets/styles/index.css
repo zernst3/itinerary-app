@@ -235,6 +235,81 @@ h2 {
   white-space: pre-wrap;
 }
 
+/* Overlapping events: a long stay still running under the RIGHT NOW event
+   (the Riga stay under a Tallinn weekend) sits tucked beneath the banner. */
+.ongoing-stack {
+  margin: -1.15rem 0 1.5rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.ongoing-card {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--accent-teal);
+  border-radius: 0 0 12px 12px;
+  padding: 0.75rem 1rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ongoing-card .eyebrow-teal {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+}
+
+.ongoing-title {
+  font-weight: 600;
+  font-size: 1rem;
+  color: var(--text-primary);
+}
+
+.card.ongoing {
+  border-color: var(--border-glow);
+  border-style: dashed;
+}
+
+.timeline-item.ongoing .timeline-dot {
+  background: var(--accent-teal);
+  opacity: 0.6;
+}
+
+.trip-chip {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  padding: 0.12rem 0.55rem;
+  margin: 0.1rem 0 0.4rem;
+  border-radius: 999px;
+  font-family: var(--font-display);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #ffe3d6;
+  background: rgba(150, 71, 52, 0.42);
+  border: 1px solid rgba(242, 168, 144, 0.55);
+}
+
+.trip-filter {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 1.25rem;
+}
+
+.trip-filter .input-label {
+  margin: 0;
+}
+
+.trip-filter .input-field {
+  width: auto;
+  min-width: 0;
+  flex: 1 1 auto;
+  max-width: 320px;
+}
+
 /* Planning Note Item */
 .planning-card {
   background-color: hsla(38, 90%, 55%, 0.03);

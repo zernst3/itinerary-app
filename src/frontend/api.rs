@@ -4,8 +4,8 @@
 //! URLs, zero reqwest-wasm quirks). On native SSR, returns cleanly without
 //! making network calls during initial server render.
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 
 /// Fire-and-forget client error log to `/api/client-error` so every frontend
 /// failure is visible in Azure Container Apps console logs.

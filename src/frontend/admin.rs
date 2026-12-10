@@ -1,5 +1,5 @@
 use chorale_core::{CellValue, ColumnDef, ColumnId, RowId, TableState};
-use chorale_dioxus::{Table, UseTableHandle, use_table};
+use chorale_dioxus::{use_table, Table, UseTableHandle};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use dioxus::prelude::*;
 use serde::Deserialize;

@@ -4,21 +4,14 @@ use dioxus::prelude::*;
 
 use crate::frontend::api;
 use crate::frontend::login::get_token;
+use crate::frontend::timeline_rows::{
+    build_rows, next_upcoming, ongoing_stack, trips_overlap, TimelineRow,
+};
 use crate::models::{EventStatus, ItineraryEvent, Trip, TripNotes};
 use crate::routes::Route;
 
-enum TimelineRow {
-    TripDivider {
-        key: String,
-        name: String,
-    },
-    Event(Box<ItineraryEvent>),
-    PlanningNote {
-        key: String,
-        title: String,
-        details: String,
-    },
-}
+/// The trip drop-down's value for "every trip".
+const ALL_TRIPS: &str = "__all__";
 
 /// The viewer's IANA time zone, read from the browser. chrono's `Local` has no
 /// zone name in wasm, so formatting it with `%Z` prints a bare offset such as
@@ -85,6 +78,7 @@ pub fn Timeline() -> Element {
     let mut loading = use_signal(|| true);
     let mut error_msg = use_signal(|| Option::<String>::None);
     let now = use_signal(Utc::now);
+    let mut selected_trip = use_signal(|| ALL_TRIPS.to_owned());
 
     let fetch_events = move || async move {
         loading.set(true);
@@ -114,12 +108,32 @@ pub fn Timeline() -> Element {
         .iter()
         .filter(|e| e.status != EventStatus::Canceled)
         .collect();
-    let dated_events: Vec<ItineraryEvent> = scheduled_events
+    let all_dated: Vec<ItineraryEvent> = scheduled_events
         .iter()
         .filter(|e| e.start_time.is_some())
         .map(|e| (*e).clone())
         .collect();
-    let undated_count = scheduled_events.len().saturating_sub(dated_events.len());
+    let undated_count = scheduled_events.len().saturating_sub(all_dated.len());
+
+    // Trips that have dated events, in the order their first event starts
+    // (events arrive sorted by start time).
+    let mut trip_options: Vec<String> = Vec::new();
+    for e in &all_dated {
+        if !trip_options.contains(&e.trip_id) {
+            trip_options.push(e.trip_id.clone());
+        }
+    }
+    let chosen_trip = selected_trip.read().clone();
+    let chosen_trip = if trip_options.contains(&chosen_trip) {
+        chosen_trip
+    } else {
+        ALL_TRIPS.to_owned()
+    };
+    let dated_events: Vec<ItineraryEvent> = all_dated
+        .iter()
+        .filter(|e| chosen_trip == ALL_TRIPS || e.trip_id == chosen_trip)
+        .cloned()
+        .collect();
 
     let distinct_trip_ids: std::collections::HashSet<&str> = dated_events
         .iter()
@@ -132,7 +146,12 @@ pub fn Timeline() -> Element {
             .find(|t| t.id == *tid)
             .is_some_and(|t| !t.name.trim().is_empty() && t.name.trim() != "Upcoming Trip")
     });
-    let show_trip_dividers = distinct_trip_ids.len() > 1 || has_named_trip;
+    let multiple_trips = distinct_trip_ids.len() > 1;
+    // Trips that overlap in time (a weekend trip inside a long stay booked as
+    // its own trip) would make dividers flip back and forth, so each card is
+    // labelled with its trip instead.
+    let overlapping_trips = multiple_trips && trips_overlap(&dated_events);
+    let show_trip_dividers = (multiple_trips || has_named_trip) && !overlapping_trips;
     let trip_name_for = |tid: &str| -> String {
         all_trips
             .iter()
@@ -140,67 +159,39 @@ pub fn Timeline() -> Element {
             .map_or_else(|| "Upcoming Trip".to_owned(), |t| t.name.clone())
     };
 
-    // Prefer the shortest/most specific active event when items overlap
-    // (e.g., a flight or dinner occurring during a multi-day hotel stay).
-    let active_event = dated_events
-        .iter()
-        .filter(|e| e.is_active_at(current_time))
-        .min_by_key(|e| {
-            let start = e.start_time.unwrap_or(current_time);
-            let end = e
-                .end_time
-                .unwrap_or_else(|| start + chrono::Duration::hours(2));
-            (end - start).num_seconds()
-        })
-        .cloned();
-    let next_event = dated_events
-        .iter()
-        .find(|e| e.start_time.is_some_and(|s| s > current_time))
-        .cloned();
-
-    let mut timeline_rows = Vec::new();
-    let mut last_trip_id: Option<String> = None;
-    for (i, current_event) in dated_events.iter().enumerate() {
-        if show_trip_dividers && last_trip_id.as_deref() != Some(current_event.trip_id.as_str()) {
-            let label = trip_name_for(&current_event.trip_id);
-            timeline_rows.push(TimelineRow::TripDivider {
-                key: format!("trip-div-{}-{}", current_event.trip_id, i),
-                name: label,
+    // Everything happening now, the most recently started on top: a weekend
+    // trip sits above the long stay that contains it.
+    let ongoing = ongoing_stack(&dated_events, current_time);
+    let active_event = ongoing.first().cloned();
+    let also_ongoing: Vec<ItineraryEvent> = ongoing.iter().skip(1).cloned().collect();
+    let top_active_id = active_event.as_ref().map(|e| e.id.clone());
+    let next_event = next_upcoming(&dated_events, current_time);
+    let show_trip_on_cards = multiple_trips;
+    let active_trip_label = active_event
+        .as_ref()
+        .map(|e| trip_name_for(&e.trip_id))
+        .unwrap_or_default();
+    let also_ongoing: Vec<(ItineraryEvent, String, Option<String>)> = also_ongoing
+        .into_iter()
+        .map(|e| {
+            let label = trip_name_for(&e.trip_id);
+            let until = e.end_time.map(|et| {
+                let tz = if e.end_timezone.trim().is_empty() {
+                    e.timezone.as_str()
+                } else {
+                    e.end_timezone.as_str()
+                };
+                format_event_time_parts(et, tz).0
             });
-            last_trip_id = Some(current_event.trip_id.clone());
-        }
-        timeline_rows.push(TimelineRow::Event(Box::new(current_event.clone())));
+            (e, label, until)
+        })
+        .collect();
+    let trip_choices: Vec<(String, String)> = trip_options
+        .iter()
+        .map(|tid| (tid.clone(), trip_name_for(tid)))
+        .collect();
 
-        if let Some(next) = dated_events.get(i + 1) {
-            if let (Some(curr_end), Some(next_start)) = (
-                current_event.end_time.or(current_event.start_time),
-                next.start_time,
-            ) {
-                let gap = next_start - curr_end;
-                let curr_place = current_event.display_place();
-                let next_place = next.display_place();
-                if gap > chrono::Duration::hours(6) {
-                    let title = if curr_place != next_place {
-                        format!("Gap: {curr_place} → {next_place}")
-                    } else {
-                        "Open Schedule Window".to_owned()
-                    };
-                    let days = gap.num_days();
-                    let hours = gap.num_hours();
-                    let details = if days > 0 {
-                        format!("{days} day(s) between scheduled items.")
-                    } else {
-                        format!("{hours} hour(s) between scheduled items.")
-                    };
-                    timeline_rows.push(TimelineRow::PlanningNote {
-                        key: format!("gap-{}-{}", current_event.id, next.id),
-                        title,
-                        details,
-                    });
-                }
-            }
-        }
-    }
+    let timeline_rows = build_rows(&dated_events, show_trip_dividers, trip_name_for);
 
     rsx! {
         div { class: "container",
@@ -233,10 +224,34 @@ pub fn Timeline() -> Element {
                     }
                 }
             } else {
+                if trip_choices.len() > 1 {
+                    div { class: "trip-filter",
+                        label { class: "input-label", r#for: "trip-filter-select", "Trip" }
+                        select {
+                            id: "trip-filter-select",
+                            class: "input-field",
+                            value: "{chosen_trip}",
+                            onchange: move |e| selected_trip.set(e.value()),
+                            option { value: ALL_TRIPS, selected: chosen_trip == ALL_TRIPS, "All trips" }
+                            for (tid, name) in trip_choices.iter() {
+                                option {
+                                    key: "{tid}",
+                                    value: "{tid}",
+                                    selected: chosen_trip == *tid,
+                                    "{name}"
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if let Some(event) = active_event {
                     div { class: "current-banner",
                         div {
                             div { class: "eyebrow-teal", "RIGHT NOW" }
+                            if show_trip_on_cards {
+                                span { class: "trip-chip", "{active_trip_label}" }
+                            }
                             h2 { "{event.title}" }
                             if !event.status_note.is_empty() {
                                 div { class: "status-note-pill", style: "margin: 0.4rem 0;", "{event.status_note}" }
@@ -263,7 +278,29 @@ pub fn Timeline() -> Element {
                         }
                         div { class: "pulse" }
                     }
-                } else if let Some(next) = next_event {
+                }
+
+                // The longer events this one sits inside (the Riga stay under
+                // the Tallinn weekend), most recently started first.
+                if !also_ongoing.is_empty() {
+                    div { class: "ongoing-stack",
+                        for (event, trip_label, until) in also_ongoing.iter() {
+                            div { key: "{event.id}", class: "ongoing-card",
+                                div { class: "eyebrow-teal", "ALSO ONGOING" }
+                                if show_trip_on_cards {
+                                    span { class: "trip-chip", "{trip_label}" }
+                                }
+                                div { class: "ongoing-title", "{event.title}" }
+                                p { class: "muted-line", "At {event.display_place()}" }
+                                if let Some(u) = until {
+                                    p { class: "muted-line", "Until {u}" }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(next) = next_event {
                     if let Some(st) = next.start_time {
                         {
                             let (next_primary, next_yours) =
@@ -315,7 +352,22 @@ pub fn Timeline() -> Element {
                                 }
                             }
                             TimelineRow::Event(event) => {
-                                let is_active = event.is_active_at(current_time);
+                                // The event on top of the RIGHT NOW stack gets the full
+                                // highlight; others still running get a lighter one.
+                                let is_active = top_active_id.as_deref() == Some(event.id.as_str());
+                                let is_ongoing = !is_active && event.is_active_at(current_time);
+                                let card_class = if is_active {
+                                    "card active"
+                                } else if is_ongoing {
+                                    "card ongoing"
+                                } else {
+                                    "card"
+                                };
+                                let card_trip = if overlapping_trips {
+                                    Some(trip_name_for(&event.trip_id))
+                                } else {
+                                    None
+                                };
                                 let badge_class = event.event_type.badge_class();
                                 let type_label = event.event_type.label();
                                 let (time_primary, time_yours) = event
@@ -337,9 +389,9 @@ pub fn Timeline() -> Element {
                                 rsx! {
                                     div {
                                         key: "{key_id}",
-                                        class: if is_active { "timeline-item active" } else { "timeline-item" },
+                                        class: if is_active { "timeline-item active" } else if is_ongoing { "timeline-item ongoing" } else { "timeline-item" },
                                         div { class: "timeline-dot" }
-                                        div { class: if is_active { "card active" } else { "card" },
+                                        div { class: "{card_class}",
                                             div { class: "event-time",
                                                 span { class: "time-pair",
                                                     if let Some(yt) = time_yours {
@@ -350,6 +402,9 @@ pub fn Timeline() -> Element {
                                                     }
                                                 }
                                                 span { class: "{badge_class}", "{type_label}" }
+                                            }
+                                            if let Some(t) = card_trip {
+                                                span { class: "trip-chip", "{t}" }
                                             }
                                             div { class: "event-title", "{event.title}" }
                                             if !event.status_note.is_empty() {
