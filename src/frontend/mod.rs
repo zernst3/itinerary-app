@@ -5,6 +5,7 @@ pub mod checkin_panel;
 pub mod login;
 pub mod push_settings;
 pub mod timeline;
+pub mod timeline_rows;
 pub mod trip_bar;
 
 pub use admin::Admin;

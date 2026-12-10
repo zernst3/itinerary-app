@@ -54,31 +54,30 @@ pub mod server {
     use std::sync::Arc;
 
     use axum::{
-        Json, Router,
         extract::{Path, State},
-        http::{StatusCode, header},
+        http::{header, StatusCode},
         response::IntoResponse,
         routing::{delete, get, post},
+        Json, Router,
     };
-    use dioxus::server::{DioxusRouterExt, FullstackState, ServeConfig, render_handler};
+    use dioxus::server::{render_handler, DioxusRouterExt, FullstackState, ServeConfig};
     use tower_http::services::ServeDir;
 
-    use crate::App;
     use crate::backend::ai_client::{parse_chat_turn, parse_text_to_events};
     use crate::backend::auth::auth_service::{is_local_dev, verify_jwt};
     use crate::backend::backup::{BackupConfig, BackupManager, BackupRunOutcome};
     use crate::backend::checkin_push::{
-        ReminderPolicy, VapidConfig, dispatch_web_pushes, evaluate_checkin_reminders,
+        dispatch_web_pushes, evaluate_checkin_reminders, ReminderPolicy, VapidConfig,
     };
     use crate::backend::config::AppConfig;
-    use crate::backend::database::server_db::{DEFAULT_TRIP_ID, ItineraryDb, LocalJsonDb};
-    use crate::backend::github_sync::{GitHubSyncConfig, push_encrypted_snapshot_to_github};
+    use crate::backend::database::server_db::{ItineraryDb, LocalJsonDb, DEFAULT_TRIP_ID};
+    use crate::backend::github_sync::{push_encrypted_snapshot_to_github, GitHubSyncConfig};
     use crate::backend::inbox::{
         archive_processed_file, list_pending_files, read_confirmation_text,
     };
     use crate::backend::merge::{
-        IncomingEvent, apply_incoming_events, apply_incoming_events_with_policy,
-        detect_policy_conflicts,
+        apply_incoming_events, apply_incoming_events_with_policy, detect_policy_conflicts,
+        IncomingEvent,
     };
     use crate::backend::publish::publish_encrypted_snapshot;
     use crate::models::{
@@ -87,6 +86,7 @@ pub mod server {
         ItineraryEvent, PendingDraftItem, PublishResponse, PushSubscribeRequest,
         PushSubscriptionRecord, PushSubscriptionRole, Trip, TripNotes,
     };
+    use crate::App;
 
     /// Enforce admin JWT unless running in local-only mode (`LOCAL_DEV=true`).
     fn authorize_admin(headers: &axum::http::HeaderMap) -> Result<String, StatusCode> {
