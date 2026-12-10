@@ -403,6 +403,12 @@
     const TRIP_STORAGE_KEY = 'itinerary_viewer_trip';
     const ALL_TRIPS = '__all__';
     let currentTrip = localStorage.getItem(TRIP_STORAGE_KEY) || ALL_TRIPS;
+    // A trip remembered from an earlier visit is dropped once it is over, so
+    // family never land on last summer's trip while a new one is under way.
+    let checkStoredTrip = currentTrip !== ALL_TRIPS;
+    let tripOptionsKey = '';
+    // The events on screen (trip filter applied), for the preview simulator.
+    let viewEvents = [];
     let simulatedNowMs = null;
     let showHeroNotes = false;
     let lastHeroEventId = null;
@@ -663,8 +669,10 @@
     }
 
     // Everything happening at nowMs, the most recently started first: a weekend
-    // trip sits above the long stay that contains it. Equal starts put the
-    // shorter event first. Mirrors ongoing_stack in src/frontend/timeline_rows.rs.
+    // trip sits above the long stay that contains it. Transport in progress
+    // always comes first (a hotel check-in during a flight must not push the
+    // flight and its tracking link off the top). Equal starts put the shorter
+    // event first. Mirrors ongoing_stack in src/frontend/timeline_rows.rs.
     function ongoingStack(events, nowMs) {
       return events
         .filter(e => {
@@ -672,32 +680,29 @@
           return s <= nowMs && nowMs <= eventEndMs(e);
         })
         .sort((a, b) =>
+          (Number(isTransport(b)) - Number(isTransport(a))) ||
           (Date.parse(b.start_time) - Date.parse(a.start_time)) ||
           (eventEndMs(a) - eventEndMs(b)) ||
           String(a.id).localeCompare(String(b.id)));
     }
 
-    // Whether two different trips overlap in time (each spans its first
-    // event's start to its last event's end). Mirrors trips_overlap.
-    function tripsOverlap(events) {
-      const spans = new Map();
-      for (const e of events) {
+    // Whether trips interleave: in start order, a trip comes back after a
+    // different trip (Riga, Tallinn, Riga again), which would make dividers
+    // flip back and forth. Trips that only touch at a boundary do not.
+    // Mirrors trips_interleave in src/frontend/timeline_rows.rs.
+    function tripsInterleave(events) {
+      const sorted = events
+        .filter(e => e.start_time)
+        .slice()
+        .sort((a, b) => Date.parse(a.start_time) - Date.parse(b.start_time));
+      const finished = new Set();
+      let current = null;
+      for (const e of sorted) {
         const tid = e.trip_id || 'default-trip';
-        const s = Date.parse(e.start_time);
-        const end = eventEndMs(e);
-        const span = spans.get(tid);
-        if (span) {
-          span[0] = Math.min(span[0], s);
-          span[1] = Math.max(span[1], end);
-        } else {
-          spans.set(tid, [s, end]);
-        }
-      }
-      const sorted = Array.from(spans.values()).sort((a, b) => a[0] - b[0]);
-      let latestEnd = null;
-      for (const [s, end] of sorted) {
-        if (latestEnd !== null && s < latestEnd) return true;
-        latestEnd = latestEnd === null ? end : Math.max(latestEnd, end);
+        if (tid === current) continue;
+        if (finished.has(tid)) return true;
+        if (current !== null) finished.add(current);
+        current = tid;
       }
       return false;
     }
@@ -747,7 +752,7 @@
         .filter(e => e.start_time && (e.status || 'scheduled') !== 'canceled')
         .sort((a, b) => Date.parse(a.start_time) - Date.parse(b.start_time));
       const tripNameById = new Map(
-        (decryptedPayload.trips || []).map(t => [t.id, t.name || 'Upcoming Trip'])
+        (decryptedPayload.trips || []).map(t => [t.id, (t.name || '').trim() || 'Upcoming Trip'])
       );
       const tripLabelOf = ev => tripNameById.get(ev.trip_id || 'default-trip') || 'Upcoming Trip';
 
@@ -758,24 +763,41 @@
         if (!tripIds.includes(tid)) tripIds.push(tid);
       }
       if (currentTrip !== ALL_TRIPS && !tripIds.includes(currentTrip)) currentTrip = ALL_TRIPS;
+      if (checkStoredTrip) {
+        checkStoredTrip = false;
+        const tripEnds = allEvents
+          .filter(e => (e.trip_id || 'default-trip') === currentTrip)
+          .map(eventEndMs);
+        if (currentTrip !== ALL_TRIPS && tripEnds.length && Math.max(...tripEnds) < Date.now()) {
+          currentTrip = ALL_TRIPS;
+          localStorage.setItem(TRIP_STORAGE_KEY, ALL_TRIPS);
+        }
+      }
       const tripFilterEl = document.getElementById('trip-filter');
       const tripSelect = document.getElementById('trip-select');
       if (tripIds.length > 1) {
         tripFilterEl.classList.remove('hidden');
-        tripSelect.innerHTML = [
-          `<option value="${ALL_TRIPS}">All trips</option>`,
-          ...tripIds.map(tid => `<option value="${escapeHtml(tid)}">${escapeHtml(tripNameById.get(tid) || 'Upcoming Trip')}</option>`),
-        ].join('');
-        tripSelect.value = currentTrip;
+        // Rebuild the options only when they change: renderAll runs every
+        // minute, and replacing them would close a picker the user has open.
+        const optionsKey = JSON.stringify(tripIds.map(tid => [tid, tripNameById.get(tid) || 'Upcoming Trip']));
+        if (optionsKey !== tripOptionsKey) {
+          tripOptionsKey = optionsKey;
+          tripSelect.innerHTML = [
+            `<option value="${ALL_TRIPS}">All trips</option>`,
+            ...tripIds.map(tid => `<option value="${escapeHtml(tid)}">${escapeHtml(tripNameById.get(tid) || 'Upcoming Trip')}</option>`),
+          ].join('');
+        }
+        if (tripSelect.value !== currentTrip) tripSelect.value = currentTrip;
       } else {
         tripFilterEl.classList.add('hidden');
       }
       const events = allEvents.filter(
         e => currentTrip === ALL_TRIPS || (e.trip_id || 'default-trip') === currentTrip
       );
+      viewEvents = events;
       const tripsInView = new Set(events.map(e => e.trip_id || 'default-trip'));
       const multipleTrips = tripsInView.size > 1;
-      const overlappingTrips = multipleTrips && tripsOverlap(events);
+      const overlappingTrips = multipleTrips && tripsInterleave(events);
 
       const ongoing = ongoingStack(events, nowMs);
       const active = ongoing[0] || null;
@@ -998,11 +1020,11 @@
     });
     document.getElementById('sim-now').addEventListener('click', () => setSimulatedTime(null));
     document.getElementById('sim-start').addEventListener('click', () => {
-      const evs = (decryptedPayload && decryptedPayload.events || []).filter(e => e.start_time);
+      const evs = viewEvents;
       if (evs.length) setSimulatedTime(Date.parse(evs[0].start_time) + 60000);
     });
     document.getElementById('sim-next').addEventListener('click', () => {
-      const evs = (decryptedPayload && decryptedPayload.events || []).filter(e => e.start_time);
+      const evs = viewEvents;
       const cur = effectiveNowMs();
       const next = evs.find(e => Date.parse(e.start_time) > cur);
       if (next) setSimulatedTime(Date.parse(next.start_time) + 60000);

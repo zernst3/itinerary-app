@@ -68,8 +68,8 @@ src/
     checkin_panel.rs      # Traveler Quick Check-In panel (Arrived / Delayed / Changed / Canceled)
     trip_bar.rs           # Multi-trip selector & "+ New Trip" modal
     timeline.rs           # Dioxus timeline view with Trip Title Breaks and a trip drop-down
-    timeline_rows.rs      # Pure timeline rules (unit tested): ongoing stack (newest start on top),
-                          # trips that overlap, gap notes measured from the latest end so far
+    timeline_rows.rs      # Pure timeline rules (unit tested): ongoing stack (transport first, then newest start),
+                          # trips that interleave, gap notes measured from the latest end so far
                           # (docs/index.html mirrors the stack and overlap rules in JS)
     login.rs              # Email OTP login screen with one-tap link back to /
     api.rs                # Shared WASM HTTP client helpers

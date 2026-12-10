@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 use crate::frontend::api;
 use crate::frontend::login::get_token;
 use crate::frontend::timeline_rows::{
-    build_rows, next_upcoming, ongoing_stack, trips_overlap, TimelineRow,
+    build_rows, next_upcoming, ongoing_stack, trips_interleave, TimelineRow,
 };
 use crate::models::{EventStatus, ItineraryEvent, Trip, TripNotes};
 use crate::routes::Route;
@@ -147,16 +147,18 @@ pub fn Timeline() -> Element {
             .is_some_and(|t| !t.name.trim().is_empty() && t.name.trim() != "Upcoming Trip")
     });
     let multiple_trips = distinct_trip_ids.len() > 1;
-    // Trips that overlap in time (a weekend trip inside a long stay booked as
-    // its own trip) would make dividers flip back and forth, so each card is
+    // Trips that interleave (a weekend trip inside a long stay booked as its
+    // own trip) would make dividers flip back and forth, so each card is
     // labelled with its trip instead.
-    let overlapping_trips = multiple_trips && trips_overlap(&dated_events);
+    let overlapping_trips = multiple_trips && trips_interleave(&dated_events);
     let show_trip_dividers = (multiple_trips || has_named_trip) && !overlapping_trips;
     let trip_name_for = |tid: &str| -> String {
         all_trips
             .iter()
             .find(|t| t.id == tid)
-            .map_or_else(|| "Upcoming Trip".to_owned(), |t| t.name.clone())
+            .map(|t| t.name.trim())
+            .filter(|n| !n.is_empty())
+            .map_or_else(|| "Upcoming Trip".to_owned(), str::to_owned)
     };
 
     // Everything happening now, the most recently started on top: a weekend
