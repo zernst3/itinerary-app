@@ -1,12 +1,12 @@
 //! Pure helpers for the signed-in timeline (`/timeline`): which events are
-//! happening now and how they stack, which trips overlap, and the rows of the
+//! happening now and how they stack, which trips interleave, and the rows of the
 //! list (trip dividers, events, gap notes). Kept free of Dioxus so the rules
 //! are unit tested. The family viewer (`docs/index.html`) mirrors the same
 //! rules in JavaScript; change both together.
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::models::ItineraryEvent;
+use crate::models::{EventType, ItineraryEvent};
 
 /// A free stretch longer than this between scheduled items gets a gap note.
 fn gap_note_threshold() -> Duration {
@@ -26,10 +26,20 @@ pub fn effective_end(event: &ItineraryEvent) -> Option<DateTime<Utc>> {
     Some(event.end_time.unwrap_or(start + default_length()))
 }
 
+/// Flights, trains, cars and transit: being on the move.
+fn is_transport(event: &ItineraryEvent) -> bool {
+    matches!(
+        event.event_type,
+        EventType::Flight | EventType::Train | EventType::Car | EventType::Transit
+    )
+}
+
 /// Every event happening at `now`, the most recently started first. A short
 /// trip inside a long stay (a weekend in Tallinn during two months in Riga)
-/// comes first and the stay that contains it follows. Events that start at
-/// the same moment put the shorter one first.
+/// comes first and the stay that contains it follows. Transport in progress
+/// always comes first: a hotel whose check-in time falls during a flight must
+/// not push the flight (and its live-tracking link) off the top. Events that
+/// start at the same moment put the shorter one first.
 #[must_use]
 pub fn ongoing_stack(events: &[ItineraryEvent], now: DateTime<Utc>) -> Vec<ItineraryEvent> {
     let mut ongoing: Vec<ItineraryEvent> = events
@@ -38,8 +48,9 @@ pub fn ongoing_stack(events: &[ItineraryEvent], now: DateTime<Utc>) -> Vec<Itine
         .cloned()
         .collect();
     ongoing.sort_by(|a, b| {
-        b.start_time
-            .cmp(&a.start_time)
+        is_transport(b)
+            .cmp(&is_transport(a))
+            .then_with(|| b.start_time.cmp(&a.start_time))
             .then_with(|| effective_end(a).cmp(&effective_end(b)))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -56,34 +67,30 @@ pub fn next_upcoming(events: &[ItineraryEvent], now: DateTime<Utc>) -> Option<It
         .cloned()
 }
 
-/// Whether the time spans of two different trips overlap (each trip spans
-/// from its first event's start to its last event's end). When they do,
-/// dividers between trips would flip back and forth, so the list labels each
-/// card with its trip instead.
+/// Whether trips interleave: in start order, a trip comes back after a
+/// different trip (Riga, then a Tallinn trip, then Riga again). Trip dividers
+/// would then flip back and forth, so the list labels each card with its trip
+/// instead. Trips that merely touch at a boundary (checkout after the next
+/// trip's flight leaves) do not interleave and keep their dividers.
 #[must_use]
-pub fn trips_overlap(events: &[ItineraryEvent]) -> bool {
-    let mut spans: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
-    let mut trip_ids: Vec<&str> = Vec::new();
-    for event in events {
-        let (Some(start), Some(end)) = (event.start_time, effective_end(event)) else {
+pub fn trips_interleave(events: &[ItineraryEvent]) -> bool {
+    let mut dated: Vec<&ItineraryEvent> =
+        events.iter().filter(|e| e.start_time.is_some()).collect();
+    dated.sort_by_key(|e| e.start_time);
+    let mut finished: Vec<&str> = Vec::new();
+    let mut current: Option<&str> = None;
+    for event in dated {
+        let trip = event.trip_id.as_str();
+        if current == Some(trip) {
             continue;
-        };
-        if let Some(i) = trip_ids.iter().position(|t| *t == event.trip_id) {
-            let span = &mut spans[i];
-            span.0 = span.0.min(start);
-            span.1 = span.1.max(end);
-        } else {
-            trip_ids.push(event.trip_id.as_str());
-            spans.push((start, end));
         }
-    }
-    spans.sort();
-    let mut latest_end: Option<DateTime<Utc>> = None;
-    for (start, end) in spans {
-        if latest_end.is_some_and(|e| start < e) {
+        if finished.contains(&trip) {
             return true;
         }
-        latest_end = Some(latest_end.map_or(end, |e| e.max(end)));
+        if let Some(prev) = current {
+            finished.push(prev);
+        }
+        current = Some(trip);
     }
     false
 }
@@ -126,7 +133,8 @@ pub fn build_rows(
         rows.push(TimelineRow::Event(Box::new(event.clone())));
 
         if let Some(end) = event.end_time.or(event.start_time) {
-            if covered.is_none_or(|(c, _)| end > c) {
+            // `>=`: on a tie the later event is the "from" place, as before.
+            if covered.is_none_or(|(c, _)| end >= c) {
                 covered = Some((end, event));
             }
         }
@@ -303,6 +311,18 @@ mod tests {
     }
 
     #[test]
+    fn a_flight_in_progress_stays_on_top_of_a_hotel_checked_in_during_it() {
+        let mut flight = event("flight", "t", "Riga", at(1, 1, 8), Some(at(1, 1, 20)));
+        flight.event_type = EventType::Flight;
+        let hotel = event("hotel", "t", "Lisbon", at(1, 1, 15), Some(at(1, 4, 11)));
+        let events = vec![flight, hotel];
+        assert_eq!(
+            ids(&ongoing_stack(&events, at(1, 1, 16))),
+            ["flight", "hotel"]
+        );
+    }
+
+    #[test]
     fn up_next_is_the_earliest_future_start_whatever_the_order() {
         let mut events = riga_with_tallinn("baltics");
         events.reverse();
@@ -356,18 +376,61 @@ mod tests {
     }
 
     #[test]
-    fn trips_that_overlap_in_time_are_detected() {
-        assert!(trips_overlap(&riga_with_tallinn("tallinn-weekend")));
+    fn a_trip_inside_another_trip_interleaves() {
+        assert!(trips_interleave(&riga_with_tallinn("tallinn-weekend")));
     }
 
     #[test]
-    fn one_trip_or_trips_in_sequence_do_not_overlap() {
-        assert!(!trips_overlap(&riga_with_tallinn("baltics")));
+    fn one_trip_or_trips_in_sequence_do_not_interleave() {
+        assert!(!trips_interleave(&riga_with_tallinn("baltics")));
         let sequential = vec![
             event("a", "italy", "Rome", at(1, 1, 10), Some(at(1, 9, 10))),
             event("b", "baltics", "Riga", at(1, 10, 10), Some(at(1, 20, 10))),
         ];
-        assert!(!trips_overlap(&sequential));
+        assert!(!trips_interleave(&sequential));
+    }
+
+    #[test]
+    fn trips_touching_at_checkout_keep_their_dividers() {
+        // The hotel checkout (11:00) is after the next trip's flight (08:00).
+        let events = vec![
+            event(
+                "rome-hotel",
+                "italy",
+                "Rome",
+                at(6, 5, 14),
+                Some(at(6, 10, 11)),
+            ),
+            event(
+                "flight",
+                "baltics",
+                "Rome",
+                at(6, 10, 8),
+                Some(at(6, 10, 12)),
+            ),
+            event(
+                "riga",
+                "baltics",
+                "Riga",
+                at(6, 10, 15),
+                Some(at(6, 20, 11)),
+            ),
+        ];
+        assert!(!trips_interleave(&events));
+    }
+
+    #[test]
+    fn a_tie_on_end_time_names_the_later_event_as_the_gap_start() {
+        let events = vec![
+            event("a", "t", "Rome", at(1, 1, 10), Some(at(1, 1, 12))),
+            event("b", "t", "Florence", at(1, 1, 12), None),
+            event("c", "t", "Pisa", at(1, 1, 20), Some(at(1, 1, 22))),
+        ];
+        let rows = build_rows(&events, false, str::to_owned);
+        assert_eq!(
+            notes(&rows),
+            ["Gap: Florence → Pisa: 8 hour(s) between scheduled items."]
+        );
     }
 
     #[test]
