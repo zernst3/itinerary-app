@@ -8,7 +8,7 @@ It gives family and friends a single passphrase-protected live page showing **"R
 
 ## Highlights
 
-- **End-to-End Encrypted Family Viewer (`/`):** Unlocked in the browser with a shared passphrase (AES-256-GCM + PBKDF2-SHA256) — no accounts required for family. Shows live **"Right Now"** and **"Up Next"** cards (events that overlap stack, transport in progress first, then the most recently started: a weekend trip above the long stay it sits inside, under "Also ongoing"), a trip drop-down (all trips or one), multi-trip chronological timeline breaks (when trips interleave, e.g. a separate weekend trip inside a long stay, each card gets a trip label instead), local timezones, map links, and optional one-tap push notifications.
+- **End-to-End Encrypted Family Viewer (`/`):** Unlocked in the browser with a shared passphrase (AES-256-GCM + PBKDF2-SHA256) — no accounts required for family. Shows live **"Right Now"** and **"Up Next"** cards (events that overlap stack, transport in progress first, then the most recently started: a weekend trip above the long stay it sits inside, under "Also ongoing"), a trip drop-down (all trips or one), multi-trip chronological timeline breaks (when trips interleave, e.g. a separate weekend trip inside a long stay, each card gets a trip label instead), local timezones, map links, one-tap **Add to calendar** on every event (`.ics` for Apple/Outlook/phone calendars, or Google Calendar; built in the browser, no sign-in), and optional one-tap push notifications.
 - **Forward-to-Add AI Email Inbox:** Forward flight, train, bus, or hotel confirmations (or email free-text travel notes) to your private ingest address. Gemini extracts **WHO / WHAT / WHERE / WHEN**, checks continuity across your recent trips, and either auto-publishes with an **"Itinerary Updated"** reply or replies right in the same email thread with **"Needs Review"**, a `#1` recommendation, and runner-up options — just reply **`yes`**, **`new trip: <name>`**, or free text.
 - **Mobile PWA & Traveler Quick Check-In (`/admin`):** Installable on Android/iOS home screens with one-tap access between the family view and the passwordless OTP-protected Admin Console. Automated arrival reminders prompt **"Have you landed yet?"** with four one-tap responses (**Arrived**, **Delayed** with optional ETA/note, **Changed**, or **Canceled**) that immediately update the live itinerary and notify subscribed family devices.
 - **Privacy & Security by Design:**
@@ -36,7 +36,7 @@ It gives family and friends a single passphrase-protected live page showing **"R
    - Family viewer: `http://localhost:8080/`
    - Admin console: `http://localhost:8080/admin`
    - Local time-travel preview: `http://localhost:8080/?preview=1` (includes a localhost-only **Preview Time Simulator** to scrub to any future travel day/time)
-3. Run the full quality gate (`fmt`, `clippy -D warnings`, unit/integration tests, and `wasm32` build check):
+3. Run the full quality gate (`fmt`, `clippy -D warnings`, unit/integration tests, `wasm32` build check, and the family viewer's Node.js tests):
    ```bash
    ./scripts/gate.sh
    ```

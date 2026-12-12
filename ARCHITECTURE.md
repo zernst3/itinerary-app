@@ -75,6 +75,7 @@ src/
     api.rs                # Shared WASM HTTP client helpers
 docs/
   index.html              # Encrypted family viewer PWA (served at /)
+  calendar.js             # Per-event .ics + Google Calendar link builder (served at /calendar.js)
   manifest.json, sw.js    # Family PWA manifest & Web Push service worker
   robots.txt              # Disallow: / (search engine opt-out)
   icons/                  # 192x192, 512x512, maskable, and Apple Touch PNG icons
@@ -157,6 +158,7 @@ Inbound mail forwarded to `trips@<MAILGUN_DOMAIN>` is routed by Mailgun to `POST
 - **Browser Decryption (`docs/index.html`):** Family enters the shared passphrase once (cached in `localStorage` or unlocked via `#pass=<passphrase>`). Decryption happens entirely client-side via `window.crypto.subtle`.
 - **Unified Navigation:** `/` provides a one-tap **Traveler Admin Sign In →** (auto-upgrading to **Open Admin Console →** when a JWT is present) on the unlock screen, an **Admin** button in the unlocked header, and `/login` links back to `/`.
 - **Preview Time Simulator:** Enabled exclusively on `localhost` / `127.0.0.1` so family never sees simulator controls.
+- **Add to Calendar (`docs/calendar.js`):** Every event card offers **Apple / Outlook (.ics)** and **Google Calendar ↗**. Both are built in the browser from the event the viewer already decrypted, so they need no sign-in and can expose nothing the viewer could not already see; the server never sees which events are added. The `.ics` is one RFC 5545 `VEVENT` with a stable `UID` (`<event id>@itinerary-app`, so adding an event again updates it), `TRANSP:TRANSPARENT` (the traveler's plans never block the viewer's free/busy), and never the `booking_ref`. Timed events are exact UTC instants that each calendar shows in the viewer's own zone; the event's local start/end time and IANA zone are written into the description. An event that is not transport and runs from local midnight to local midnight in its own zone (or starts at local midnight with no end) becomes an all-day date. Tested by `node --test tests/js/*.test.cjs` (gate step 5).
 
 ---
 
@@ -178,7 +180,7 @@ Inbound mail forwarded to `trips@<MAILGUN_DOMAIN>` is routed by Mailgun to `POST
 | Method & Path | Auth | Purpose |
 | :--- | :--- | :--- |
 | `GET /healthz` | Public | Container liveness probe (`200 ok`) |
-| `GET /`, `/manifest.json`, `/sw.js`, `/robots.txt`, `/favicon.ico` | Public | Encrypted family viewer PWA & static assets |
+| `GET /`, `/manifest.json`, `/sw.js`, `/calendar.js`, `/robots.txt`, `/favicon.ico` | Public | Encrypted family viewer PWA & static assets |
 | `GET /itinerary.enc.json` | Public (ciphertext) | Latest AES-256-GCM encrypted itinerary snapshot (`no-store`) |
 | `GET /login`, `/admin`, `/timeline` | Public SSR / Client JWT | Dioxus 0.7 fullstack UI routes |
 | `GET /api/auth/mode` | Public | Reports whether `LOCAL_DEV=true` |
@@ -280,8 +282,9 @@ Self-contained Azure provisioning (`terraform init && terraform apply`) creates:
 CARGO_BUILD_JOBS=2 ./scripts/gate.sh
 ```
 
-`./scripts/gate.sh` enforces four checks before every merge:
+`./scripts/gate.sh` enforces five checks before every merge:
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --all-targets -- -D warnings`
 3. `cargo test -q` (unit & router integration tests covering encryption, scrubbing, merge policies, Mailgun HMAC/DMARC/urlencoded/multipart/HTML parsing, multi-turn email threads, trip-decision resolution, lookback filtering, check-in reminder state machine, and backups)
 4. `cargo check --target wasm32-unknown-unknown --no-default-features --features web`
+5. `node --test tests/js/*.test.cjs` (family viewer JavaScript: the `.ics` / Google Calendar builder; needs Node.js)
