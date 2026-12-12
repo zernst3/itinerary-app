@@ -324,6 +324,21 @@
       margin: 0;
       padding: 0.45rem 0.6rem;
     }
+    .cal-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+      margin-top: 0.75rem;
+    }
+    .cal-actions .meta-label { flex-basis: 100%; margin: 0; font-size: 0.85rem; }
+    .cal-actions .btn {
+      display: inline-flex;
+      align-items: center;
+      min-height: 2.35rem;
+      box-sizing: border-box;
+      text-decoration: none;
+    }
     .hidden { display: none; }
     .gate-card { max-width: 420px; margin: 4rem auto; }
   </style>
@@ -396,6 +411,7 @@
     </div>
   </div>
 
+  <script src="calendar.js"></script>
   <script>
     const STORAGE_KEY = 'itinerary_viewer_passphrase';
     let decryptedPayload = null;
@@ -736,8 +752,48 @@
             ${tracker ? `<div><a class="maps-link" href="${tracker.url}" target="_blank" rel="noopener noreferrer">${escapeHtml(tracker.label)}</a></div>` : ''}
           </div>
           ${ev.details ? `<div class="notes">${escapeHtml(ev.details)}</div>` : ''}
+          ${calendarActionsHtml(ev)}
         </div>
       `;
+    }
+
+    function travelerName() {
+      return (decryptedPayload && decryptedPayload.traveler_name) || 'Zach';
+    }
+
+    // "Add to calendar" for one event, built in the browser from the event
+    // this viewer already decrypted (docs/calendar.js). Hidden if that script
+    // failed to load (e.g. offline from the service-worker cache).
+    function calendarActionsHtml(ev) {
+      const cal = window.ItineraryCalendar;
+      if (!cal || !ev.start_time) return '';
+      const google = cal.googleCalendarUrl(ev, { travelerName: travelerName() });
+      return `
+        <div class="cal-actions">
+          <span class="meta-label">Add to your calendar:</span>
+          <button class="btn btn-secondary btn-sm" type="button" data-ics-event="${escapeHtml(ev.id)}">\u{1F4C5} Apple / Outlook (.ics)</button>
+          ${google ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(google)}" target="_blank" rel="noopener noreferrer">Google Calendar \u2197</a>` : ''}
+        </div>
+      `;
+    }
+
+    function downloadEventIcs(eventId) {
+      const cal = window.ItineraryCalendar;
+      if (!cal || !decryptedPayload) return;
+      const ev = (decryptedPayload.events || []).find(e => String(e.id) === eventId);
+      if (!ev) return;
+      const ics = cal.buildIcs(ev, { travelerName: travelerName() });
+      if (!ics) return;
+      const blob = new Blob([ics], { type: 'text/calendar;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = cal.icsFilename(ev);
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
     }
 
     function renderAll() {
@@ -1178,6 +1234,16 @@
         statusEl.style.color = '#f87171';
         statusEl.textContent = msg;
         fetch('/api/push/log-error', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'family', error: msg, user_agent: navigator.userAgent }) }).catch(() => {});
+      }
+    });
+
+    document.getElementById('timeline-list').addEventListener('click', e => {
+      const btn = e.target.closest('[data-ics-event]');
+      if (!btn) return;
+      try {
+        downloadEventIcs(btn.getAttribute('data-ics-event'));
+      } catch (err) {
+        reportClientError('viewer:calendar', String(err && err.message || err));
       }
     });
 

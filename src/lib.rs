@@ -1305,6 +1305,10 @@ pub mod server {
                 get(|| family_doc_asset_handler("docs/sw.js", "application/javascript")),
             )
             .route(
+                "/calendar.js",
+                get(|| family_doc_asset_handler("docs/calendar.js", "application/javascript")),
+            )
+            .route(
                 "/robots.txt",
                 get(|| family_doc_asset_handler("docs/robots.txt", "text/plain; charset=utf-8")),
             )
@@ -1418,6 +1422,41 @@ pub mod server {
             let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
             let _router = build_api_router(db);
             let _ = std::fs::remove_file(tmp);
+        }
+
+        /// The family viewer loads its "Add to calendar" builder from
+        /// `/calendar.js` with no sign-in, like `/sw.js`.
+        #[tokio::test]
+        async fn serves_calendar_script_publicly() {
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_router_test_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let router = build_api_router(db);
+            let response = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/calendar.js")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let _ = std::fs::remove_file(tmp);
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().get(header::CONTENT_TYPE).unwrap(),
+                "application/javascript"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(text.contains("ItineraryCalendar"));
         }
     }
 }
