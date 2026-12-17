@@ -306,8 +306,33 @@ pub mod mailgun_webhook {
         }
     }
 
+    /// Strip trailing mobile email client signatures (e.g. `Get Outlook for
+    /// Android`, `Sent from my iPhone`, or standard `--` separators) so short
+    /// reply commands like `"yes"` or `"discard"` match cleanly from phones.
+    fn strip_mobile_signature(reply: &str) -> String {
+        let mut kept: Vec<&str> = Vec::new();
+        for line in reply.lines() {
+            let trimmed = line.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let is_sig = trimmed == "--"
+                || trimmed == "---"
+                || lower.starts_with("get outlook for ")
+                || lower.starts_with("get [outlook for ")
+                || lower.starts_with("sent from my ")
+                || lower.starts_with("sent from mail for ")
+                || lower.starts_with("sent from outlook")
+                || lower.starts_with("sent via ");
+            if is_sig {
+                break;
+            }
+            kept.push(line);
+        }
+        kept.join("\n").trim().to_owned()
+    }
+
     fn is_discard_command(reply: &str) -> bool {
-        let lower = reply
+        let cleaned = strip_mobile_signature(reply);
+        let lower = cleaned
             .trim()
             .trim_end_matches(['.', '!'])
             .trim()
@@ -323,7 +348,8 @@ pub mod mailgun_webhook {
     /// Intentionally does NOT match longer sentences with caveats so custom
     /// free-text replies always flow through Gemini.
     fn is_accept_top_recommendation(reply: &str) -> bool {
-        let lower = reply
+        let cleaned = strip_mobile_signature(reply);
+        let lower = cleaned
             .trim()
             .trim_end_matches(['.', '!'])
             .trim()
@@ -356,7 +382,8 @@ pub mod mailgun_webhook {
 
     /// Parse explicit `"new trip: <Name>"` / `"create trip: <Name>"` commands.
     fn extract_explicit_new_trip_command(reply: &str) -> Option<String> {
-        let trimmed = reply.trim();
+        let cleaned = strip_mobile_signature(reply);
+        let trimmed = cleaned.trim();
         let lower = trimmed.to_ascii_lowercase();
         for prefix in ["new trip:", "create trip:", "create new trip:"] {
             if lower.starts_with(prefix) {
@@ -650,6 +677,7 @@ pub mod mailgun_webhook {
         incoming_msg_id: &'a str,
         prior_msg_ids: &'a [String],
         active_thread_id: Option<&'a str>,
+        allow_edit_cancel: bool,
     }
 
     async fn publish_and_reply_updated(
@@ -657,8 +685,12 @@ pub mod mailgun_webhook {
         incoming: Vec<IncomingEvent>,
         ctx: &PublishReplyContext<'_>,
     ) -> axum::response::Response {
-        let report =
-            apply_incoming_events_with_policy(ctx.existing, incoming, &ctx.resolved.id, false);
+        let report = apply_incoming_events_with_policy(
+            ctx.existing,
+            incoming,
+            &ctx.resolved.id,
+            ctx.allow_edit_cancel,
+        );
         for event in &report.saved_events {
             if let Err(e) = db.save_event(event.clone()).await {
                 tracing::error!("Failed to save parsed event: {e:?}");
@@ -1081,8 +1113,9 @@ pub mod mailgun_webhook {
                     .cloned()
                     .map(IncomingEvent::from_draft)
                     .collect();
+                let accepted_review = is_accept_top_recommendation(&email_body);
                 let conflicts = detect_policy_conflicts(&existing, &incoming);
-                if conflicts.is_empty() {
+                if conflicts.is_empty() || accepted_review {
                     let chosen_decision = explicit_new_trip
                         .as_ref()
                         .or(thread.suggested_trip.as_ref());
@@ -1103,6 +1136,7 @@ pub mod mailgun_webhook {
                         incoming_msg_id: &incoming_msg_id,
                         prior_msg_ids: &thread.message_ids,
                         active_thread_id: Some(&thread.id),
+                        allow_edit_cancel: accepted_review,
                     };
                     let _ = publish_and_reply_updated(&db, incoming, &ctx).await;
                     return;
@@ -1311,6 +1345,7 @@ pub mod mailgun_webhook {
                     incoming_msg_id: &incoming_msg_id,
                     prior_msg_ids: &prior_ids,
                     active_thread_id: active_thread.as_ref().map(|t| t.id.as_str()),
+                    allow_edit_cancel: false,
                 };
                 let _ = publish_and_reply_updated(&db, outcome.items, &ctx).await;
             }
@@ -1527,6 +1562,21 @@ pub mod mailgun_webhook {
             assert_eq!(
                 extract_explicit_new_trip_command("Yes, add it to Rome"),
                 None
+            );
+            // Mobile email client signatures appended after short replies must not break detection.
+            assert!(is_accept_top_recommendation(
+                "yes\n\nGet Outlook for Android"
+            ));
+            assert!(is_accept_top_recommendation(
+                "yes\nGet [Outlook for Android](https://aka.ms/AAb9ysg)"
+            ));
+            assert!(is_accept_top_recommendation("Yes!\n\nSent from my iPhone"));
+            assert!(is_discard_command("discard\n\nGet Outlook for Android"));
+            assert_eq!(
+                extract_explicit_new_trip_command(
+                    "new trip: Summerville Dec 2026\n\nGet Outlook for Android"
+                ),
+                Some("Summerville Dec 2026".to_owned())
             );
         }
 
