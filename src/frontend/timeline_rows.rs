@@ -19,6 +19,24 @@ fn default_length() -> Duration {
     Duration::hours(2)
 }
 
+/// Maximum gap after a stay's earliest check-in time during which an arriving
+/// transport is treated as the arrival for that stay (forward chronology).
+fn checkin_arrival_window() -> Duration {
+    Duration::hours(12)
+}
+
+/// Maximum gap before a stay's checkout deadline during which a departing
+/// transport is treated as leaving that stay early (reverse chronology).
+fn checkout_departure_window() -> Duration {
+    Duration::hours(12)
+}
+
+/// Guard so a departing transport on a short 1-night stay is never mistaken
+/// for an arriving transport on the previous evening.
+fn checkout_guard_window() -> Duration {
+    Duration::hours(6)
+}
+
 /// The moment an event stops being "happening now".
 #[must_use]
 pub fn effective_end(event: &ItineraryEvent) -> Option<DateTime<Utc>> {
@@ -34,6 +52,79 @@ fn is_transport(event: &ItineraryEvent) -> bool {
     )
 }
 
+/// Effective `(start, end)` window for `event` given all scheduled events:
+///
+/// - For non-stays, this is simply `(start_time, effective_end)`.
+/// - For a `Stay` (`EventType::Accommodation`), hotel/Airbnb check-in is an
+///   *earliest* check-in window and checkout is a *latest* checkout deadline:
+///   - **Forward (late arrival):** if a transport arrives after `stay.start`
+///     within 12 hours (and before checkout, and does not depart within 6 hours
+///     of checkout), the stay effectively starts when that transport arrives.
+///   - **Reverse (early departure):** if a transport departs before `stay.end`
+///     within 12 hours (and after the effective start), the stay effectively
+///     ends when that transport departs.
+#[must_use]
+pub fn effective_window(
+    event: &ItineraryEvent,
+    all_events: &[ItineraryEvent],
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let start = event.start_time?;
+    let end = effective_end(event)?;
+    if event.event_type != EventType::Accommodation {
+        return Some((start, end));
+    }
+
+    let mut eff_start = start;
+    for other in all_events {
+        if other.id == event.id || !is_transport(other) {
+            continue;
+        }
+        let (Some(ts), Some(te)) = (other.start_time, effective_end(other)) else {
+            continue;
+        };
+        if te > eff_start
+            && te < end
+            && (te - start) <= checkin_arrival_window()
+            && ts < end - checkout_guard_window()
+        {
+            eff_start = te;
+        }
+    }
+
+    let mut eff_end = end;
+    for other in all_events {
+        if other.id == event.id || !is_transport(other) {
+            continue;
+        }
+        let Some(ts) = other.start_time else {
+            continue;
+        };
+        if ts > eff_start && ts < eff_end && (end - ts) <= checkout_departure_window() {
+            eff_end = ts;
+        }
+    }
+
+    Some((eff_start, eff_end))
+}
+
+/// Sort `events` into true chronological order: a `Stay` whose earliest
+/// check-in opens before an arriving same-day transport sorts right *after*
+/// that transport, while staying *before* an early checkout-day departure.
+pub fn sort_chronological(events: &mut [ItineraryEvent]) {
+    let snapshot = events.to_vec();
+    events.sort_by(|a, b| {
+        let a_eff = effective_window(a, &snapshot).map(|(s, _)| s);
+        let b_eff = effective_window(b, &snapshot).map(|(s, _)| s);
+        let a_is_stay = a.event_type == EventType::Accommodation;
+        let b_is_stay = b.event_type == EventType::Accommodation;
+        a_eff
+            .cmp(&b_eff)
+            .then_with(|| a_is_stay.cmp(&b_is_stay))
+            .then_with(|| a.start_time.cmp(&b.start_time))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 /// Every event happening at `now`, the most recently started first. A short
 /// trip inside a long stay (a weekend in Tallinn during two months in Riga)
 /// comes first and the stay that contains it follows. Transport in progress
@@ -44,7 +135,10 @@ fn is_transport(event: &ItineraryEvent) -> bool {
 pub fn ongoing_stack(events: &[ItineraryEvent], now: DateTime<Utc>) -> Vec<ItineraryEvent> {
     let mut ongoing: Vec<ItineraryEvent> = events
         .iter()
-        .filter(|e| e.is_active_at(now))
+        .filter(|e| {
+            e.is_active_at(now)
+                && effective_window(e, events).is_some_and(|(_, eff_end)| now <= eff_end)
+        })
         .cloned()
         .collect();
     ongoing.sort_by(|a, b| {
@@ -62,9 +156,17 @@ pub fn ongoing_stack(events: &[ItineraryEvent], now: DateTime<Utc>) -> Vec<Itine
 pub fn next_upcoming(events: &[ItineraryEvent], now: DateTime<Utc>) -> Option<ItineraryEvent> {
     events
         .iter()
-        .filter(|e| e.start_time.is_some_and(|s| s > now))
-        .min_by_key(|e| e.start_time)
-        .cloned()
+        .filter_map(|e| {
+            let (eff_start, _) = effective_window(e, events)?;
+            (eff_start > now).then_some((eff_start, e.event_type == EventType::Accommodation, e))
+        })
+        .min_by(|(sa, stay_a, ea), (sb, stay_b, eb)| {
+            sa.cmp(sb)
+                .then_with(|| stay_a.cmp(stay_b))
+                .then_with(|| ea.start_time.cmp(&eb.start_time))
+                .then_with(|| ea.id.cmp(&eb.id))
+        })
+        .map(|(_, _, e)| e.clone())
 }
 
 /// Whether trips interleave: in start order, a trip comes back after a
@@ -74,12 +176,15 @@ pub fn next_upcoming(events: &[ItineraryEvent], now: DateTime<Utc>) -> Option<It
 /// trip's flight leaves) do not interleave and keep their dividers.
 #[must_use]
 pub fn trips_interleave(events: &[ItineraryEvent]) -> bool {
-    let mut dated: Vec<&ItineraryEvent> =
-        events.iter().filter(|e| e.start_time.is_some()).collect();
-    dated.sort_by_key(|e| e.start_time);
+    let mut dated: Vec<ItineraryEvent> = events
+        .iter()
+        .filter(|e| e.start_time.is_some())
+        .cloned()
+        .collect();
+    sort_chronological(&mut dated);
     let mut finished: Vec<&str> = Vec::new();
     let mut current: Option<&str> = None;
-    for event in dated {
+    for event in &dated {
         let trip = event.trip_id.as_str();
         if current == Some(trip) {
             continue;
@@ -448,5 +553,64 @@ mod tests {
             })
             .collect();
         assert_eq!(dividers, ["Trip italy", "Trip baltics"]);
+    }
+
+    #[test]
+    fn stay_sorts_after_late_same_day_arrival_and_before_early_checkout_departure() {
+        // Forward + reverse on a 1-night stay:
+        // - Stay check-in opens Dec 28 16:00, check-out by Dec 29 11:00
+        // - Arriving flight Dec 28 17:24 -> 19:30 (after 16:00 check-in opens)
+        // - Departing flight Dec 29 08:30 -> 10:30 (before 11:00 check-out)
+        let mut stay = event(
+            "stay-bk",
+            "t",
+            "Brooklyn",
+            at(12, 28, 16),
+            Some(at(12, 29, 11)),
+        );
+        stay.event_type = EventType::Accommodation;
+        let mut arrive = event(
+            "flight-in",
+            "t",
+            "LGA",
+            at(12, 28, 17),
+            Some(at(12, 28, 19)),
+        );
+        arrive.event_type = EventType::Flight;
+        let mut depart = event(
+            "flight-out",
+            "t",
+            "BOS",
+            at(12, 29, 8),
+            Some(at(12, 29, 10)),
+        );
+        depart.event_type = EventType::Flight;
+
+        let mut events = vec![stay.clone(), arrive.clone(), depart.clone()];
+        sort_chronological(&mut events);
+        let ids: Vec<&str> = events.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["flight-in", "stay-bk", "flight-out"]);
+
+        // Forward: while in flight arriving (18:00 Dec 28), the arriving flight stays on top.
+        let during_arrival: Vec<String> = ongoing_stack(&events, at(12, 28, 18))
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(during_arrival, ["flight-in", "stay-bk"]);
+
+        // After landing (20:00 Dec 28), the stay is ongoing.
+        let during_stay: Vec<String> = ongoing_stack(&events, at(12, 28, 20))
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(during_stay, ["stay-bk"]);
+
+        // Reverse: while on the departing flight (09:00 Dec 29, before 11:00 checkout),
+        // the stay is already completed and only the departing flight is ongoing.
+        let during_departure: Vec<String> = ongoing_stack(&events, at(12, 29, 9))
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(during_departure, ["flight-out"]);
     }
 }

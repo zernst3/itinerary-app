@@ -5,9 +5,9 @@ use dioxus::prelude::*;
 use crate::frontend::api;
 use crate::frontend::login::get_token;
 use crate::frontend::timeline_rows::{
-    build_rows, next_upcoming, ongoing_stack, trips_interleave, TimelineRow,
+    build_rows, next_upcoming, ongoing_stack, sort_chronological, trips_interleave, TimelineRow,
 };
-use crate::models::{EventStatus, ItineraryEvent, Trip, TripNotes};
+use crate::models::{EventStatus, EventType, ItineraryEvent, Trip, TripNotes};
 use crate::routes::Route;
 
 /// The trip drop-down's value for "every trip".
@@ -108,11 +108,12 @@ pub fn Timeline() -> Element {
         .iter()
         .filter(|e| e.status != EventStatus::Canceled)
         .collect();
-    let all_dated: Vec<ItineraryEvent> = scheduled_events
+    let mut all_dated: Vec<ItineraryEvent> = scheduled_events
         .iter()
         .filter(|e| e.start_time.is_some())
         .map(|e| (*e).clone())
         .collect();
+    sort_chronological(&mut all_dated);
     let undated_count = scheduled_events.len().saturating_sub(all_dated.len());
 
     // Trips that have dated events, in the order their first event starts
@@ -396,6 +397,9 @@ pub fn Timeline() -> Element {
                                         div { class: "{card_class}",
                                             div { class: "event-time",
                                                 span { class: "time-pair",
+                                                    if event.event_type == EventType::Accommodation {
+                                                        span { "Check-in from " }
+                                                    }
                                                     if let Some(yt) = time_yours {
                                                         span { "{time_primary}" }
                                                         span { class: "your-time", "({yt})" }
@@ -414,7 +418,11 @@ pub fn Timeline() -> Element {
                                             }
                                             if let Some((end_p, end_y)) = end_parts {
                                                 div { class: "muted-line",
-                                                    "Ends: "
+                                                    if event.event_type == EventType::Accommodation {
+                                                        "Check-out by "
+                                                    } else {
+                                                        "Ends: "
+                                                    }
                                                     span { class: "time-pair",
                                                         if let Some(ey) = end_y {
                                                             span { "{end_p}" }
