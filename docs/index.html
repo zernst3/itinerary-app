@@ -680,8 +680,57 @@
       return true;
     }
 
+    const CHECKIN_ARRIVAL_WINDOW_MS = 12 * 3600000;
+    const CHECKOUT_DEPARTURE_WINDOW_MS = 12 * 3600000;
+    const CHECKOUT_GUARD_WINDOW_MS = 6 * 3600000;
+
     function eventEndMs(ev) {
       return ev.end_time ? Date.parse(ev.end_time) : (Date.parse(ev.start_time) + 7200000);
+    }
+
+    // Mirrors effective_window in src/frontend/timeline_rows.rs:
+    // - Forward: a Stay whose check-in opens before an arriving transport on
+    //   check-in day effectively starts when that transport arrives.
+    // - Reverse: a Stay whose checkout is after an early departing transport on
+    //   checkout day effectively ends when that transport departs.
+    function effectiveWindow(ev, allEvents) {
+      const start = Date.parse(ev.start_time);
+      const end = eventEndMs(ev);
+      if ((ev.event_type || '').toLowerCase() !== 'accommodation') {
+        return { start, end };
+      }
+      let effStart = start;
+      for (const other of allEvents) {
+        if (other.id === ev.id || !isTransport(other) || !other.start_time) continue;
+        const ts = Date.parse(other.start_time);
+        const te = eventEndMs(other);
+        if (te > effStart && te < end && (te - start) <= CHECKIN_ARRIVAL_WINDOW_MS && ts < (end - CHECKOUT_GUARD_WINDOW_MS)) {
+          effStart = te;
+        }
+      }
+      let effEnd = end;
+      for (const other of allEvents) {
+        if (other.id === ev.id || !isTransport(other) || !other.start_time) continue;
+        const ts = Date.parse(other.start_time);
+        if (ts > effStart && ts < effEnd && (end - ts) <= CHECKOUT_DEPARTURE_WINDOW_MS) {
+          effEnd = ts;
+        }
+      }
+      return { start: effStart, end: effEnd };
+    }
+
+    function sortForTimeline(events) {
+      const wins = new Map(events.map(e => [e.id, effectiveWindow(e, events)]));
+      return events.slice().sort((a, b) => {
+        const wa = wins.get(a.id);
+        const wb = wins.get(b.id);
+        const aStay = (a.event_type || '').toLowerCase() === 'accommodation';
+        const bStay = (b.event_type || '').toLowerCase() === 'accommodation';
+        return (wa.start - wb.start) ||
+          (Number(aStay) - Number(bStay)) ||
+          (Date.parse(a.start_time) - Date.parse(b.start_time)) ||
+          String(a.id).localeCompare(String(b.id));
+      });
     }
 
     // Everything happening at nowMs, the most recently started first: a weekend
@@ -693,7 +742,8 @@
       return events
         .filter(e => {
           const s = Date.parse(e.start_time);
-          return s <= nowMs && nowMs <= eventEndMs(e);
+          const w = effectiveWindow(e, events);
+          return s <= nowMs && nowMs <= w.end;
         })
         .sort((a, b) =>
           (Number(isTransport(b)) - Number(isTransport(a))) ||
@@ -707,10 +757,7 @@
     // flip back and forth. Trips that only touch at a boundary do not.
     // Mirrors trips_interleave in src/frontend/timeline_rows.rs.
     function tripsInterleave(events) {
-      const sorted = events
-        .filter(e => e.start_time)
-        .slice()
-        .sort((a, b) => Date.parse(a.start_time) - Date.parse(b.start_time));
+      const sorted = sortForTimeline(events.filter(e => e.start_time));
       const finished = new Set();
       let current = null;
       for (const e of sorted) {
@@ -733,16 +780,17 @@
       const tracker = liveTrackerLink(ev);
       const place = placeText(ev);
       const pastStyle = isPast ? 'opacity: 0.78;' : '';
+      const isStay = (ev.event_type || '').toLowerCase() === 'accommodation';
       return `
         <div class="card ${isLive ? 'live' : (isOngoing ? 'ongoing' : '')}" style="${pastStyle}">
           <div class="row-top">
-            <div class="muted">${formatTimeHtml(ev.start_time, ev.timezone)}${isPast ? ' · Completed' : ''}</div>
+            <div class="muted">${isStay ? 'Check-in from ' : ''}${formatTimeHtml(ev.start_time, ev.timezone)}${isPast ? ' · Completed' : ''}</div>
             <span class="${b.cls}">${escapeHtml(b.label)}</span>
           </div>
           ${tripChip(tripLabel)}
           <div class="title">${escapeHtml(ev.title)}</div>
           ${ev.status_note ? `<div class="status-note-pill">${escapeHtml(ev.status_note)}</div>` : ''}
-          ${ev.end_time ? `<div class="muted" style="margin-bottom:0.35rem;">Ends: ${formatTimeHtml(ev.end_time, arrivalTimezone(ev))}</div>` : ''}
+          ${ev.end_time ? `<div class="muted" style="margin-bottom:0.35rem;">${isStay ? 'Check-out by ' : 'Ends: '}${formatTimeHtml(ev.end_time, arrivalTimezone(ev))}</div>` : ''}
           <div class="meta-grid">
             <div><span class="meta-label">Where:</span>${escapeHtml(place)}</div>
             ${ev.provider ? `<div><span class="meta-label">Provider:</span>${escapeHtml(ev.provider)}</div>` : ''}
@@ -804,9 +852,10 @@
       document.getElementById('updated-line').textContent =
         `Last updated: ${formatTime(decryptedPayload.updated_at, '')}`;
 
-      const allEvents = (decryptedPayload.events || [])
-        .filter(e => e.start_time && (e.status || 'scheduled') !== 'canceled')
-        .sort((a, b) => Date.parse(a.start_time) - Date.parse(b.start_time));
+      const allEvents = sortForTimeline(
+        (decryptedPayload.events || [])
+          .filter(e => e.start_time && (e.status || 'scheduled') !== 'canceled')
+      );
       const tripNameById = new Map(
         (decryptedPayload.trips || []).map(t => [t.id, (t.name || '').trim() || 'Upcoming Trip'])
       );
@@ -859,7 +908,7 @@
       const active = ongoing[0] || null;
       const alsoOngoing = ongoing.slice(1);
       const ongoingIds = new Set(ongoing.map(e => e.id));
-      const next = events.find(e => Date.parse(e.start_time) > nowMs);
+      const next = events.find(e => effectiveWindow(e, events).start > nowMs);
 
       const heroEl = document.getElementById('hero-slot');
       if (active) {
