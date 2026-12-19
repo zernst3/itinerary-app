@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::backend::config::AppConfig;
 use crate::models::{
-    CheckInStatus, EventStatus, ItineraryEvent, PushSubscriptionRecord, VapidKeyResponse,
+    CheckInStatus, EventStatus, EventType, ItineraryEvent, PushSubscriptionRecord, VapidKeyResponse,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -83,7 +83,11 @@ pub fn evaluate_checkin_reminders(
         if ev.status == EventStatus::Canceled {
             continue;
         }
-        let Some(trigger_base) = ev.end_time.or(ev.start_time) else {
+        let Some(trigger_base) = (if ev.event_type == EventType::Accommodation {
+            ev.start_time.or(ev.end_time)
+        } else {
+            ev.end_time.or(ev.start_time)
+        }) else {
             continue;
         };
         eval.checked_events += 1;
@@ -109,7 +113,7 @@ pub fn evaluate_checkin_reminders(
                         event_id: ev.id.clone(),
                         title: ev.title.clone(),
                         prompt: format!(
-                            "Have you arrived/landed yet? Tap to check in for '{}'.",
+                            "Have you arrived/landed yet? Tap to mark '{}' as arrived.",
                             ev.title
                         ),
                     });
@@ -515,6 +519,34 @@ mod tests {
             evaluate_checkin_reminders(std::slice::from_ref(&ev), t3, policy)
                 .due
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn accommodation_triggers_on_start_time_and_arrival_copy_avoids_check_in() {
+        let mut stay = sample_flight();
+        stay.event_type = EventType::Accommodation;
+        stay.title = "Hotel Roma".to_owned();
+        stay.start_time = Some(Utc.with_ymd_and_hms(2026, 12, 19, 17, 0, 0).unwrap());
+        stay.end_time = Some(Utc.with_ymd_and_hms(2026, 12, 28, 15, 0, 0).unwrap());
+        let policy = ReminderPolicy::default();
+
+        // Before check-in start_time -> quiet.
+        let before = Utc.with_ymd_and_hms(2026, 12, 19, 16, 30, 0).unwrap();
+        assert!(
+            evaluate_checkin_reminders(std::slice::from_ref(&stay), before, policy)
+                .due
+                .is_empty()
+        );
+
+        // 10 minutes after check-in start_time (days before checkout end_time) -> fires!
+        let arrived = Utc.with_ymd_and_hms(2026, 12, 19, 17, 10, 0).unwrap();
+        let eval = evaluate_checkin_reminders(std::slice::from_ref(&stay), arrived, policy);
+        assert_eq!(eval.due.len(), 1);
+        assert!(
+            !eval.due[0].prompt.to_lowercase().contains("check in"),
+            "arrival prompt should say arrived, not check in: {}",
+            eval.due[0].prompt
         );
     }
 

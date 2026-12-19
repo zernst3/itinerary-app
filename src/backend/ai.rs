@@ -33,6 +33,7 @@ pub mod ai_client {
     /// email can never plant phishing URLs into the family viewer.
     const ALLOWED_TRACKING_DOMAINS: &[&str] = &[
         "flightaware.com",
+        "flightstats.com",
         "flightradar24.com",
         "flixbus.com",
         "amtrak.com",

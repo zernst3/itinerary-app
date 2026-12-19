@@ -120,7 +120,7 @@ pub fn Login() -> Element {
     rsx! {
         div { class: "container",
             div { class: "nav-header",
-                Link { to: Route::Timeline {}, class: "nav-link", "← Back to Timeline" }
+                a { href: "/", class: "nav-link", "← Back to Timeline" }
                 h2 { "Itinerary Access" }
             }
 

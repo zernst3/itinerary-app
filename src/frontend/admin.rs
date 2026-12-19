@@ -517,12 +517,12 @@ pub fn Admin() -> Element {
     rsx! {
         div { class: "container container-wide",
             div { class: "nav-header",
-                Link { to: Route::Timeline {}, class: "nav-link", "← View Timeline" }
+                a { href: "/", class: "nav-link", "← View Timeline" }
                 button {
                     class: "btn btn-secondary btn-sm",
                     onclick: move |_| {
                         clear_auth();
-                        navigator.push(Route::Timeline {});
+                        let _ = dioxus::document::eval("window.location.assign('/');");
                     },
                     "Exit Admin"
                 }
