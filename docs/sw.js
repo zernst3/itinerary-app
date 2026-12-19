@@ -1,4 +1,4 @@
-const CACHE_NAME = 'itinerary-viewer-v7';
+const CACHE_NAME = 'itinerary-viewer-v8';
 const ASSETS = [
   '/',
   '/manifest.json',
@@ -59,48 +59,64 @@ self.addEventListener('fetch', event => {
 });
 
 self.addEventListener('push', event => {
-  let payload = {
-    title: 'Travel Itinerary Update',
-    body: 'New live update posted on the itinerary. Tap to view.',
-    url: '/',
-    tag: 'itinerary-family-update'
-  };
-  if (event.data) {
-    try {
-      payload = Object.assign(payload, event.data.json());
-    } catch (_) {
-      const text = event.data.text();
-      if (text) payload.body = text;
+  event.waitUntil((async () => {
+    let payload = {
+      title: 'Travel Itinerary Update',
+      body: 'New live update posted on the itinerary. Tap to view.',
+      url: '/',
+      tag: 'itinerary-family-update'
+    };
+    if (event.data) {
+      try {
+        payload = Object.assign(payload, event.data.json());
+      } catch (_) {
+        const text = event.data.text();
+        if (text) payload.body = text;
+      }
+    } else {
+      // Payloadless VAPID wake push: fetch the latest non-sensitive notice.
+      try {
+        const resp = await fetch('/api/push/latest', { cache: 'no-store' });
+        if (resp.ok) {
+          const latest = await resp.json();
+          if (latest && latest.title && latest.body) {
+            payload = Object.assign(payload, latest);
+          }
+        }
+      } catch (_) {}
     }
-  }
-  event.waitUntil(
-    self.registration.showNotification(payload.title, {
+    await self.registration.showNotification(payload.title, {
       body: payload.body,
       icon: '/icons/icon-192.png',
       badge: '/icons/icon-192.png',
       tag: payload.tag || 'itinerary-family-update',
       renotify: true,
-      data: { url: payload.url || '/' }
-    })
-  );
+      data: { url: payload.url || '/', tag: payload.tag || '' }
+    });
+  })());
 });
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
-  event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async clientList => {
-      for (const client of clientList) {
-        if ('focus' in client) {
-          if ('navigate' in client && targetUrl) {
-            try { await client.navigate(targetUrl); } catch (_) {}
-          }
-          return client.focus();
+  const data = event.notification.data || {};
+  const targetUrl = data.url || '/';
+  const isUpdate = data.tag === 'app-updated';
+  event.waitUntil((async () => {
+    if (isUpdate) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map(k => caches.delete(k)));
+    }
+    const clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of clientList) {
+      if ('focus' in client) {
+        if ('navigate' in client && targetUrl) {
+          try { await client.navigate(targetUrl); } catch (_) {}
         }
+        return client.focus();
       }
-      if (self.clients.openWindow) {
-        return self.clients.openWindow(targetUrl);
-      }
-    })
-  );
+    }
+    if (self.clients.openWindow) {
+      return self.clients.openWindow(targetUrl);
+    }
+  })());
 });

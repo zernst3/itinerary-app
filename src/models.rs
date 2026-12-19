@@ -558,6 +558,40 @@ pub struct CheckInResponse {
     pub push_message: Option<String>,
 }
 
+/// Latest non-sensitive push notification notice fetched by `sw.js` upon
+/// receiving a payloadless VAPID wake push.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushNotice {
+    pub title: String,
+    pub body: String,
+    #[serde(default = "default_push_url")]
+    pub url: String,
+    #[serde(default = "default_push_tag")]
+    pub tag: String,
+    pub created_at: DateTime<Utc>,
+}
+
+fn default_push_url() -> String {
+    "/".to_owned()
+}
+
+fn default_push_tag() -> String {
+    "itinerary-family-update".to_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminBroadcastRequest {
+    #[serde(default)]
+    pub title: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminBroadcastResponse {
+    pub notified: usize,
+    pub pruned: usize,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CronCheckInSummary {
     pub checked_events: usize,

@@ -395,6 +395,7 @@
         <select id="trip-select" class="input"></select>
       </div>
 
+      <div id="local-clock-slot"></div>
       <div id="hero-slot"></div>
       <div id="next-slot"></div>
       <div id="notes-slot"></div>
@@ -944,6 +945,8 @@
       const ongoingIds = new Set(ongoing.map(e => e.id));
       const next = events.find(e => effectiveWindow(e, events).start > nowMs);
 
+      renderLocalClock(name, active, events, nowMs);
+
       const heroEl = document.getElementById('hero-slot');
       if (active) {
         if (lastHeroEventId !== active.id) {
@@ -1186,6 +1189,91 @@
       reportClientError('viewer:unhandledrejection', r && r.message ? r.message : String(r));
     });
 
+    function tzOffsetMinutesAt(date, timeZone) {
+      const fmt = new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+        hour12: false
+      });
+      const p = Object.fromEntries(fmt.formatToParts(date).map(x => [x.type, x.value]));
+      const h = p.hour === '24' ? 0 : Number(p.hour);
+      const asUtc = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), h, Number(p.minute), Number(p.second));
+      return Math.round((asUtc - date.getTime()) / 60000);
+    }
+
+    function renderLocalClock(travelerName, active, events, nowMs) {
+      const slot = document.getElementById('local-clock-slot');
+      if (!slot) return;
+      let tz = 'America/New_York';
+      let where = 'Home';
+      if (active) {
+        tz = (isTransport(active) ? arrivalTimezone(active) : active.timezone) || active.timezone || tz;
+        where = active.city || active.location_name || where;
+      } else {
+        const past = events.filter(e => effectiveWindow(e, events).end <= nowMs);
+        const recent = past.length ? past[past.length - 1] : null;
+        if (recent) {
+          tz = arrivalTimezone(recent) || recent.timezone || tz;
+          where = recent.city || recent.location_name || where;
+        }
+      }
+      const now = new Date(nowMs);
+      let timeStr = '';
+      try {
+        timeStr = new Intl.DateTimeFormat(undefined, {
+          timeZone: tz,
+          hour: 'numeric',
+          minute: '2-digit',
+          timeZoneName: 'short'
+        }).format(now);
+      } catch (_) {
+        tz = 'America/New_York';
+        timeStr = new Intl.DateTimeFormat(undefined, {
+          timeZone: tz,
+          hour: 'numeric',
+          minute: '2-digit',
+          timeZoneName: 'short'
+        }).format(now);
+      }
+      let rel = '';
+      try {
+        const viewerTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (viewerTz) {
+          const diffMins = tzOffsetMinutesAt(now, tz) - tzOffsetMinutesAt(now, viewerTz);
+          if (Math.abs(diffMins) < 15) {
+            rel = 'Same time as you';
+          } else {
+            const hrs = Math.round(Math.abs(diffMins) / 60 * 10) / 10;
+            const unit = hrs === 1 ? 'hr' : 'hrs';
+            rel = diffMins > 0 ? `${hrs} ${unit} ahead of you` : `${hrs} ${unit} behind you`;
+          }
+        }
+      } catch (_) {}
+      slot.innerHTML = `
+        <div class="card" style="padding:0.7rem 1rem; margin-bottom:1rem; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.4rem 0.9rem;">
+          <div>
+            <span class="muted" style="font-size:0.82rem;">${escapeHtml(travelerName)}'s local time: </span>
+            <strong style="font-size:0.98rem;">${escapeHtml(timeStr)}</strong>
+            ${where ? `<span class="muted" style="font-size:0.82rem;"> · ${escapeHtml(where)}</span>` : ''}
+          </div>
+          ${rel ? `<span class="muted" style="font-size:0.8rem;">${escapeHtml(rel)}</span>` : ''}
+        </div>
+      `;
+    }
+
+    setInterval(() => {
+      if (decryptedPayload && simulatedNowMs === null) {
+        const evs = viewEvents || [];
+        const nowMs = effectiveNowMs();
+        const ongoing = evs.filter(e => {
+          const w = effectiveWindow(e, evs);
+          return w.start <= nowMs && nowMs < w.end;
+        });
+        renderLocalClock(decryptedPayload.traveler_name || 'Traveler', ongoing[0] || null, evs, nowMs);
+      }
+    }, 30000);
+
     // Support 1-tap `#pass=...` share link (immediately stripped from URL bar) or saved passphrase.
     let activeVapidPublicKey = '';
     let pushSubscribed = false;
@@ -1213,9 +1301,21 @@
       }
     }
     async function initPushOptIn() {
-      if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+      if (!('serviceWorker' in navigator)) return;
       try {
-        await navigator.serviceWorker.register('/sw.js');
+        let refreshing = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (refreshing) return;
+          refreshing = true;
+          window.location.reload();
+        });
+        const reg = await navigator.serviceWorker.register('/sw.js');
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            reg.update().catch(() => {});
+          }
+        });
+        if (!('PushManager' in window)) return;
         const res = await fetch('/api/push/vapid-key');
         if (!res.ok) return;
         const data = await res.json();

@@ -81,10 +81,11 @@ pub mod server {
     };
     use crate::backend::publish::publish_encrypted_snapshot;
     use crate::models::{
-        ChatRequest, ChatResponse, CheckInAction, CheckInRequest, CheckInResponse, CheckInStatus,
-        CronCheckInSummary, EventStatus, EventStatusUpdateRequest, InboxScanResponse,
-        ItineraryEvent, PendingDraftItem, PublishResponse, PushSubscribeRequest,
-        PushSubscriptionRecord, PushSubscriptionRole, Trip, TripNotes,
+        AdminBroadcastRequest, AdminBroadcastResponse, ChatRequest, ChatResponse, CheckInAction,
+        CheckInRequest, CheckInResponse, CheckInStatus, CronCheckInSummary, EventStatus,
+        EventStatusUpdateRequest, InboxScanResponse, ItineraryEvent, PendingDraftItem,
+        PublishResponse, PushNotice, PushSubscribeRequest, PushSubscriptionRecord,
+        PushSubscriptionRole, Trip, TripNotes,
     };
     use crate::App;
 
@@ -225,6 +226,108 @@ pub mod server {
         }
     }
 
+    async fn notify_family_subscribers(
+        db: &Arc<dyn ItineraryDb>,
+        notice: PushNotice,
+        reason: &str,
+    ) -> (usize, usize) {
+        let _ = db.set_latest_push_notice(notice).await;
+        let family_subs: Vec<PushSubscriptionRecord> = db
+            .get_push_subscriptions()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.role == PushSubscriptionRole::Family)
+            .collect();
+        let (notified, expired) = dispatch_web_pushes(&family_subs, reason).await;
+        let pruned = expired.len();
+        for dead in expired {
+            let _ = db.remove_push_subscription(&dead).await;
+        }
+        (notified, pruned)
+    }
+
+    async fn push_latest_handler(State(db): State<Arc<dyn ItineraryDb>>) -> impl IntoResponse {
+        let notice = db.get_latest_push_notice().await.ok().flatten();
+        ([(header::CACHE_CONTROL, "no-store")], Json(notice))
+    }
+
+    async fn admin_broadcast_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Json(req): Json<AdminBroadcastRequest>,
+    ) -> impl IntoResponse {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let body = req.message.trim().to_owned();
+        if body.is_empty() || body.chars().count() > 240 {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Message must be between 1 and 240 characters.",
+            )
+                .into_response();
+        }
+        let title = if req.title.trim().is_empty() {
+            "Update from Zachary".to_owned()
+        } else {
+            req.title.trim().chars().take(80).collect()
+        };
+        let notice = PushNotice {
+            title,
+            body,
+            url: "/".to_owned(),
+            tag: "itinerary-admin-broadcast".to_owned(),
+            created_at: chrono::Utc::now(),
+        };
+        let (notified, pruned) = notify_family_subscribers(&db, notice, "admin:broadcast").await;
+        (
+            StatusCode::OK,
+            Json(AdminBroadcastResponse { notified, pruned }),
+        )
+            .into_response()
+    }
+
+    async fn maybe_notify_deploy_update(db: Arc<dyn ItineraryDb>) {
+        let current = std::env::var("CONTAINER_APP_REVISION")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("APP_BUILD_VERSION")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let Some(current) = current else {
+            return;
+        };
+        let previous = db.get_last_notified_version().await.ok().flatten();
+        if previous.as_deref() == Some(current.as_str()) {
+            return;
+        }
+        if let Err(e) = db.set_last_notified_version(current.clone()).await {
+            tracing::warn!(error = %e, "Failed to record deploy version");
+            return;
+        }
+        // Only push if we had a previous version recorded (skip very first cold bootstrap).
+        if previous.is_some() {
+            let notice = PushNotice {
+                title: "Itinerary App Updated".to_owned(),
+                body: "A new version is live — tap to reload.".to_owned(),
+                url: "/".to_owned(),
+                tag: "app-updated".to_owned(),
+                created_at: chrono::Utc::now(),
+            };
+            let _ = db.set_latest_push_notice(notice).await;
+            let all_subs = db.get_push_subscriptions().await.unwrap_or_default();
+            let (delivered, expired) =
+                dispatch_web_pushes(&all_subs, &format!("deploy:{current}")).await;
+            for dead in expired {
+                let _ = db.remove_push_subscription(&dead).await;
+            }
+            tracing::info!(revision = %current, delivered, "Sent app-updated push notification");
+        }
+    }
+
     async fn upsert_event_handler(
         State(db): State<Arc<dyn ItineraryDb>>,
         headers: axum::http::HeaderMap,
@@ -233,15 +336,29 @@ pub mod server {
         if let Err(status) = authorize_admin(&headers) {
             return status.into_response();
         }
-        if event.id.trim().is_empty() {
+        let is_new = if event.id.trim().is_empty() {
             event.id = uuid::Uuid::new_v4().to_string();
-        }
+            true
+        } else {
+            let existing = db.get_events().await.unwrap_or_default();
+            !existing.iter().any(|e| e.id == event.id)
+        };
         if event.source.trim().is_empty() {
             event.source = "manual".to_owned();
         }
         match db.save_event(event.clone()).await {
             Ok(()) => {
                 republish_snapshot(&db).await;
+                if is_new && event.status != EventStatus::Canceled {
+                    let notice = PushNotice {
+                        title: "New Itinerary Event".to_owned(),
+                        body: format!("New event added: {}", event.title),
+                        url: "/".to_owned(),
+                        tag: "itinerary-new-event".to_owned(),
+                        created_at: chrono::Utc::now(),
+                    };
+                    let _ = notify_family_subscribers(&db, notice, "event:added").await;
+                }
                 (StatusCode::OK, Json(event)).into_response()
             }
             Err(e) => {
@@ -545,6 +662,24 @@ pub mod server {
         }
         if !report.saved_events.is_empty() {
             republish_snapshot(&db).await;
+        }
+        if report.added > 0 {
+            let body = if report.added == 1 {
+                report.saved_events.first().map_or_else(
+                    || "A new event was added to the itinerary.".to_owned(),
+                    |ev| format!("New event added: {}", ev.title),
+                )
+            } else {
+                format!("{} new events added to the itinerary.", report.added)
+            };
+            let notice = PushNotice {
+                title: "New Itinerary Event".to_owned(),
+                body,
+                url: "/".to_owned(),
+                tag: "itinerary-new-event".to_owned(),
+                created_at: chrono::Utc::now(),
+            };
+            let _ = notify_family_subscribers(&db, notice, "event:added_ai").await;
         }
 
         let mut reply = if !saved_ok {
@@ -1092,18 +1227,19 @@ pub mod server {
         let (published, push_message) = republish_snapshot(&db).await;
 
         // Notify subscribed family devices via Web Push.
-        let family_subs: Vec<PushSubscriptionRecord> = db
-            .get_push_subscriptions()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.role == PushSubscriptionRole::Family)
-            .collect();
-        let (family_notified, expired) =
-            dispatch_web_pushes(&family_subs, &format!("checkin:{:?}", req.action)).await;
-        for dead in expired {
-            let _ = db.remove_push_subscription(&dead).await;
-        }
+        let notice = PushNotice {
+            title: "Travel Update".to_owned(),
+            body: if ev.status_note.trim().is_empty() {
+                format!("Update on {}", ev.title)
+            } else {
+                format!("{}: {}", ev.title, ev.status_note)
+            },
+            url: "/".to_owned(),
+            tag: "itinerary-family-update".to_owned(),
+            created_at: chrono::Utc::now(),
+        };
+        let (family_notified, _) =
+            notify_family_subscribers(&db, notice, &format!("checkin:{:?}", req.action)).await;
 
         (
             StatusCode::OK,
@@ -1361,6 +1497,8 @@ pub mod server {
             .route("/api/push/subscribe", post(push_subscribe_handler))
             .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
             .route("/api/push/status", post(push_status_handler))
+            .route("/api/push/latest", get(push_latest_handler))
+            .route("/api/admin/broadcast", post(admin_broadcast_handler))
             .route("/api/push/log-error", post(push_log_error_handler))
             .route("/api/client-error", post(push_log_error_handler))
             .route("/api/checkin/{id}", post(checkin_handler))
@@ -1389,6 +1527,9 @@ pub mod server {
         ))));
         Arc::clone(&backup).spawn_background_loop();
         let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(db_path));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(maybe_notify_deploy_update(Arc::clone(&db)));
+        }
 
         let state = FullstackState::new(ServeConfig::new(), App);
         let api_router = build_api_router_with_backup(db, backup);
@@ -1467,6 +1608,55 @@ pub mod server {
                 .unwrap();
             let text = String::from_utf8(body.to_vec()).unwrap();
             assert!(text.contains("ItineraryCalendar"));
+        }
+
+        #[tokio::test]
+        async fn serves_latest_push_notice_with_no_store_and_tracks_deploy_version() {
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_push_notice_test_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let notice = PushNotice {
+                title: "Update from Zachary".to_owned(),
+                body: "Landed early, grabbing coffee!".to_owned(),
+                url: "/".to_owned(),
+                tag: "itinerary-admin-broadcast".to_owned(),
+                created_at: chrono::Utc::now(),
+            };
+            db.set_latest_push_notice(notice.clone()).await.unwrap();
+            db.set_last_notified_version("rev-001".to_owned())
+                .await
+                .unwrap();
+            assert_eq!(
+                db.get_last_notified_version().await.unwrap().as_deref(),
+                Some("rev-001")
+            );
+
+            let router = build_api_router(db);
+            let response = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/push/latest")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let _ = std::fs::remove_file(tmp);
+
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let parsed: Option<PushNotice> = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed.unwrap().body, notice.body);
         }
     }
 }
