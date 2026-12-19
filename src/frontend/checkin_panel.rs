@@ -4,7 +4,8 @@ use dioxus::prelude::*;
 use crate::frontend::api;
 use crate::frontend::login::get_token;
 use crate::models::{
-    CheckInAction, CheckInRequest, CheckInResponse, CheckInStatus, EventStatus, ItineraryEvent,
+    CheckInAction, CheckInRequest, CheckInResponse, CheckInStatus, EventStatus, EventType,
+    ItineraryEvent,
 };
 
 fn parse_eta_input(raw: &str) -> Option<DateTime<Utc>> {
@@ -153,12 +154,19 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
 
     let active_drawer = *open_action.read();
     let status_badge = match ev.check_in_status {
-        CheckInStatus::Pending => "Awaiting Check-In",
+        CheckInStatus::Pending => "Pending",
+        CheckInStatus::CheckedIn => "At Terminal / Boarded",
         CheckInStatus::Arrived => "Arrived ✓",
+        CheckInStatus::CheckedOut => "Checked Out ✓",
         CheckInStatus::Delayed => "Delayed",
         CheckInStatus::Changed => "Changed",
         CheckInStatus::Canceled => "Canceled",
     };
+    let is_transport = matches!(
+        ev.event_type,
+        EventType::Flight | EventType::Train | EventType::Car | EventType::Transit
+    );
+    let is_accommodation = ev.event_type == EventType::Accommodation;
 
     rsx! {
         div { id: "checkin", class: "card checkin-card",
@@ -196,6 +204,21 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
             }
 
             div { class: "checkin-btn-grid",
+                if is_transport && ev.check_in_status == CheckInStatus::Pending {
+                    {
+                        let id_boarded = ev_id_for_submit.clone();
+                        rsx! {
+                            button {
+                                class: "btn btn-secondary checkin-btn",
+                                disabled: *busy.read(),
+                                onclick: move |_| {
+                                    spawn(submit_checkin((CheckInAction::CheckedIn, id_boarded.clone())));
+                                },
+                                "✈ At Terminal / Boarded"
+                            }
+                        }
+                    }
+                }
                 {
                     let id_arrived = ev_id_for_submit.clone();
                     rsx! {
@@ -206,6 +229,21 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                                 spawn(submit_checkin((CheckInAction::Arrived, id_arrived.clone())));
                             },
                             "✓ Arrived"
+                        }
+                    }
+                }
+                if is_accommodation && ev.check_in_status == CheckInStatus::Arrived {
+                    {
+                        let id_checkout = ev_id_for_submit.clone();
+                        rsx! {
+                            button {
+                                class: "btn btn-secondary checkin-btn",
+                                disabled: *busy.read(),
+                                onclick: move |_| {
+                                    spawn(submit_checkin((CheckInAction::CheckedOut, id_checkout.clone())));
+                                },
+                                "✓ Checked Out"
+                            }
                         }
                     }
                 }
@@ -257,7 +295,9 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                                 CheckInAction::Delayed => "Note for family (optional, e.g. 'Bus hasn't arrived — no ETA yet')",
                                 CheckInAction::Changed => "What changed? (shown to family, or sent to Gemini below)",
                                 CheckInAction::Canceled => "Cancellation reason (optional)",
-                                CheckInAction::Arrived => "Optional note",
+                                CheckInAction::CheckedIn
+                                | CheckInAction::Arrived
+                                | CheckInAction::CheckedOut => "Optional note",
                             }
                         }
                         textarea {
@@ -284,7 +324,9 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                                 CheckInAction::Delayed => "Send Delay Update",
                                 CheckInAction::Changed => "Send Change Update",
                                 CheckInAction::Canceled => "Confirm Soft-Cancel",
+                                CheckInAction::CheckedIn => "Confirm At Terminal / Boarded",
                                 CheckInAction::Arrived => "Confirm Arrived",
+                                CheckInAction::CheckedOut => "Confirm Checked Out",
                             };
                             rsx! {
                                 button {

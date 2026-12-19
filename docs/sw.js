@@ -1,9 +1,10 @@
-const CACHE_NAME = 'itinerary-viewer-v8';
+const CACHE_NAME = 'itinerary-viewer-v9';
 const ASSETS = [
   '/',
   '/manifest.json',
   '/icons/icon-192.png',
-  '/icons/icon-512.png'
+  '/icons/icon-512.png',
+  '/icons/badge-96.png'
 ];
 
 self.addEventListener('install', event => {
@@ -88,7 +89,9 @@ self.addEventListener('push', event => {
     await self.registration.showNotification(payload.title, {
       body: payload.body,
       icon: '/icons/icon-192.png',
-      badge: '/icons/icon-192.png',
+      badge: '/icons/badge-96.png',
+      vibrate: [200, 100, 200],
+      silent: false,
       tag: payload.tag || 'itinerary-family-update',
       renotify: true,
       data: { url: payload.url || '/', tag: payload.tag || '' }
@@ -106,17 +109,21 @@ self.addEventListener('notificationclick', event => {
       const keys = await caches.keys();
       await Promise.all(keys.map(k => caches.delete(k)));
     }
+    const resolved = new URL(targetUrl, self.location.origin).href;
     const clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const client of clientList) {
-      if ('focus' in client) {
+      if (client.url && client.url.startsWith(self.location.origin) && 'focus' in client) {
+        try {
+          client.postMessage({ type: 'OPEN_EVENT', url: targetUrl, reload: isUpdate });
+        } catch (_) {}
         if ('navigate' in client && targetUrl) {
-          try { await client.navigate(targetUrl); } catch (_) {}
+          try { await client.navigate(resolved); } catch (_) {}
         }
         return client.focus();
       }
     }
     if (self.clients.openWindow) {
-      return self.clients.openWindow(targetUrl);
+      return self.clients.openWindow(resolved);
     }
   })());
 });

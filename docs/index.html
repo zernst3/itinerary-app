@@ -817,7 +817,7 @@
       const pastStyle = isPast ? 'opacity: 0.78;' : '';
       const isStay = (ev.event_type || '').toLowerCase() === 'accommodation';
       return `
-        <div class="card ${isLive ? 'live' : (isOngoing ? 'ongoing' : '')}" style="${pastStyle}">
+        <div id="event-${escapeHtml(ev.id)}" class="card ${isLive ? 'live' : (isOngoing ? 'ongoing' : '')}" style="${pastStyle}">
           <div class="row-top">
             <div class="muted">${isStay ? 'Check-in from ' : ''}${formatTimeHtml(ev.start_time, ev.timezone)}${isPast ? ' · Completed' : ''}</div>
             <span class="${b.cls}">${escapeHtml(b.label)}</span>
@@ -1091,6 +1091,45 @@
       listEl.innerHTML = cardsHtml.length
         ? cardsHtml.join('')
         : '<div class="card muted">No upcoming events match this filter.</div>';
+      applyPendingFocusEvent();
+    }
+
+    let pendingFocusEventId = new URLSearchParams(window.location.search).get('event');
+    function applyPendingFocusEvent() {
+      if (!pendingFocusEventId) return;
+      const targetId = pendingFocusEventId;
+      let el = document.getElementById('event-' + targetId);
+      if (!el && currentFilter !== 'all') {
+        currentFilter = 'all';
+        document.querySelectorAll('#filter-bar button').forEach(b => {
+          b.className = b.dataset.filter === 'all' ? 'btn btn-sm' : 'btn btn-secondary btn-sm';
+        });
+        renderAll();
+        return;
+      }
+      if (!el) return;
+      pendingFocusEventId = null;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.style.boxShadow = '0 0 0 3px #4fd1c5';
+      setTimeout(() => { el.style.boxShadow = ''; }, 3500);
+    }
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', (ev) => {
+        if (!ev.data || ev.data.type !== 'OPEN_EVENT') return;
+        if (ev.data.reload) {
+          window.location.reload();
+          return;
+        }
+        try {
+          const u = new URL(ev.data.url || '/', window.location.origin);
+          const id = u.searchParams.get('event');
+          if (id) {
+            pendingFocusEventId = id;
+            applyPendingFocusEvent();
+          }
+        } catch (_) {}
+      });
     }
 
     async function tryUnlock(rawPassphrase) {

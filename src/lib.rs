@@ -353,7 +353,7 @@ pub mod server {
                     let notice = PushNotice {
                         title: "New Itinerary Event".to_owned(),
                         body: format!("New event added: {}", event.title),
-                        url: "/".to_owned(),
+                        url: format!("/?event={}", event.id),
                         tag: "itinerary-new-event".to_owned(),
                         created_at: chrono::Utc::now(),
                     };
@@ -672,10 +672,18 @@ pub mod server {
             } else {
                 format!("{} new events added to the itinerary.", report.added)
             };
+            let url = if report.added == 1 {
+                report
+                    .saved_events
+                    .first()
+                    .map_or_else(|| "/".to_owned(), |ev| format!("/?event={}", ev.id))
+            } else {
+                "/".to_owned()
+            };
             let notice = PushNotice {
                 title: "New Itinerary Event".to_owned(),
                 body,
-                url: "/".to_owned(),
+                url,
                 tag: "itinerary-new-event".to_owned(),
                 created_at: chrono::Utc::now(),
             };
@@ -1119,7 +1127,25 @@ pub mod server {
         ev.reminder_count = 0;
         ev.last_reminded_at = Some(now);
 
+        let fmt_local_time = |tz_raw: &str| -> String {
+            if let Ok(tz) = tz_raw.parse::<chrono_tz::Tz>() {
+                now.with_timezone(&tz).format("%-I:%M %p %Z").to_string()
+            } else {
+                now.format("%H:%M UTC").to_string()
+            }
+        };
+
         match req.action {
+            CheckInAction::CheckedIn => {
+                ev.check_in_status = CheckInStatus::CheckedIn;
+                ev.check_in_eta = None;
+                ev.status = EventStatus::Scheduled;
+                ev.status_note = if trimmed_note.is_empty() {
+                    format!("At terminal / boarded ({})", fmt_local_time(&ev.timezone))
+                } else {
+                    trimmed_note.clone()
+                };
+            }
             CheckInAction::Arrived => {
                 ev.check_in_status = CheckInStatus::Arrived;
                 ev.check_in_eta = None;
@@ -1130,12 +1156,22 @@ pub mod server {
                     } else {
                         ev.end_timezone.as_str()
                     };
-                    if let Ok(tz) = tz_name.parse::<chrono_tz::Tz>() {
-                        let local = now.with_timezone(&tz);
-                        format!("Arrived ({})", local.format("%-I:%M %p %Z"))
+                    format!("Arrived ({})", fmt_local_time(tz_name))
+                } else {
+                    trimmed_note.clone()
+                };
+            }
+            CheckInAction::CheckedOut => {
+                ev.check_in_status = CheckInStatus::CheckedOut;
+                ev.check_in_eta = None;
+                ev.status = EventStatus::Scheduled;
+                ev.status_note = if trimmed_note.is_empty() {
+                    let tz_name = if ev.end_timezone.trim().is_empty() {
+                        ev.timezone.as_str()
                     } else {
-                        format!("Arrived ({})", now.format("%H:%M UTC"))
-                    }
+                        ev.end_timezone.as_str()
+                    };
+                    format!("Checked out ({})", fmt_local_time(tz_name))
                 } else {
                     trimmed_note.clone()
                 };
@@ -1226,7 +1262,7 @@ pub mod server {
         // Auto-republish encrypted snapshot (and sync via GitHub API if configured).
         let (published, push_message) = republish_snapshot(&db).await;
 
-        // Notify subscribed family devices via Web Push.
+        // Notify subscribed family devices via Web Push (deep-linked to this event).
         let notice = PushNotice {
             title: "Travel Update".to_owned(),
             body: if ev.status_note.trim().is_empty() {
@@ -1234,7 +1270,7 @@ pub mod server {
             } else {
                 format!("{}: {}", ev.title, ev.status_note)
             },
-            url: "/".to_owned(),
+            url: format!("/?event={}", ev.id),
             tag: "itinerary-family-update".to_owned(),
             created_at: chrono::Utc::now(),
         };

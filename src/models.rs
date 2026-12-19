@@ -100,7 +100,11 @@ pub enum EventStatus {
 pub enum CheckInStatus {
     #[default]
     Pending,
+    /// Transport departure milestone: at airport/station or boarded.
+    CheckedIn,
     Arrived,
+    /// Lodging departure milestone: checked out of accommodation.
+    CheckedOut,
     Delayed,
     Changed,
     Canceled,
@@ -529,7 +533,9 @@ pub struct VapidKeyResponse {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CheckInAction {
+    CheckedIn,
     Arrived,
+    CheckedOut,
     Delayed,
     Changed,
     Canceled,
