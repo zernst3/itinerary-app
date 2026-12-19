@@ -1145,12 +1145,20 @@ pub mod server {
         ev.reminder_count = 0;
         ev.last_reminded_at = Some(now);
 
-        let fmt_local_time = |tz_raw: &str| -> String {
-            if let Ok(tz) = tz_raw.parse::<chrono_tz::Tz>() {
-                now.with_timezone(&tz).format("%-I:%M %p %Z").to_string()
-            } else {
-                now.format("%H:%M UTC").to_string()
-            }
+        let fmt_local_time = |dt: chrono::DateTime<chrono::Utc>, tz_raw: &str| -> String {
+            let tz = tz_raw
+                .parse::<chrono_tz::Tz>()
+                .unwrap_or(chrono_tz::America::New_York);
+            dt.with_timezone(&tz).format("%-I:%M %p %Z").to_string()
+        };
+
+        let fmt_local_date_time = |dt: chrono::DateTime<chrono::Utc>, tz_raw: &str| -> String {
+            let tz = tz_raw
+                .parse::<chrono_tz::Tz>()
+                .unwrap_or(chrono_tz::America::New_York);
+            dt.with_timezone(&tz)
+                .format("%b %d %-I:%M %p %Z")
+                .to_string()
         };
 
         match req.action {
@@ -1159,7 +1167,10 @@ pub mod server {
                 ev.check_in_eta = None;
                 ev.status = EventStatus::Scheduled;
                 ev.status_note = if trimmed_note.is_empty() {
-                    format!("At terminal / boarded ({})", fmt_local_time(&ev.timezone))
+                    format!(
+                        "At terminal / boarded ({})",
+                        fmt_local_time(now, &ev.timezone)
+                    )
                 } else {
                     trimmed_note.clone()
                 };
@@ -1174,7 +1185,7 @@ pub mod server {
                     } else {
                         ev.end_timezone.as_str()
                     };
-                    format!("Arrived ({})", fmt_local_time(tz_name))
+                    format!("Arrived ({})", fmt_local_time(now, tz_name))
                 } else {
                     trimmed_note.clone()
                 };
@@ -1189,7 +1200,7 @@ pub mod server {
                     } else {
                         ev.end_timezone.as_str()
                     };
-                    format!("Checked out ({})", fmt_local_time(tz_name))
+                    format!("Checked out ({})", fmt_local_time(now, tz_name))
                 } else {
                     trimmed_note.clone()
                 };
@@ -1198,14 +1209,19 @@ pub mod server {
                 ev.check_in_status = CheckInStatus::Delayed;
                 ev.check_in_eta = req.new_eta;
                 ev.status = EventStatus::Scheduled;
+                let tz_name = if ev.end_timezone.trim().is_empty() {
+                    ev.timezone.as_str()
+                } else {
+                    ev.end_timezone.as_str()
+                };
                 ev.status_note = match (req.new_eta, trimmed_note.is_empty()) {
                     (Some(eta), true) => {
-                        format!("Delayed — expected {}", eta.format("%b %d %H:%M UTC"))
+                        format!("Delayed — expected {}", fmt_local_date_time(eta, tz_name))
                     }
                     (Some(eta), false) => {
                         format!(
                             "Delayed (ETA {}): {trimmed_note}",
-                            eta.format("%b %d %H:%M UTC")
+                            fmt_local_date_time(eta, tz_name)
                         )
                     }
                     (None, true) => "Delayed — no expected time yet".to_owned(),

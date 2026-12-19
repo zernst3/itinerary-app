@@ -791,7 +791,7 @@
           </div>
           ${tripChip(tripLabel)}
           <div class="title">${escapeHtml(ev.title)}</div>
-          ${ev.status_note ? `<div class="status-note-pill">${escapeHtml(ev.status_note)}</div>` : ''}
+          ${ev.status_note ? `<div class="status-note-pill">${escapeHtml(window.ItineraryViewerHelpers ? window.ItineraryViewerHelpers.formatStatusNoteForViewer(ev.status_note, ev) : ev.status_note)}</div>` : ''}
           ${ev.end_time ? `<div class="muted" style="margin-bottom:0.35rem;">${isStay ? 'Check-out by ' : 'Ends: '}${formatTimeHtml(ev.end_time, arrivalTimezone(ev))}</div>` : ''}
           <div class="meta-grid">
             <div><span class="meta-label">Where:</span>${escapeHtml(place)}</div>
@@ -931,7 +931,7 @@
             <div class="eyebrow"><span class="pulse"></span> Right Now</div>
             ${multipleTrips ? tripChip(tripLabelOf(active)) : ''}
             <div class="title">${escapeHtml(heroHeadline(name, active))}</div>
-            ${active.status_note ? `<div class="status-note-pill">${escapeHtml(active.status_note)}</div>` : ''}
+            ${active.status_note ? `<div class="status-note-pill">${escapeHtml(window.ItineraryViewerHelpers ? window.ItineraryViewerHelpers.formatStatusNoteForViewer(active.status_note, active) : active.status_note)}</div>` : ''}
             <div class="muted" style="margin-bottom:0.4rem;">${escapeHtml(active.title)}</div>
             <div class="meta-grid">
               ${active.provider ? `<div><span class="meta-label">Provider:</span>${escapeHtml(active.provider)}</div>` : ''}

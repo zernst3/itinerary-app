@@ -98,3 +98,13 @@ test('buildEmbeddedMapUrl uses live coordinates for active flight and address fo
 
   assert.equal(H.buildEmbeddedMapUrl({ event_type: 'activity' }, null), null);
 });
+
+test('formatStatusNoteForViewer converts legacy UTC status notes to local time', () => {
+  const formatted = H.formatStatusNoteForViewer('Arrived / checked in (17:20 UTC)', {
+    end_time: '2026-12-19T17:08:00Z',
+    end_timezone: 'America/New_York'
+  });
+  assert.equal(formatted, 'Arrived (12:20 PM EST)');
+  assert.ok(!formatted.includes('UTC'));
+  assert.ok(!formatted.toLowerCase().includes('checked in'));
+});

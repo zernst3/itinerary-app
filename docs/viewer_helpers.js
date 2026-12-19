@@ -142,6 +142,46 @@
     return `https://maps.google.com/maps?q=${encodeURIComponent(raw)}&z=${zoom}&output=embed`;
   }
 
+  // Convert any legacy saved UTC timestamps in status_note (e.g.
+  // "Arrived / checked in (17:20 UTC)") into the event's local timezone (or
+  // America/New_York fallback) so end users never see raw UTC.
+  function formatStatusNoteForViewer(note, ev) {
+    if (!note) return '';
+    let out = String(note).replace(/^Arrived\s*\/\s*checked in\b/i, 'Arrived');
+    const tz = (ev && (ev.end_timezone || ev.timezone)) || 'America/New_York';
+    const refIso = (ev && (ev.end_time || ev.start_time)) || new Date().toISOString();
+    const refDate = new Date(refIso);
+    if (Number.isNaN(refDate.getTime())) return out;
+    out = out.replace(/\b(\d{1,2}):(\d{2})\s*UTC\b/g, (_m, hh, mm) => {
+      const dt = new Date(
+        Date.UTC(
+          refDate.getUTCFullYear(),
+          refDate.getUTCMonth(),
+          refDate.getUTCDate(),
+          Number(hh),
+          Number(mm),
+          0
+        )
+      );
+      try {
+        return new Intl.DateTimeFormat('en-US', {
+          timeZone: tz,
+          hour: 'numeric',
+          minute: '2-digit',
+          timeZoneName: 'short'
+        }).format(dt);
+      } catch (_) {
+        return new Intl.DateTimeFormat('en-US', {
+          timeZone: 'America/New_York',
+          hour: 'numeric',
+          minute: '2-digit',
+          timeZoneName: 'short'
+        }).format(dt);
+      }
+    });
+    return out;
+  }
+
   return {
     localDateParts,
     buildDateScopedFlightLink,
@@ -149,6 +189,7 @@
     formatRelativeOffset,
     extractEventIdFromUrl,
     countUnreadNotices,
-    buildEmbeddedMapUrl
+    buildEmbeddedMapUrl,
+    formatStatusNoteForViewer
   };
 });

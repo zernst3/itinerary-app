@@ -107,11 +107,10 @@ fn fmt_local_eta(dt: DateTime<Utc>, ev: &ItineraryEvent) -> String {
     } else {
         ev.end_timezone.as_str()
     };
-    if let Ok(tz) = tz_raw.parse::<chrono_tz::Tz>() {
-        dt.with_timezone(&tz).format("%-I:%M %p %Z").to_string()
-    } else {
-        dt.format("%H:%M UTC").to_string()
-    }
+    let tz = tz_raw
+        .parse::<chrono_tz::Tz>()
+        .unwrap_or(chrono_tz::America::New_York);
+    dt.with_timezone(&tz).format("%-I:%M %p %Z").to_string()
 }
 
 /// Pure, deterministic state-transition evaluator: returns `Some(PushNotice)`
