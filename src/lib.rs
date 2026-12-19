@@ -71,6 +71,7 @@ pub mod server {
     };
     use crate::backend::config::AppConfig;
     use crate::backend::database::server_db::{ItineraryDb, LocalJsonDb, DEFAULT_TRIP_ID};
+    use crate::backend::flight_watcher::{spawn_flight_watcher, FlightStatusCache};
     use crate::backend::github_sync::{push_encrypted_snapshot_to_github, GitHubSyncConfig};
     use crate::backend::inbox::{
         archive_processed_file, list_pending_files, read_confirmation_text,
@@ -255,6 +256,14 @@ pub mod server {
     async fn push_history_handler(State(db): State<Arc<dyn ItineraryDb>>) -> impl IntoResponse {
         let history = db.get_push_history().await.unwrap_or_default();
         ([(header::CACHE_CONTROL, "no-store")], Json(history))
+    }
+
+    async fn flight_status_handler(
+        axum::Extension(cache): axum::Extension<FlightStatusCache>,
+        Path(id): Path<String>,
+    ) -> impl IntoResponse {
+        let snap = cache.get(&id).await;
+        ([(header::CACHE_CONTROL, "no-store")], Json(snap))
     }
 
     async fn admin_broadcast_handler(
@@ -1501,6 +1510,12 @@ pub mod server {
                 get(|| family_doc_asset_handler("docs/calendar.js", "application/javascript")),
             )
             .route(
+                "/viewer_helpers.js",
+                get(|| {
+                    family_doc_asset_handler("docs/viewer_helpers.js", "application/javascript")
+                }),
+            )
+            .route(
                 "/robots.txt",
                 get(|| family_doc_asset_handler("docs/robots.txt", "text/plain; charset=utf-8")),
             )
@@ -1545,6 +1560,7 @@ pub mod server {
             .route("/api/push/status", post(push_status_handler))
             .route("/api/push/latest", get(push_latest_handler))
             .route("/api/push/history", get(push_history_handler))
+            .route("/api/flight-status/{id}", get(flight_status_handler))
             .route("/api/admin/broadcast", post(admin_broadcast_handler))
             .route("/api/push/log-error", post(push_log_error_handler))
             .route("/api/client-error", post(push_log_error_handler))
@@ -1561,6 +1577,7 @@ pub mod server {
                 ),
             )
             .layer(axum::Extension(backup))
+            .layer(axum::Extension(FlightStatusCache::new()))
             .with_state(db)
     }
 
@@ -1574,12 +1591,15 @@ pub mod server {
         ))));
         Arc::clone(&backup).spawn_background_loop();
         let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(db_path));
+        let flight_cache = FlightStatusCache::new();
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::spawn(maybe_notify_deploy_update(Arc::clone(&db)));
+            spawn_flight_watcher(Arc::clone(&db), flight_cache.clone());
         }
 
         let state = FullstackState::new(ServeConfig::new(), App);
-        let api_router = build_api_router_with_backup(db, backup);
+        let api_router =
+            build_api_router_with_backup(db, backup).layer(axum::Extension(flight_cache));
 
         let router: Router<FullstackState> = Router::new()
             // `no-cache` makes browsers revalidate (cheap 304s) instead of

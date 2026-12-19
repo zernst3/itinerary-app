@@ -1,7 +1,9 @@
-const CACHE_NAME = 'itinerary-viewer-v9';
+const CACHE_NAME = 'itinerary-viewer-v10';
 const ASSETS = [
   '/',
   '/manifest.json',
+  '/calendar.js',
+  '/viewer_helpers.js',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
   '/icons/badge-96.png'
