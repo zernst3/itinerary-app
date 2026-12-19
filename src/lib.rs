@@ -71,6 +71,7 @@ pub mod server {
     };
     use crate::backend::config::AppConfig;
     use crate::backend::database::server_db::{ItineraryDb, LocalJsonDb, DEFAULT_TRIP_ID};
+    use crate::backend::flight_watcher::{spawn_flight_watcher, FlightStatusCache};
     use crate::backend::github_sync::{push_encrypted_snapshot_to_github, GitHubSyncConfig};
     use crate::backend::inbox::{
         archive_processed_file, list_pending_files, read_confirmation_text,
@@ -81,10 +82,11 @@ pub mod server {
     };
     use crate::backend::publish::publish_encrypted_snapshot;
     use crate::models::{
-        ChatRequest, ChatResponse, CheckInAction, CheckInRequest, CheckInResponse, CheckInStatus,
-        CronCheckInSummary, EventStatus, EventStatusUpdateRequest, InboxScanResponse,
-        ItineraryEvent, PendingDraftItem, PublishResponse, PushSubscribeRequest,
-        PushSubscriptionRecord, PushSubscriptionRole, Trip, TripNotes,
+        AdminBroadcastRequest, AdminBroadcastResponse, ChatRequest, ChatResponse, CheckInAction,
+        CheckInRequest, CheckInResponse, CheckInStatus, CronCheckInSummary, EventStatus,
+        EventStatusUpdateRequest, InboxScanResponse, ItineraryEvent, PendingDraftItem,
+        PublishResponse, PushNotice, PushSubscribeRequest, PushSubscriptionRecord,
+        PushSubscriptionRole, Trip, TripNotes,
     };
     use crate::App;
 
@@ -225,6 +227,123 @@ pub mod server {
         }
     }
 
+    async fn notify_family_subscribers(
+        db: &Arc<dyn ItineraryDb>,
+        notice: PushNotice,
+        reason: &str,
+    ) -> (usize, usize) {
+        let _ = db.set_latest_push_notice(notice).await;
+        let family_subs: Vec<PushSubscriptionRecord> = db
+            .get_push_subscriptions()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.role == PushSubscriptionRole::Family)
+            .collect();
+        let (notified, expired) = dispatch_web_pushes(&family_subs, reason).await;
+        let pruned = expired.len();
+        for dead in expired {
+            let _ = db.remove_push_subscription(&dead).await;
+        }
+        (notified, pruned)
+    }
+
+    async fn push_latest_handler(State(db): State<Arc<dyn ItineraryDb>>) -> impl IntoResponse {
+        let notice = db.get_latest_push_notice().await.ok().flatten();
+        ([(header::CACHE_CONTROL, "no-store")], Json(notice))
+    }
+
+    async fn push_history_handler(State(db): State<Arc<dyn ItineraryDb>>) -> impl IntoResponse {
+        let history = db.get_push_history().await.unwrap_or_default();
+        ([(header::CACHE_CONTROL, "no-store")], Json(history))
+    }
+
+    async fn flight_status_handler(
+        axum::Extension(cache): axum::Extension<FlightStatusCache>,
+        Path(id): Path<String>,
+    ) -> impl IntoResponse {
+        let snap = cache.get(&id).await;
+        ([(header::CACHE_CONTROL, "no-store")], Json(snap))
+    }
+
+    async fn admin_broadcast_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Json(req): Json<AdminBroadcastRequest>,
+    ) -> impl IntoResponse {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let body = req.message.trim().to_owned();
+        if body.is_empty() || body.chars().count() > 240 {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Message must be between 1 and 240 characters.",
+            )
+                .into_response();
+        }
+        let title = if req.title.trim().is_empty() {
+            "Update from Zachary".to_owned()
+        } else {
+            req.title.trim().chars().take(80).collect()
+        };
+        let notice = PushNotice {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            body,
+            url: "/".to_owned(),
+            tag: "itinerary-admin-broadcast".to_owned(),
+            created_at: chrono::Utc::now(),
+        };
+        let (notified, pruned) = notify_family_subscribers(&db, notice, "admin:broadcast").await;
+        (
+            StatusCode::OK,
+            Json(AdminBroadcastResponse { notified, pruned }),
+        )
+            .into_response()
+    }
+
+    async fn maybe_notify_deploy_update(db: Arc<dyn ItineraryDb>) {
+        let current = std::env::var("CONTAINER_APP_REVISION")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("APP_BUILD_VERSION")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let Some(current) = current else {
+            return;
+        };
+        let previous = db.get_last_notified_version().await.ok().flatten();
+        if previous.as_deref() == Some(current.as_str()) {
+            return;
+        }
+        if let Err(e) = db.set_last_notified_version(current.clone()).await {
+            tracing::warn!(error = %e, "Failed to record deploy version");
+            return;
+        }
+        // Only push if we had a previous version recorded (skip very first cold bootstrap).
+        if previous.is_some() {
+            let notice = PushNotice {
+                id: uuid::Uuid::new_v4().to_string(),
+                title: "Itinerary App Updated".to_owned(),
+                body: "A new version is live — tap to reload.".to_owned(),
+                url: "/".to_owned(),
+                tag: "app-updated".to_owned(),
+                created_at: chrono::Utc::now(),
+            };
+            let _ = db.set_latest_push_notice(notice).await;
+            let all_subs = db.get_push_subscriptions().await.unwrap_or_default();
+            let (delivered, expired) =
+                dispatch_web_pushes(&all_subs, &format!("deploy:{current}")).await;
+            for dead in expired {
+                let _ = db.remove_push_subscription(&dead).await;
+            }
+            tracing::info!(revision = %current, delivered, "Sent app-updated push notification");
+        }
+    }
+
     async fn upsert_event_handler(
         State(db): State<Arc<dyn ItineraryDb>>,
         headers: axum::http::HeaderMap,
@@ -233,15 +352,30 @@ pub mod server {
         if let Err(status) = authorize_admin(&headers) {
             return status.into_response();
         }
-        if event.id.trim().is_empty() {
+        let is_new = if event.id.trim().is_empty() {
             event.id = uuid::Uuid::new_v4().to_string();
-        }
+            true
+        } else {
+            let existing = db.get_events().await.unwrap_or_default();
+            !existing.iter().any(|e| e.id == event.id)
+        };
         if event.source.trim().is_empty() {
             event.source = "manual".to_owned();
         }
         match db.save_event(event.clone()).await {
             Ok(()) => {
                 republish_snapshot(&db).await;
+                if is_new && event.status != EventStatus::Canceled {
+                    let notice = PushNotice {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        title: "New Itinerary Event".to_owned(),
+                        body: format!("New event added: {}", event.title),
+                        url: format!("/?event={}", event.id),
+                        tag: "itinerary-new-event".to_owned(),
+                        created_at: chrono::Utc::now(),
+                    };
+                    let _ = notify_family_subscribers(&db, notice, "event:added").await;
+                }
                 (StatusCode::OK, Json(event)).into_response()
             }
             Err(e) => {
@@ -545,6 +679,33 @@ pub mod server {
         }
         if !report.saved_events.is_empty() {
             republish_snapshot(&db).await;
+        }
+        if report.added > 0 {
+            let body = if report.added == 1 {
+                report.saved_events.first().map_or_else(
+                    || "A new event was added to the itinerary.".to_owned(),
+                    |ev| format!("New event added: {}", ev.title),
+                )
+            } else {
+                format!("{} new events added to the itinerary.", report.added)
+            };
+            let url = if report.added == 1 {
+                report
+                    .saved_events
+                    .first()
+                    .map_or_else(|| "/".to_owned(), |ev| format!("/?event={}", ev.id))
+            } else {
+                "/".to_owned()
+            };
+            let notice = PushNotice {
+                id: uuid::Uuid::new_v4().to_string(),
+                title: "New Itinerary Event".to_owned(),
+                body,
+                url,
+                tag: "itinerary-new-event".to_owned(),
+                created_at: chrono::Utc::now(),
+            };
+            let _ = notify_family_subscribers(&db, notice, "event:added_ai").await;
         }
 
         let mut reply = if !saved_ok {
@@ -984,7 +1145,36 @@ pub mod server {
         ev.reminder_count = 0;
         ev.last_reminded_at = Some(now);
 
+        let fmt_local_time = |dt: chrono::DateTime<chrono::Utc>, tz_raw: &str| -> String {
+            let tz = tz_raw
+                .parse::<chrono_tz::Tz>()
+                .unwrap_or(chrono_tz::America::New_York);
+            dt.with_timezone(&tz).format("%-I:%M %p %Z").to_string()
+        };
+
+        let fmt_local_date_time = |dt: chrono::DateTime<chrono::Utc>, tz_raw: &str| -> String {
+            let tz = tz_raw
+                .parse::<chrono_tz::Tz>()
+                .unwrap_or(chrono_tz::America::New_York);
+            dt.with_timezone(&tz)
+                .format("%b %d %-I:%M %p %Z")
+                .to_string()
+        };
+
         match req.action {
+            CheckInAction::CheckedIn => {
+                ev.check_in_status = CheckInStatus::CheckedIn;
+                ev.check_in_eta = None;
+                ev.status = EventStatus::Scheduled;
+                ev.status_note = if trimmed_note.is_empty() {
+                    format!(
+                        "At terminal / boarded ({})",
+                        fmt_local_time(now, &ev.timezone)
+                    )
+                } else {
+                    trimmed_note.clone()
+                };
+            }
             CheckInAction::Arrived => {
                 ev.check_in_status = CheckInStatus::Arrived;
                 ev.check_in_eta = None;
@@ -995,12 +1185,22 @@ pub mod server {
                     } else {
                         ev.end_timezone.as_str()
                     };
-                    if let Ok(tz) = tz_name.parse::<chrono_tz::Tz>() {
-                        let local = now.with_timezone(&tz);
-                        format!("Arrived ({})", local.format("%-I:%M %p %Z"))
+                    format!("Arrived ({})", fmt_local_time(now, tz_name))
+                } else {
+                    trimmed_note.clone()
+                };
+            }
+            CheckInAction::CheckedOut => {
+                ev.check_in_status = CheckInStatus::CheckedOut;
+                ev.check_in_eta = None;
+                ev.status = EventStatus::Scheduled;
+                ev.status_note = if trimmed_note.is_empty() {
+                    let tz_name = if ev.end_timezone.trim().is_empty() {
+                        ev.timezone.as_str()
                     } else {
-                        format!("Arrived ({})", now.format("%H:%M UTC"))
-                    }
+                        ev.end_timezone.as_str()
+                    };
+                    format!("Checked out ({})", fmt_local_time(now, tz_name))
                 } else {
                     trimmed_note.clone()
                 };
@@ -1009,14 +1209,19 @@ pub mod server {
                 ev.check_in_status = CheckInStatus::Delayed;
                 ev.check_in_eta = req.new_eta;
                 ev.status = EventStatus::Scheduled;
+                let tz_name = if ev.end_timezone.trim().is_empty() {
+                    ev.timezone.as_str()
+                } else {
+                    ev.end_timezone.as_str()
+                };
                 ev.status_note = match (req.new_eta, trimmed_note.is_empty()) {
                     (Some(eta), true) => {
-                        format!("Delayed — expected {}", eta.format("%b %d %H:%M UTC"))
+                        format!("Delayed — expected {}", fmt_local_date_time(eta, tz_name))
                     }
                     (Some(eta), false) => {
                         format!(
                             "Delayed (ETA {}): {trimmed_note}",
-                            eta.format("%b %d %H:%M UTC")
+                            fmt_local_date_time(eta, tz_name)
                         )
                     }
                     (None, true) => "Delayed — no expected time yet".to_owned(),
@@ -1091,19 +1296,21 @@ pub mod server {
         // Auto-republish encrypted snapshot (and sync via GitHub API if configured).
         let (published, push_message) = republish_snapshot(&db).await;
 
-        // Notify subscribed family devices via Web Push.
-        let family_subs: Vec<PushSubscriptionRecord> = db
-            .get_push_subscriptions()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.role == PushSubscriptionRole::Family)
-            .collect();
-        let (family_notified, expired) =
-            dispatch_web_pushes(&family_subs, &format!("checkin:{:?}", req.action)).await;
-        for dead in expired {
-            let _ = db.remove_push_subscription(&dead).await;
-        }
+        // Notify subscribed family devices via Web Push (deep-linked to this event).
+        let notice = PushNotice {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: "Travel Update".to_owned(),
+            body: if ev.status_note.trim().is_empty() {
+                format!("Update on {}", ev.title)
+            } else {
+                format!("{}: {}", ev.title, ev.status_note)
+            },
+            url: format!("/?event={}", ev.id),
+            tag: "itinerary-family-update".to_owned(),
+            created_at: chrono::Utc::now(),
+        };
+        let (family_notified, _) =
+            notify_family_subscribers(&db, notice, &format!("checkin:{:?}", req.action)).await;
 
         (
             StatusCode::OK,
@@ -1319,6 +1526,12 @@ pub mod server {
                 get(|| family_doc_asset_handler("docs/calendar.js", "application/javascript")),
             )
             .route(
+                "/viewer_helpers.js",
+                get(|| {
+                    family_doc_asset_handler("docs/viewer_helpers.js", "application/javascript")
+                }),
+            )
+            .route(
                 "/robots.txt",
                 get(|| family_doc_asset_handler("docs/robots.txt", "text/plain; charset=utf-8")),
             )
@@ -1361,6 +1574,10 @@ pub mod server {
             .route("/api/push/subscribe", post(push_subscribe_handler))
             .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
             .route("/api/push/status", post(push_status_handler))
+            .route("/api/push/latest", get(push_latest_handler))
+            .route("/api/push/history", get(push_history_handler))
+            .route("/api/flight-status/{id}", get(flight_status_handler))
+            .route("/api/admin/broadcast", post(admin_broadcast_handler))
             .route("/api/push/log-error", post(push_log_error_handler))
             .route("/api/client-error", post(push_log_error_handler))
             .route("/api/checkin/{id}", post(checkin_handler))
@@ -1376,6 +1593,7 @@ pub mod server {
                 ),
             )
             .layer(axum::Extension(backup))
+            .layer(axum::Extension(FlightStatusCache::new()))
             .with_state(db)
     }
 
@@ -1389,9 +1607,15 @@ pub mod server {
         ))));
         Arc::clone(&backup).spawn_background_loop();
         let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(db_path));
+        let flight_cache = FlightStatusCache::new();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(maybe_notify_deploy_update(Arc::clone(&db)));
+            spawn_flight_watcher(Arc::clone(&db), flight_cache.clone());
+        }
 
         let state = FullstackState::new(ServeConfig::new(), App);
-        let api_router = build_api_router_with_backup(db, backup);
+        let api_router =
+            build_api_router_with_backup(db, backup).layer(axum::Extension(flight_cache));
 
         let router: Router<FullstackState> = Router::new()
             // `no-cache` makes browsers revalidate (cheap 304s) instead of
@@ -1467,6 +1691,83 @@ pub mod server {
                 .unwrap();
             let text = String::from_utf8(body.to_vec()).unwrap();
             assert!(text.contains("ItineraryCalendar"));
+        }
+
+        #[tokio::test]
+        async fn serves_latest_push_notice_with_no_store_and_tracks_deploy_version() {
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_push_notice_test_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let notice = PushNotice {
+                id: "n-1".to_owned(),
+                title: "Update from Zachary".to_owned(),
+                body: "Landed early, grabbing coffee!".to_owned(),
+                url: "/".to_owned(),
+                tag: "itinerary-admin-broadcast".to_owned(),
+                created_at: chrono::Utc::now(),
+            };
+            db.set_latest_push_notice(notice.clone()).await.unwrap();
+            let notice2 = PushNotice {
+                id: "n-2".to_owned(),
+                title: "New Itinerary Event".to_owned(),
+                body: "New event added: Dinner".to_owned(),
+                url: "/?event=ev-9".to_owned(),
+                tag: "itinerary-new-event".to_owned(),
+                created_at: chrono::Utc::now(),
+            };
+            db.set_latest_push_notice(notice2.clone()).await.unwrap();
+            db.set_last_notified_version("rev-001".to_owned())
+                .await
+                .unwrap();
+            assert_eq!(
+                db.get_last_notified_version().await.unwrap().as_deref(),
+                Some("rev-001")
+            );
+
+            let router = build_api_router(db);
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/push/latest")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let parsed: Option<PushNotice> = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed.unwrap().body, notice2.body);
+
+            let hist_resp = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/push/history")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let _ = std::fs::remove_file(tmp);
+            assert_eq!(hist_resp.status(), StatusCode::OK);
+            let hist_body = axum::body::to_bytes(hist_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let history: Vec<PushNotice> = serde_json::from_slice(&hist_body).unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].id, "n-2");
+            assert_eq!(history[1].id, "n-1");
         }
     }
 }

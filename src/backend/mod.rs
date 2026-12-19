@@ -5,6 +5,7 @@ pub mod backup;
 pub mod checkin_push;
 pub mod config;
 pub mod database;
+pub mod flight_watcher;
 pub mod github_sync;
 pub mod inbox;
 pub mod mailgun;

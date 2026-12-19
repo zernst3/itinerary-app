@@ -83,7 +83,12 @@ pub fn evaluate_checkin_reminders(
         if ev.status == EventStatus::Canceled {
             continue;
         }
-        let Some(trigger_base) = (if ev.event_type == EventType::Accommodation {
+        let is_transport = matches!(
+            ev.event_type,
+            EventType::Flight | EventType::Train | EventType::Car | EventType::Transit
+        );
+        let is_accommodation = ev.event_type == EventType::Accommodation;
+        let Some(arrival_base) = (if is_accommodation {
             ev.start_time.or(ev.end_time)
         } else {
             ev.end_time.or(ev.start_time)
@@ -93,12 +98,71 @@ pub fn evaluate_checkin_reminders(
         eval.checked_events += 1;
 
         match ev.check_in_status {
-            CheckInStatus::Arrived | CheckInStatus::Changed | CheckInStatus::Canceled => continue,
-            CheckInStatus::Pending => {
-                if now < trigger_base {
+            CheckInStatus::CheckedOut | CheckInStatus::Changed | CheckInStatus::Canceled => {
+                continue;
+            }
+            CheckInStatus::Arrived => {
+                // Lodging check-out reminder at `end_time` once the traveler has arrived.
+                if !is_accommodation {
                     continue;
                 }
-                if now > trigger_base + chrono::Duration::hours(policy.window_hours_after_trigger) {
+                let Some(checkout_at) = ev.end_time else {
+                    continue;
+                };
+                if now < checkout_at
+                    || now
+                        > checkout_at + chrono::Duration::hours(policy.window_hours_after_trigger)
+                {
+                    continue;
+                }
+                if ev.reminder_count >= policy.max_reminders {
+                    eval.snoozed_max_reached += 1;
+                    continue;
+                }
+                let interval_ok = ev.last_reminded_at.is_none_or(|last| {
+                    now - last >= chrono::Duration::minutes(policy.arrival_interval_mins)
+                });
+                if interval_ok {
+                    eval.due.push(DueReminder {
+                        event_id: ev.id.clone(),
+                        title: ev.title.clone(),
+                        prompt: format!(
+                            "Checked out of '{}' yet? Tap to mark checked out.",
+                            ev.title
+                        ),
+                    });
+                }
+            }
+            CheckInStatus::Pending | CheckInStatus::CheckedIn => {
+                // Transport pre-departure check-in reminder (30 min before start_time
+                // through 15 min after start_time) when still Pending.
+                if is_transport && ev.check_in_status == CheckInStatus::Pending {
+                    if let Some(dep_at) = ev.start_time {
+                        let dep_window_start = dep_at - chrono::Duration::minutes(30);
+                        let dep_window_end = dep_at + chrono::Duration::minutes(15);
+                        if now >= dep_window_start && now <= dep_window_end && now < arrival_base {
+                            let interval_ok = ev.last_reminded_at.is_none_or(|last| {
+                                now - last
+                                    >= chrono::Duration::minutes(policy.arrival_interval_mins)
+                            });
+                            if interval_ok && ev.reminder_count < policy.max_reminders {
+                                eval.due.push(DueReminder {
+                                    event_id: ev.id.clone(),
+                                    title: ev.title.clone(),
+                                    prompt: format!(
+                                        "Heading out for '{}'? Tap to mark at terminal / boarded.",
+                                        ev.title
+                                    ),
+                                });
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if now < arrival_base {
+                    continue;
+                }
+                if now > arrival_base + chrono::Duration::hours(policy.window_hours_after_trigger) {
                     continue;
                 }
                 if ev.reminder_count >= policy.max_reminders {
@@ -548,6 +612,48 @@ mod tests {
             "arrival prompt should say arrived, not check in: {}",
             eval.due[0].prompt
         );
+
+        // After marking Arrived, check-out reminder fires once end_time passes.
+        stay.check_in_status = CheckInStatus::Arrived;
+        stay.last_reminded_at = Some(arrived);
+        let checkout_due = Utc.with_ymd_and_hms(2026, 12, 28, 15, 10, 0).unwrap();
+        let co_eval = evaluate_checkin_reminders(std::slice::from_ref(&stay), checkout_due, policy);
+        assert_eq!(co_eval.due.len(), 1);
+        assert!(co_eval.due[0].prompt.contains("Checked out"));
+
+        // Once CheckedOut, no more reminders.
+        stay.check_in_status = CheckInStatus::CheckedOut;
+        assert!(
+            evaluate_checkin_reminders(std::slice::from_ref(&stay), checkout_due, policy)
+                .due
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn transport_reminds_at_departure_then_at_arrival() {
+        let mut flt = sample_flight();
+        let policy = ReminderPolicy::default();
+
+        // 20 minutes before departure -> pre-departure "at terminal / boarded" reminder.
+        let pre_dep = Utc.with_ymd_and_hms(2026, 12, 29, 21, 40, 0).unwrap();
+        let dep_eval = evaluate_checkin_reminders(std::slice::from_ref(&flt), pre_dep, policy);
+        assert_eq!(dep_eval.due.len(), 1);
+        assert!(dep_eval.due[0].prompt.contains("at terminal / boarded"));
+
+        // Once CheckedIn, stays quiet mid-flight, then fires arrival reminder after end_time.
+        flt.check_in_status = CheckInStatus::CheckedIn;
+        flt.last_reminded_at = Some(pre_dep);
+        let mid_flight = Utc.with_ymd_and_hms(2026, 12, 30, 2, 0, 0).unwrap();
+        assert!(
+            evaluate_checkin_reminders(std::slice::from_ref(&flt), mid_flight, policy)
+                .due
+                .is_empty()
+        );
+        let landed = Utc.with_ymd_and_hms(2026, 12, 30, 7, 10, 0).unwrap();
+        let arr_eval = evaluate_checkin_reminders(std::slice::from_ref(&flt), landed, policy);
+        assert_eq!(arr_eval.due.len(), 1);
+        assert!(arr_eval.due[0].prompt.contains("arrived/landed"));
     }
 
     #[test]

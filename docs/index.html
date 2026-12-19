@@ -371,12 +371,20 @@
           <div id="updated-line" class="muted"></div>
         </div>
         <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center;">
+          <button id="notif-bell-btn" class="btn btn-secondary btn-sm" type="button" aria-label="Notifications">🔔 Updates</button>
           <button id="notify-btn" class="btn btn-secondary btn-sm hidden" type="button">Notify me of updates</button>
           <a id="header-admin-link" href="/admin" class="btn btn-secondary btn-sm" style="text-decoration:none;">Admin</a>
           <button id="lock-btn" class="btn btn-secondary btn-sm" type="button">Lock</button>
         </div>
       </div>
       <div id="notify-status" class="muted hidden" style="margin-bottom:0.85rem;"></div>
+      <div id="notif-drawer" class="card hidden" style="margin-bottom:1rem; padding:0.85rem 1rem;">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.6rem;">
+          <strong style="font-size:0.95rem;">Recent Updates</strong>
+          <button id="notif-mark-all" class="btn btn-secondary btn-sm" type="button">Mark all read</button>
+        </div>
+        <div id="notif-list" class="muted" style="font-size:0.86rem;">No updates yet.</div>
+      </div>
 
       <!-- Preview-only Time Simulator (shown on localhost or ?preview=1) -->
       <div id="preview-bar" class="card hidden" style="border-color: var(--accent-amber); background: rgba(242, 169, 59, 0.08);">
@@ -395,6 +403,7 @@
         <select id="trip-select" class="input"></select>
       </div>
 
+      <div id="local-clock-slot"></div>
       <div id="hero-slot"></div>
       <div id="next-slot"></div>
       <div id="notes-slot"></div>
@@ -412,6 +421,7 @@
   </div>
 
   <script src="calendar.js"></script>
+  <script src="viewer_helpers.js"></script>
   <script>
     const STORAGE_KEY = 'itinerary_viewer_passphrase';
     let decryptedPayload = null;
@@ -427,6 +437,8 @@
     let viewEvents = [];
     let simulatedNowMs = null;
     let showHeroNotes = false;
+    let showHeroMap = true;
+    let liveHeroFlightCoords = null;
     let lastHeroEventId = null;
     let revealedPastCount = 0;
     // Only enable the Preview Time Simulator on localhost / 127.0.0.1 so family
@@ -632,53 +644,9 @@
       // 2. Deterministic date-scoped FlightStats link for flights with an airline+number code
       // so recurring daily flight numbers open the exact scheduled departure date.
       if (t === 'flight') {
-        const m = combined.match(/\b([A-Z]{2})\s?(\d{1,4})\b/);
-        let depParts = null;
-        if (ev.start_time) {
-          const dt = new Date(ev.start_time);
-          if (!Number.isNaN(dt.getTime())) {
-            try {
-              const fmt = new Intl.DateTimeFormat('en-US', {
-                timeZone: ev.timezone || 'UTC',
-                year: 'numeric',
-                month: 'numeric',
-                day: 'numeric'
-              });
-              const parts = Object.fromEntries(fmt.formatToParts(dt).map(p => [p.type, p.value]));
-              if (parts.year && parts.month && parts.day) {
-                depParts = { year: parts.year, month: parts.month, day: parts.day };
-              }
-            } catch (_) {
-              depParts = {
-                year: String(dt.getUTCFullYear()),
-                month: String(dt.getUTCMonth() + 1),
-                day: String(dt.getUTCDate())
-              };
-            }
-          }
+        if (window.ItineraryViewerHelpers) {
+          return window.ItineraryViewerHelpers.buildDateScopedFlightLink(ev);
         }
-        if (m) {
-          const carrier = m[1];
-          const num = m[2];
-          const display = `${carrier} ${num}`;
-          if (depParts) {
-            return {
-              url: `https://www.flightstats.com/v2/flight-tracker/${encodeURIComponent(carrier)}/${encodeURIComponent(num)}?year=${encodeURIComponent(depParts.year)}&month=${encodeURIComponent(depParts.month)}&date=${encodeURIComponent(depParts.day)}`,
-              label: `Track Flight ${display} Live ↗`
-            };
-          }
-          const code = `${carrier}${num}`;
-          return {
-            url: `https://www.flightaware.com/live/flight/${encodeURIComponent(code)}`,
-            label: `Track Flight ${display} Live ↗`
-          };
-        }
-        const dateHint = depParts ? `${depParts.year}-${depParts.month}-${depParts.day}` : '';
-        const query = `${ev.provider || ''} ${trackingNum} ${ev.title || ''} ${dateHint} flight status`.trim();
-        return {
-          url: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
-          label: 'Track Flight Status ↗'
-        };
       }
 
       if (lower.includes('flixbus')) {
@@ -816,14 +784,14 @@
       const pastStyle = isPast ? 'opacity: 0.78;' : '';
       const isStay = (ev.event_type || '').toLowerCase() === 'accommodation';
       return `
-        <div class="card ${isLive ? 'live' : (isOngoing ? 'ongoing' : '')}" style="${pastStyle}">
+        <div id="event-${escapeHtml(ev.id)}" class="card ${isLive ? 'live' : (isOngoing ? 'ongoing' : '')}" style="${pastStyle}">
           <div class="row-top">
             <div class="muted">${isStay ? 'Check-in from ' : ''}${formatTimeHtml(ev.start_time, ev.timezone)}${isPast ? ' · Completed' : ''}</div>
             <span class="${b.cls}">${escapeHtml(b.label)}</span>
           </div>
           ${tripChip(tripLabel)}
           <div class="title">${escapeHtml(ev.title)}</div>
-          ${ev.status_note ? `<div class="status-note-pill">${escapeHtml(ev.status_note)}</div>` : ''}
+          ${ev.status_note ? `<div class="status-note-pill">${escapeHtml(window.ItineraryViewerHelpers ? window.ItineraryViewerHelpers.formatStatusNoteForViewer(ev.status_note, ev) : ev.status_note)}</div>` : ''}
           ${ev.end_time ? `<div class="muted" style="margin-bottom:0.35rem;">${isStay ? 'Check-out by ' : 'Ends: '}${formatTimeHtml(ev.end_time, arrivalTimezone(ev))}</div>` : ''}
           <div class="meta-grid">
             <div><span class="meta-label">Where:</span>${escapeHtml(place)}</div>
@@ -944,6 +912,8 @@
       const ongoingIds = new Set(ongoing.map(e => e.id));
       const next = events.find(e => effectiveWindow(e, events).start > nowMs);
 
+      renderLocalClock(name, active, events, nowMs);
+
       const heroEl = document.getElementById('hero-slot');
       if (active) {
         if (lastHeroEventId !== active.id) {
@@ -953,12 +923,15 @@
         const url = mapsUrl(active);
         const tracker = liveTrackerLink(active);
         const hasNotes = Boolean((active.details || '').trim());
+        const embedMapUrl = window.ItineraryViewerHelpers
+          ? window.ItineraryViewerHelpers.buildEmbeddedMapUrl(active, liveHeroFlightCoords)
+          : null;
         heroEl.innerHTML = `
           <div class="card live">
             <div class="eyebrow"><span class="pulse"></span> Right Now</div>
             ${multipleTrips ? tripChip(tripLabelOf(active)) : ''}
             <div class="title">${escapeHtml(heroHeadline(name, active))}</div>
-            ${active.status_note ? `<div class="status-note-pill">${escapeHtml(active.status_note)}</div>` : ''}
+            ${active.status_note ? `<div class="status-note-pill">${escapeHtml(window.ItineraryViewerHelpers ? window.ItineraryViewerHelpers.formatStatusNoteForViewer(active.status_note, active) : active.status_note)}</div>` : ''}
             <div class="muted" style="margin-bottom:0.4rem;">${escapeHtml(active.title)}</div>
             <div class="meta-grid">
               ${active.provider ? `<div><span class="meta-label">Provider:</span>${escapeHtml(active.provider)}</div>` : ''}
@@ -967,9 +940,20 @@
               ${active.end_time ? `<div><span class="meta-label">Until:</span>${formatTimeHtml(active.end_time, arrivalTimezone(active))}</div>` : ''}
               ${active.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(active.address)}</div>` : ''}
             </div>
-            ${(url || tracker || hasNotes) ? `<div style="margin-top:0.65rem; display:flex; flex-wrap:wrap; align-items:center; gap:0.75rem 0.9rem;">
+            ${(embedMapUrl && showHeroMap) ? `
+              <div style="margin-top:0.75rem; border-radius:10px; overflow:hidden; border:1px solid rgba(255,255,255,0.14);">
+                <iframe
+                  title="Current location map"
+                  src="${escapeHtml(embedMapUrl)}"
+                  style="width:100%; height:200px; border:0; display:block;"
+                  loading="lazy"
+                  referrerpolicy="no-referrer"></iframe>
+              </div>
+            ` : ''}
+            ${(url || tracker || hasNotes || embedMapUrl) ? `<div style="margin-top:0.65rem; display:flex; flex-wrap:wrap; align-items:center; gap:0.75rem 0.9rem;">
               ${tracker ? `<a class="maps-link" href="${tracker.url}" target="_blank" rel="noopener noreferrer">${escapeHtml(tracker.label)}</a>` : ''}
               ${url ? `<a class="maps-link" href="${url}" target="_blank" rel="noopener noreferrer">Open location in Google Maps ↗</a>` : ''}
+              ${embedMapUrl ? `<button id="hero-map-toggle" class="btn btn-secondary btn-sm" type="button">${showHeroMap ? 'Hide map' : 'Show map'}</button>` : ''}
               ${hasNotes ? `<button id="hero-notes-toggle" class="btn btn-secondary btn-sm" type="button">${showHeroNotes ? 'Hide notes' : 'Show notes'}</button>` : ''}
             </div>` : ''}
             ${(hasNotes && showHeroNotes) ? `<div class="notes">${escapeHtml(active.details)}</div>` : ''}
@@ -991,6 +975,29 @@
             showHeroNotes = !showHeroNotes;
             renderAll();
           });
+        }
+        const mapBtn = document.getElementById('hero-map-toggle');
+        if (mapBtn) {
+          mapBtn.addEventListener('click', () => {
+            showHeroMap = !showHeroMap;
+            renderAll();
+          });
+        }
+        if ((active.event_type || '').toLowerCase() === 'flight') {
+          fetch('/api/flight-status/' + encodeURIComponent(active.id), { cache: 'no-store' })
+            .then(r => (r.ok ? r.json() : null))
+            .then(st => {
+              if (st && typeof st.latitude === 'number' && typeof st.longitude === 'number') {
+                const changed = !liveHeroFlightCoords ||
+                  liveHeroFlightCoords.lat !== st.latitude ||
+                  liveHeroFlightCoords.lon !== st.longitude;
+                liveHeroFlightCoords = { lat: st.latitude, lon: st.longitude };
+                if (changed) renderAll();
+              }
+            })
+            .catch(() => {});
+        } else {
+          liveHeroFlightCoords = null;
         }
       } else {
         lastHeroEventId = null;
@@ -1088,7 +1095,143 @@
       listEl.innerHTML = cardsHtml.length
         ? cardsHtml.join('')
         : '<div class="card muted">No upcoming events match this filter.</div>';
+      applyPendingFocusEvent();
     }
+
+    let pendingFocusEventId = new URLSearchParams(window.location.search).get('event');
+    function applyPendingFocusEvent() {
+      if (!pendingFocusEventId) return;
+      const targetId = pendingFocusEventId;
+      let el = document.getElementById('event-' + targetId);
+      if (!el && currentFilter !== 'all') {
+        currentFilter = 'all';
+        document.querySelectorAll('#filter-bar button').forEach(b => {
+          b.className = b.dataset.filter === 'all' ? 'btn btn-sm' : 'btn btn-secondary btn-sm';
+        });
+        renderAll();
+        return;
+      }
+      if (!el) return;
+      pendingFocusEventId = null;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.style.boxShadow = '0 0 0 3px #4fd1c5';
+      setTimeout(() => { el.style.boxShadow = ''; }, 3500);
+    }
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', (ev) => {
+        if (!ev.data || ev.data.type !== 'OPEN_EVENT') return;
+        if (ev.data.reload) {
+          window.location.reload();
+          return;
+        }
+        loadNotificationHistory();
+        try {
+          const u = new URL(ev.data.url || '/', window.location.origin);
+          const id = u.searchParams.get('event');
+          if (id) {
+            pendingFocusEventId = id;
+            applyPendingFocusEvent();
+          }
+        } catch (_) {}
+      });
+    }
+
+    // Persisted notification history with per-device read/unread state in localStorage.
+    const READ_NOTICES_KEY = 'itinerary_read_notices_v1';
+    let pushHistoryItems = [];
+    function getReadNoticeIds() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(READ_NOTICES_KEY) || '[]');
+        return new Set(Array.isArray(raw) ? raw : []);
+      } catch (_) {
+        return new Set();
+      }
+    }
+    function saveReadNoticeIds(set) {
+      try {
+        localStorage.setItem(READ_NOTICES_KEY, JSON.stringify(Array.from(set).slice(-100)));
+      } catch (_) {}
+    }
+    function renderNotificationHistory() {
+      const bell = document.getElementById('notif-bell-btn');
+      const list = document.getElementById('notif-list');
+      if (!bell || !list) return;
+      const readSet = getReadNoticeIds();
+      const unread = window.ItineraryViewerHelpers
+        ? window.ItineraryViewerHelpers.countUnreadNotices(pushHistoryItems, readSet)
+        : pushHistoryItems.filter(n => !readSet.has(n.id)).length;
+      bell.textContent = unread > 0 ? `🔔 Updates (${unread})` : '🔔 Updates';
+      if (!pushHistoryItems.length) {
+        list.innerHTML = '<div class="muted">No updates yet.</div>';
+        return;
+      }
+      list.innerHTML = pushHistoryItems.map(n => {
+        const isUnread = !readSet.has(n.id);
+        const when = n.created_at ? formatTime(n.created_at, '') : '';
+        return `
+          <div data-notice-id="${escapeHtml(n.id)}" data-notice-url="${escapeHtml(n.url || '/')}" data-notice-tag="${escapeHtml(n.tag || '')}"
+               style="padding:0.55rem 0.65rem; border-radius:8px; cursor:pointer; margin-bottom:0.35rem; background:${isUnread ? 'rgba(79, 209, 197, 0.14)' : 'rgba(255,255,255,0.03)'}; border:1px solid ${isUnread ? 'rgba(79, 209, 197, 0.45)' : 'rgba(255,255,255,0.08)'};">
+            <div style="display:flex; justify-content:space-between; gap:0.5rem; align-items:baseline;">
+              <strong style="font-size:0.88rem; color:#fff;">${isUnread ? '● ' : ''}${escapeHtml(n.title)}</strong>
+              <span class="muted" style="font-size:0.75rem;">${escapeHtml(when)}</span>
+            </div>
+            <div style="font-size:0.84rem; color:#d7ecee; margin-top:0.2rem;">${escapeHtml(n.body)}</div>
+          </div>
+        `;
+      }).join('');
+    }
+    async function loadNotificationHistory() {
+      try {
+        const resp = await fetch('/api/push/history', { cache: 'no-store' });
+        if (!resp.ok) return;
+        const items = await resp.json();
+        if (Array.isArray(items)) {
+          pushHistoryItems = items;
+          renderNotificationHistory();
+        }
+      } catch (_) {}
+    }
+    document.getElementById('notif-bell-btn').addEventListener('click', () => {
+      const drawer = document.getElementById('notif-drawer');
+      drawer.classList.toggle('hidden');
+      if (!drawer.classList.contains('hidden')) {
+        loadNotificationHistory();
+      }
+    });
+    document.getElementById('notif-mark-all').addEventListener('click', () => {
+      const readSet = getReadNoticeIds();
+      for (const n of pushHistoryItems) readSet.add(n.id);
+      saveReadNoticeIds(readSet);
+      renderNotificationHistory();
+    });
+    document.getElementById('notif-list').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-notice-id]');
+      if (!row) return;
+      const readSet = getReadNoticeIds();
+      readSet.add(row.dataset.noticeId);
+      saveReadNoticeIds(readSet);
+      renderNotificationHistory();
+      document.getElementById('notif-drawer').classList.add('hidden');
+      if (row.dataset.noticeTag === 'app-updated') {
+        window.location.reload();
+        return;
+      }
+      try {
+        const u = new URL(row.dataset.noticeUrl || '/', window.location.origin);
+        const id = u.searchParams.get('event');
+        if (id) {
+          pendingFocusEventId = id;
+          applyPendingFocusEvent();
+        }
+      } catch (_) {}
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        loadNotificationHistory();
+      }
+    });
+    loadNotificationHistory();
 
     async function tryUnlock(rawPassphrase) {
       const passphrase = String(rawPassphrase || '').trim();
@@ -1186,6 +1329,84 @@
       reportClientError('viewer:unhandledrejection', r && r.message ? r.message : String(r));
     });
 
+    function tzOffsetMinutesAt(date, timeZone) {
+      const fmt = new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+        hour12: false
+      });
+      const p = Object.fromEntries(fmt.formatToParts(date).map(x => [x.type, x.value]));
+      const h = p.hour === '24' ? 0 : Number(p.hour);
+      const asUtc = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), h, Number(p.minute), Number(p.second));
+      return Math.round((asUtc - date.getTime()) / 60000);
+    }
+
+    function renderLocalClock(travelerName, active, events, nowMs) {
+      const slot = document.getElementById('local-clock-slot');
+      if (!slot) return;
+      let tz = 'America/New_York';
+      let where = 'Home';
+      if (active) {
+        tz = (isTransport(active) ? arrivalTimezone(active) : active.timezone) || active.timezone || tz;
+        where = active.city || active.location_name || where;
+      } else {
+        const past = events.filter(e => effectiveWindow(e, events).end <= nowMs);
+        const recent = past.length ? past[past.length - 1] : null;
+        if (recent) {
+          tz = arrivalTimezone(recent) || recent.timezone || tz;
+          where = recent.city || recent.location_name || where;
+        }
+      }
+      const now = new Date(nowMs);
+      let timeStr = '';
+      try {
+        timeStr = new Intl.DateTimeFormat(undefined, {
+          timeZone: tz,
+          hour: 'numeric',
+          minute: '2-digit',
+          timeZoneName: 'short'
+        }).format(now);
+      } catch (_) {
+        tz = 'America/New_York';
+        timeStr = new Intl.DateTimeFormat(undefined, {
+          timeZone: tz,
+          hour: 'numeric',
+          minute: '2-digit',
+          timeZoneName: 'short'
+        }).format(now);
+      }
+      let rel = '';
+      try {
+        const viewerTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (viewerTz && window.ItineraryViewerHelpers) {
+          rel = window.ItineraryViewerHelpers.formatRelativeOffset(now, tz, viewerTz);
+        }
+      } catch (_) {}
+      slot.innerHTML = `
+        <div class="card" style="padding:0.7rem 1rem; margin-bottom:1rem; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.4rem 0.9rem;">
+          <div>
+            <span class="muted" style="font-size:0.82rem;">${escapeHtml(travelerName)}'s local time: </span>
+            <strong style="font-size:0.98rem;">${escapeHtml(timeStr)}</strong>
+            ${where ? `<span class="muted" style="font-size:0.82rem;"> · ${escapeHtml(where)}</span>` : ''}
+          </div>
+          ${rel ? `<span class="muted" style="font-size:0.8rem;">${escapeHtml(rel)}</span>` : ''}
+        </div>
+      `;
+    }
+
+    setInterval(() => {
+      if (decryptedPayload && simulatedNowMs === null) {
+        const evs = viewEvents || [];
+        const nowMs = effectiveNowMs();
+        const ongoing = evs.filter(e => {
+          const w = effectiveWindow(e, evs);
+          return w.start <= nowMs && nowMs < w.end;
+        });
+        renderLocalClock(decryptedPayload.traveler_name || 'Traveler', ongoing[0] || null, evs, nowMs);
+      }
+    }, 30000);
+
     // Support 1-tap `#pass=...` share link (immediately stripped from URL bar) or saved passphrase.
     let activeVapidPublicKey = '';
     let pushSubscribed = false;
@@ -1213,9 +1434,21 @@
       }
     }
     async function initPushOptIn() {
-      if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+      if (!('serviceWorker' in navigator)) return;
       try {
-        await navigator.serviceWorker.register('/sw.js');
+        let refreshing = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (refreshing) return;
+          refreshing = true;
+          window.location.reload();
+        });
+        const reg = await navigator.serviceWorker.register('/sw.js');
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            reg.update().catch(() => {});
+          }
+        });
+        if (!('PushManager' in window)) return;
         const res = await fetch('/api/push/vapid-key');
         if (!res.ok) return;
         const data = await res.json();

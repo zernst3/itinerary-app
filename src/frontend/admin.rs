@@ -11,8 +11,9 @@ use crate::frontend::login::{clear_auth, get_token};
 use crate::frontend::push_settings::AdminPushSettings;
 use crate::frontend::trip_bar::TripBar;
 use crate::models::{
-    ChatMessage, ChatRequest, ChatResponse, CheckInStatus, EventStatus, EventStatusUpdateRequest,
-    EventType, ItineraryEvent, PendingDraftItem, Trip, TripNotes,
+    AdminBroadcastRequest, AdminBroadcastResponse, ChatMessage, ChatRequest, ChatResponse,
+    CheckInStatus, EventStatus, EventStatusUpdateRequest, EventType, ItineraryEvent,
+    PendingDraftItem, Trip, TripNotes,
 };
 use crate::routes::Route;
 
@@ -189,6 +190,10 @@ pub fn Admin() -> Element {
     let mut form_provider = use_signal(String::new);
     let mut form_who = use_signal(String::new);
     let mut form_ref = use_signal(String::new);
+    let mut broadcast_msg = use_signal(String::new);
+    let mut broadcast_sending = use_signal(|| false);
+    let mut broadcast_feedback = use_signal(|| Option::<(bool, String)>::None);
+
     let mut form_tracking_num = use_signal(String::new);
     let mut form_tracking_url = use_signal(String::new);
     let mut form_details = use_signal(String::new);
@@ -550,6 +555,76 @@ pub fn Admin() -> Element {
                     status_msg.set(Some(msg));
                     spawn(fetch_admin_events());
                 },
+            }
+
+            // Custom Admin Broadcast to Subscribers
+            div { class: "card", style: "margin-bottom: 1.25rem;",
+                h2 { style: "margin-bottom: 0.35rem;", "Send Update to Subscribers" }
+                p { class: "muted-line", style: "margin-bottom: 0.75rem;",
+                    "Send a custom push notification to everyone subscribed to live updates."
+                }
+                div { style: "display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;",
+                    input {
+                        class: "input-field",
+                        style: "flex: 1 1 220px;",
+                        r#type: "text",
+                        maxlength: "240",
+                        placeholder: "e.g., Landed early, grabbing coffee before heading over!",
+                        value: "{broadcast_msg}",
+                        oninput: move |e| broadcast_msg.set(e.value()),
+                    }
+                    button {
+                        class: "btn",
+                        r#type: "button",
+                        disabled: broadcast_sending() || broadcast_msg.read().trim().is_empty(),
+                        onclick: move |_| {
+                            let text = broadcast_msg.read().trim().to_owned();
+                            if text.is_empty() {
+                                return;
+                            }
+                            broadcast_sending.set(true);
+                            broadcast_feedback.set(None);
+                            spawn(async move {
+                                let tok = get_token();
+                                let req = AdminBroadcastRequest {
+                                    title: String::new(),
+                                    message: text,
+                                };
+                                match api::post_json::<_, AdminBroadcastResponse>(
+                                    "/api/admin/broadcast",
+                                    tok.as_deref(),
+                                    &req,
+                                )
+                                .await
+                                {
+                                    Ok(resp) => {
+                                        broadcast_msg.set(String::new());
+                                        broadcast_feedback.set(Some((
+                                            false,
+                                            format!(
+                                                "Sent push notification to {} subscriber(s).",
+                                                resp.notified
+                                            ),
+                                        )));
+                                    }
+                                    Err(e) => {
+                                        broadcast_feedback
+                                            .set(Some((true, format!("Failed to send: {e}"))));
+                                    }
+                                }
+                                broadcast_sending.set(false);
+                            });
+                        },
+                        if broadcast_sending() { "Sending…" } else { "Send Push" }
+                    }
+                }
+                if let Some((is_err, text)) = broadcast_feedback.read().clone() {
+                    div {
+                        class: if is_err { "alert-box alert-error" } else { "alert-box alert-ok" },
+                        style: "margin-top: 0.6rem; margin-bottom: 0;",
+                        "{text}"
+                    }
+                }
             }
 
             // Action Bar

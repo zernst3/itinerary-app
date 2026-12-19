@@ -7,7 +7,7 @@
 pub mod server_db {
     use crate::backend::config::AppConfig;
     use crate::models::{
-        EmailDraftThread, EventStatus, ItineraryEvent, PushSubscriptionRecord,
+        EmailDraftThread, EventStatus, ItineraryEvent, PushNotice, PushSubscriptionRecord,
         PushSubscriptionRole, Trip, WhitelistEmail,
     };
     use std::fs::File;
@@ -41,6 +41,11 @@ pub mod server_db {
             endpoint: &str,
             role: PushSubscriptionRole,
         ) -> anyhow::Result<()>;
+        async fn get_latest_push_notice(&self) -> anyhow::Result<Option<PushNotice>>;
+        async fn get_push_history(&self) -> anyhow::Result<Vec<PushNotice>>;
+        async fn set_latest_push_notice(&self, notice: PushNotice) -> anyhow::Result<()>;
+        async fn get_last_notified_version(&self) -> anyhow::Result<Option<String>>;
+        async fn set_last_notified_version(&self, version: String) -> anyhow::Result<()>;
         async fn is_whitelisted(&self, email: &str) -> anyhow::Result<Option<String>>;
         async fn add_whitelist(&self, email: &str, role: &str) -> anyhow::Result<()>;
         async fn get_notes(&self) -> anyhow::Result<String>;
@@ -74,6 +79,12 @@ pub mod server_db {
         email_threads: Vec<EmailDraftThread>,
         #[serde(default)]
         processed_email_ids: Vec<String>,
+        #[serde(default)]
+        latest_push_notice: Option<PushNotice>,
+        #[serde(default)]
+        push_history: Vec<PushNotice>,
+        #[serde(default)]
+        last_notified_version: Option<String>,
     }
 
     pub struct LocalJsonDb {
@@ -92,6 +103,9 @@ pub mod server_db {
                 push_subscriptions: Vec::new(),
                 email_threads: Vec::new(),
                 processed_email_ids: Vec::new(),
+                latest_push_notice: None,
+                push_history: Vec::new(),
+                last_notified_version: None,
             };
 
             if file_path.exists() {
@@ -304,6 +318,49 @@ pub mod server_db {
                 self.save().await?;
             }
             Ok(())
+        }
+
+        async fn get_latest_push_notice(&self) -> anyhow::Result<Option<PushNotice>> {
+            let data = self.state.read().await;
+            Ok(data
+                .push_history
+                .first()
+                .cloned()
+                .or_else(|| data.latest_push_notice.clone()))
+        }
+
+        async fn get_push_history(&self) -> anyhow::Result<Vec<PushNotice>> {
+            let data = self.state.read().await;
+            if !data.push_history.is_empty() {
+                return Ok(data.push_history.clone());
+            }
+            Ok(data.latest_push_notice.iter().cloned().collect())
+        }
+
+        async fn set_latest_push_notice(&self, mut notice: PushNotice) -> anyhow::Result<()> {
+            if notice.id.trim().is_empty() {
+                notice.id = uuid::Uuid::new_v4().to_string();
+            }
+            let mut data = self.state.write().await;
+            data.latest_push_notice = Some(notice.clone());
+            data.push_history.insert(0, notice);
+            if data.push_history.len() > 50 {
+                data.push_history.truncate(50);
+            }
+            drop(data);
+            self.save().await
+        }
+
+        async fn get_last_notified_version(&self) -> anyhow::Result<Option<String>> {
+            let data = self.state.read().await;
+            Ok(data.last_notified_version.clone())
+        }
+
+        async fn set_last_notified_version(&self, version: String) -> anyhow::Result<()> {
+            let mut data = self.state.write().await;
+            data.last_notified_version = Some(version);
+            drop(data);
+            self.save().await
         }
 
         async fn is_whitelisted(&self, email: &str) -> anyhow::Result<Option<String>> {

@@ -100,7 +100,11 @@ pub enum EventStatus {
 pub enum CheckInStatus {
     #[default]
     Pending,
+    /// Transport departure milestone: at airport/station or boarded.
+    CheckedIn,
     Arrived,
+    /// Lodging departure milestone: checked out of accommodation.
+    CheckedOut,
     Delayed,
     Changed,
     Canceled,
@@ -529,7 +533,9 @@ pub struct VapidKeyResponse {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CheckInAction {
+    CheckedIn,
     Arrived,
+    CheckedOut,
     Delayed,
     Changed,
     Canceled,
@@ -556,6 +562,42 @@ pub struct CheckInResponse {
     pub ai_reply: Option<String>,
     pub published: bool,
     pub push_message: Option<String>,
+}
+
+/// Latest non-sensitive push notification notice fetched by `sw.js` upon
+/// receiving a payloadless VAPID wake push.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushNotice {
+    #[serde(default)]
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default = "default_push_url")]
+    pub url: String,
+    #[serde(default = "default_push_tag")]
+    pub tag: String,
+    pub created_at: DateTime<Utc>,
+}
+
+fn default_push_url() -> String {
+    "/".to_owned()
+}
+
+fn default_push_tag() -> String {
+    "itinerary-family-update".to_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminBroadcastRequest {
+    #[serde(default)]
+    pub title: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminBroadcastResponse {
+    pub notified: usize,
+    pub pruned: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,0 +1,110 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const H = require('../../docs/viewer_helpers.js');
+
+test('buildDateScopedFlightLink uses FlightStats with local departure date', () => {
+  // 2026-12-20T01:30:00Z is Dec 19 at 8:30 PM EST in America/New_York!
+  const link = H.buildDateScopedFlightLink({
+    event_type: 'flight',
+    tracking_number: 'AA 4548',
+    start_time: '2026-12-20T01:30:00Z',
+    timezone: 'America/New_York',
+    title: 'Flight LGA -> CHS'
+  });
+  assert.equal(
+    link.url,
+    'https://www.flightstats.com/v2/flight-tracker/AA/4548?year=2026&month=12&date=19'
+  );
+  assert.equal(link.label, 'Track Flight AA 4548 Live ↗');
+});
+
+test('buildDateScopedFlightLink falls back to FlightAware when start_time is absent', () => {
+  const link = H.buildDateScopedFlightLink({
+    event_type: 'flight',
+    tracking_number: 'DL 182',
+    start_time: null,
+    timezone: 'America/New_York'
+  });
+  assert.equal(link.url, 'https://www.flightaware.com/live/flight/DL182');
+});
+
+test('buildDateScopedFlightLink includes date in Google Search fallback when flight code missing', () => {
+  const link = H.buildDateScopedFlightLink({
+    event_type: 'flight',
+    provider: 'Delta',
+    title: 'Charter Flight',
+    start_time: '2026-12-29T15:00:00Z',
+    timezone: 'America/New_York'
+  });
+  assert.ok(link.url.startsWith('https://www.google.com/search?q='));
+  assert.ok(link.url.includes('2026-12-29'));
+});
+
+test('formatRelativeOffset reports same time, ahead, and behind accurately', () => {
+  const winter = new Date('2026-12-19T18:00:00Z');
+  assert.equal(
+    H.formatRelativeOffset(winter, 'America/New_York', 'America/New_York'),
+    'Same time as you'
+  );
+  assert.equal(
+    H.formatRelativeOffset(winter, 'Europe/Rome', 'America/New_York'),
+    '6 hrs ahead of you'
+  );
+  assert.equal(
+    H.formatRelativeOffset(winter, 'America/Los_Angeles', 'America/New_York'),
+    '3 hrs behind you'
+  );
+  assert.equal(
+    H.formatRelativeOffset(winter, 'America/Chicago', 'America/New_York'),
+    '1 hr behind you'
+  );
+});
+
+test('extractEventIdFromUrl parses event query parameter cleanly', () => {
+  assert.equal(H.extractEventIdFromUrl('/?event=ev-42'), 'ev-42');
+  assert.equal(
+    H.extractEventIdFromUrl('https://itinerary.zachary-ernst.dev/?event=abc-123&foo=1'),
+    'abc-123'
+  );
+  assert.equal(H.extractEventIdFromUrl('/'), null);
+  assert.equal(H.extractEventIdFromUrl('/?event=   '), null);
+});
+
+test('countUnreadNotices counts only unread items per device read set', () => {
+  const notices = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  assert.equal(H.countUnreadNotices(notices, new Set()), 3);
+  assert.equal(H.countUnreadNotices(notices, new Set(['a', 'c'])), 1);
+  assert.equal(H.countUnreadNotices(notices, ['a', 'b', 'c']), 0);
+});
+
+test('buildEmbeddedMapUrl uses live coordinates for active flight and address for lodging', () => {
+  const liveUrl = H.buildEmbeddedMapUrl(
+    { event_type: 'flight', location_name: 'CHS Airport' },
+    { lat: 36.12346, lon: -77.98765 }
+  );
+  assert.equal(
+    liveUrl,
+    'https://maps.google.com/maps?q=36.1235%2C-77.9877&z=7&output=embed'
+  );
+
+  const stayUrl = H.buildEmbeddedMapUrl(
+    { event_type: 'accommodation', address: '123 Main St, Rome, Italy' },
+    null
+  );
+  assert.equal(
+    stayUrl,
+    'https://maps.google.com/maps?q=123%20Main%20St%2C%20Rome%2C%20Italy&z=14&output=embed'
+  );
+
+  assert.equal(H.buildEmbeddedMapUrl({ event_type: 'activity' }, null), null);
+});
+
+test('formatStatusNoteForViewer converts legacy UTC status notes to local time', () => {
+  const formatted = H.formatStatusNoteForViewer('Arrived / checked in (17:20 UTC)', {
+    end_time: '2026-12-19T17:08:00Z',
+    end_timezone: 'America/New_York'
+  });
+  assert.equal(formatted, 'Arrived (12:20 PM EST)');
+  assert.ok(!formatted.includes('UTC'));
+  assert.ok(!formatted.toLowerCase().includes('checked in'));
+});
