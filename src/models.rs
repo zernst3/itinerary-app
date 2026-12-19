@@ -568,6 +568,8 @@ pub struct CheckInResponse {
 /// receiving a payloadless VAPID wake push.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PushNotice {
+    #[serde(default)]
+    pub id: String,
     pub title: String,
     pub body: String,
     #[serde(default = "default_push_url")]

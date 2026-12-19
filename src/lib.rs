@@ -252,6 +252,11 @@ pub mod server {
         ([(header::CACHE_CONTROL, "no-store")], Json(notice))
     }
 
+    async fn push_history_handler(State(db): State<Arc<dyn ItineraryDb>>) -> impl IntoResponse {
+        let history = db.get_push_history().await.unwrap_or_default();
+        ([(header::CACHE_CONTROL, "no-store")], Json(history))
+    }
+
     async fn admin_broadcast_handler(
         State(db): State<Arc<dyn ItineraryDb>>,
         headers: axum::http::HeaderMap,
@@ -274,6 +279,7 @@ pub mod server {
             req.title.trim().chars().take(80).collect()
         };
         let notice = PushNotice {
+            id: uuid::Uuid::new_v4().to_string(),
             title,
             body,
             url: "/".to_owned(),
@@ -311,6 +317,7 @@ pub mod server {
         // Only push if we had a previous version recorded (skip very first cold bootstrap).
         if previous.is_some() {
             let notice = PushNotice {
+                id: uuid::Uuid::new_v4().to_string(),
                 title: "Itinerary App Updated".to_owned(),
                 body: "A new version is live — tap to reload.".to_owned(),
                 url: "/".to_owned(),
@@ -351,6 +358,7 @@ pub mod server {
                 republish_snapshot(&db).await;
                 if is_new && event.status != EventStatus::Canceled {
                     let notice = PushNotice {
+                        id: uuid::Uuid::new_v4().to_string(),
                         title: "New Itinerary Event".to_owned(),
                         body: format!("New event added: {}", event.title),
                         url: format!("/?event={}", event.id),
@@ -681,6 +689,7 @@ pub mod server {
                 "/".to_owned()
             };
             let notice = PushNotice {
+                id: uuid::Uuid::new_v4().to_string(),
                 title: "New Itinerary Event".to_owned(),
                 body,
                 url,
@@ -1264,6 +1273,7 @@ pub mod server {
 
         // Notify subscribed family devices via Web Push (deep-linked to this event).
         let notice = PushNotice {
+            id: uuid::Uuid::new_v4().to_string(),
             title: "Travel Update".to_owned(),
             body: if ev.status_note.trim().is_empty() {
                 format!("Update on {}", ev.title)
@@ -1534,6 +1544,7 @@ pub mod server {
             .route("/api/push/unsubscribe", post(push_unsubscribe_handler))
             .route("/api/push/status", post(push_status_handler))
             .route("/api/push/latest", get(push_latest_handler))
+            .route("/api/push/history", get(push_history_handler))
             .route("/api/admin/broadcast", post(admin_broadcast_handler))
             .route("/api/push/log-error", post(push_log_error_handler))
             .route("/api/client-error", post(push_log_error_handler))
@@ -1656,6 +1667,7 @@ pub mod server {
             ));
             let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
             let notice = PushNotice {
+                id: "n-1".to_owned(),
                 title: "Update from Zachary".to_owned(),
                 body: "Landed early, grabbing coffee!".to_owned(),
                 url: "/".to_owned(),
@@ -1663,6 +1675,15 @@ pub mod server {
                 created_at: chrono::Utc::now(),
             };
             db.set_latest_push_notice(notice.clone()).await.unwrap();
+            let notice2 = PushNotice {
+                id: "n-2".to_owned(),
+                title: "New Itinerary Event".to_owned(),
+                body: "New event added: Dinner".to_owned(),
+                url: "/?event=ev-9".to_owned(),
+                tag: "itinerary-new-event".to_owned(),
+                created_at: chrono::Utc::now(),
+            };
+            db.set_latest_push_notice(notice2.clone()).await.unwrap();
             db.set_last_notified_version("rev-001".to_owned())
                 .await
                 .unwrap();
@@ -1673,6 +1694,7 @@ pub mod server {
 
             let router = build_api_router(db);
             let response = router
+                .clone()
                 .oneshot(
                     axum::http::Request::builder()
                         .uri("/api/push/latest")
@@ -1681,8 +1703,6 @@ pub mod server {
                 )
                 .await
                 .unwrap();
-            let _ = std::fs::remove_file(tmp);
-
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
                 response.headers().get(header::CACHE_CONTROL).unwrap(),
@@ -1692,7 +1712,26 @@ pub mod server {
                 .await
                 .unwrap();
             let parsed: Option<PushNotice> = serde_json::from_slice(&body).unwrap();
-            assert_eq!(parsed.unwrap().body, notice.body);
+            assert_eq!(parsed.unwrap().body, notice2.body);
+
+            let hist_resp = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/push/history")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let _ = std::fs::remove_file(tmp);
+            assert_eq!(hist_resp.status(), StatusCode::OK);
+            let hist_body = axum::body::to_bytes(hist_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let history: Vec<PushNotice> = serde_json::from_slice(&hist_body).unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].id, "n-2");
+            assert_eq!(history[1].id, "n-1");
         }
     }
 }

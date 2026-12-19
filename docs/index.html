@@ -371,12 +371,20 @@
           <div id="updated-line" class="muted"></div>
         </div>
         <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center;">
+          <button id="notif-bell-btn" class="btn btn-secondary btn-sm" type="button" aria-label="Notifications">🔔 Updates</button>
           <button id="notify-btn" class="btn btn-secondary btn-sm hidden" type="button">Notify me of updates</button>
           <a id="header-admin-link" href="/admin" class="btn btn-secondary btn-sm" style="text-decoration:none;">Admin</a>
           <button id="lock-btn" class="btn btn-secondary btn-sm" type="button">Lock</button>
         </div>
       </div>
       <div id="notify-status" class="muted hidden" style="margin-bottom:0.85rem;"></div>
+      <div id="notif-drawer" class="card hidden" style="margin-bottom:1rem; padding:0.85rem 1rem;">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.6rem;">
+          <strong style="font-size:0.95rem;">Recent Updates</strong>
+          <button id="notif-mark-all" class="btn btn-secondary btn-sm" type="button">Mark all read</button>
+        </div>
+        <div id="notif-list" class="muted" style="font-size:0.86rem;">No updates yet.</div>
+      </div>
 
       <!-- Preview-only Time Simulator (shown on localhost or ?preview=1) -->
       <div id="preview-bar" class="card hidden" style="border-color: var(--accent-amber); background: rgba(242, 169, 59, 0.08);">
@@ -1121,6 +1129,7 @@
           window.location.reload();
           return;
         }
+        loadNotificationHistory();
         try {
           const u = new URL(ev.data.url || '/', window.location.origin);
           const id = u.searchParams.get('event');
@@ -1131,6 +1140,100 @@
         } catch (_) {}
       });
     }
+
+    // Persisted notification history with per-device read/unread state in localStorage.
+    const READ_NOTICES_KEY = 'itinerary_read_notices_v1';
+    let pushHistoryItems = [];
+    function getReadNoticeIds() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(READ_NOTICES_KEY) || '[]');
+        return new Set(Array.isArray(raw) ? raw : []);
+      } catch (_) {
+        return new Set();
+      }
+    }
+    function saveReadNoticeIds(set) {
+      try {
+        localStorage.setItem(READ_NOTICES_KEY, JSON.stringify(Array.from(set).slice(-100)));
+      } catch (_) {}
+    }
+    function renderNotificationHistory() {
+      const bell = document.getElementById('notif-bell-btn');
+      const list = document.getElementById('notif-list');
+      if (!bell || !list) return;
+      const readSet = getReadNoticeIds();
+      const unread = pushHistoryItems.filter(n => !readSet.has(n.id)).length;
+      bell.textContent = unread > 0 ? `🔔 Updates (${unread})` : '🔔 Updates';
+      if (!pushHistoryItems.length) {
+        list.innerHTML = '<div class="muted">No updates yet.</div>';
+        return;
+      }
+      list.innerHTML = pushHistoryItems.map(n => {
+        const isUnread = !readSet.has(n.id);
+        const when = n.created_at ? formatTime(n.created_at, '') : '';
+        return `
+          <div data-notice-id="${escapeHtml(n.id)}" data-notice-url="${escapeHtml(n.url || '/')}" data-notice-tag="${escapeHtml(n.tag || '')}"
+               style="padding:0.55rem 0.65rem; border-radius:8px; cursor:pointer; margin-bottom:0.35rem; background:${isUnread ? 'rgba(79, 209, 197, 0.14)' : 'rgba(255,255,255,0.03)'}; border:1px solid ${isUnread ? 'rgba(79, 209, 197, 0.45)' : 'rgba(255,255,255,0.08)'};">
+            <div style="display:flex; justify-content:space-between; gap:0.5rem; align-items:baseline;">
+              <strong style="font-size:0.88rem; color:#fff;">${isUnread ? '● ' : ''}${escapeHtml(n.title)}</strong>
+              <span class="muted" style="font-size:0.75rem;">${escapeHtml(when)}</span>
+            </div>
+            <div style="font-size:0.84rem; color:#d7ecee; margin-top:0.2rem;">${escapeHtml(n.body)}</div>
+          </div>
+        `;
+      }).join('');
+    }
+    async function loadNotificationHistory() {
+      try {
+        const resp = await fetch('/api/push/history', { cache: 'no-store' });
+        if (!resp.ok) return;
+        const items = await resp.json();
+        if (Array.isArray(items)) {
+          pushHistoryItems = items;
+          renderNotificationHistory();
+        }
+      } catch (_) {}
+    }
+    document.getElementById('notif-bell-btn').addEventListener('click', () => {
+      const drawer = document.getElementById('notif-drawer');
+      drawer.classList.toggle('hidden');
+      if (!drawer.classList.contains('hidden')) {
+        loadNotificationHistory();
+      }
+    });
+    document.getElementById('notif-mark-all').addEventListener('click', () => {
+      const readSet = getReadNoticeIds();
+      for (const n of pushHistoryItems) readSet.add(n.id);
+      saveReadNoticeIds(readSet);
+      renderNotificationHistory();
+    });
+    document.getElementById('notif-list').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-notice-id]');
+      if (!row) return;
+      const readSet = getReadNoticeIds();
+      readSet.add(row.dataset.noticeId);
+      saveReadNoticeIds(readSet);
+      renderNotificationHistory();
+      document.getElementById('notif-drawer').classList.add('hidden');
+      if (row.dataset.noticeTag === 'app-updated') {
+        window.location.reload();
+        return;
+      }
+      try {
+        const u = new URL(row.dataset.noticeUrl || '/', window.location.origin);
+        const id = u.searchParams.get('event');
+        if (id) {
+          pendingFocusEventId = id;
+          applyPendingFocusEvent();
+        }
+      } catch (_) {}
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        loadNotificationHistory();
+      }
+    });
+    loadNotificationHistory();
 
     async function tryUnlock(rawPassphrase) {
       const passphrase = String(rawPassphrase || '').trim();
