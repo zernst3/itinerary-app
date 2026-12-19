@@ -990,7 +990,17 @@ pub mod server {
                 ev.check_in_eta = None;
                 ev.status = EventStatus::Scheduled;
                 ev.status_note = if trimmed_note.is_empty() {
-                    format!("Arrived / checked in ({})", now.format("%H:%M UTC"))
+                    let tz_name = if ev.end_timezone.trim().is_empty() {
+                        ev.timezone.as_str()
+                    } else {
+                        ev.end_timezone.as_str()
+                    };
+                    if let Ok(tz) = tz_name.parse::<chrono_tz::Tz>() {
+                        let local = now.with_timezone(&tz);
+                        format!("Arrived ({})", local.format("%-I:%M %p %Z"))
+                    } else {
+                        format!("Arrived ({})", now.format("%H:%M UTC"))
+                    }
                 } else {
                     trimmed_note.clone()
                 };

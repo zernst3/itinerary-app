@@ -595,7 +595,7 @@
     }
 
     const ALLOWED_TRACKING_DOMAINS = [
-      'flightaware.com', 'flightradar24.com', 'flixbus.com', 'amtrak.com',
+      'flightaware.com', 'flightstats.com', 'flightradar24.com', 'flixbus.com', 'amtrak.com',
       'portalpasazera.pl', 'intercity.pl', 'luxexpress.eu', 'oebb.at',
       'sbb.ch', 'eurostar.com', 'bahn.de', 'trenitalia.com', 'italotreno.it',
       'renfe.com', 'sncf-connect.com', 'cp.pt', 'ns.nl', 'nationalrail.co.uk',
@@ -629,18 +629,52 @@
         return { url: trackingUrl, label };
       }
 
-      // 2. Deterministic FlightAware link for flights with an airline+number code.
+      // 2. Deterministic date-scoped FlightStats link for flights with an airline+number code
+      // so recurring daily flight numbers open the exact scheduled departure date.
       if (t === 'flight') {
         const m = combined.match(/\b([A-Z]{2})\s?(\d{1,4})\b/);
+        let depParts = null;
+        if (ev.start_time) {
+          const dt = new Date(ev.start_time);
+          if (!Number.isNaN(dt.getTime())) {
+            try {
+              const fmt = new Intl.DateTimeFormat('en-US', {
+                timeZone: ev.timezone || 'UTC',
+                year: 'numeric',
+                month: 'numeric',
+                day: 'numeric'
+              });
+              const parts = Object.fromEntries(fmt.formatToParts(dt).map(p => [p.type, p.value]));
+              if (parts.year && parts.month && parts.day) {
+                depParts = { year: parts.year, month: parts.month, day: parts.day };
+              }
+            } catch (_) {
+              depParts = {
+                year: String(dt.getUTCFullYear()),
+                month: String(dt.getUTCMonth() + 1),
+                day: String(dt.getUTCDate())
+              };
+            }
+          }
+        }
         if (m) {
-          const code = `${m[1]}${m[2]}`;
-          const display = `${m[1]} ${m[2]}`;
+          const carrier = m[1];
+          const num = m[2];
+          const display = `${carrier} ${num}`;
+          if (depParts) {
+            return {
+              url: `https://www.flightstats.com/v2/flight-tracker/${encodeURIComponent(carrier)}/${encodeURIComponent(num)}?year=${encodeURIComponent(depParts.year)}&month=${encodeURIComponent(depParts.month)}&date=${encodeURIComponent(depParts.day)}`,
+              label: `Track Flight ${display} Live ↗`
+            };
+          }
+          const code = `${carrier}${num}`;
           return {
             url: `https://www.flightaware.com/live/flight/${encodeURIComponent(code)}`,
             label: `Track Flight ${display} Live ↗`
           };
         }
-        const query = `${ev.provider || ''} ${trackingNum} ${ev.title || ''} flight status`.trim();
+        const dateHint = depParts ? `${depParts.year}-${depParts.month}-${depParts.day}` : '';
+        const query = `${ev.provider || ''} ${trackingNum} ${ev.title || ''} ${dateHint} flight status`.trim();
         return {
           url: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
           label: 'Track Flight Status ↗'
