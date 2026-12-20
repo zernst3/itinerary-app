@@ -63,7 +63,9 @@ pub mod server {
     use dioxus::server::{render_handler, DioxusRouterExt, FullstackState, ServeConfig};
     use tower_http::services::ServeDir;
 
-    use crate::backend::ai_client::{parse_chat_turn, parse_text_to_events};
+    use crate::backend::ai_client::{
+        filter_context_by_lookback, parse_chat_turn, parse_text_to_events,
+    };
     use crate::backend::auth::auth_service::{is_local_dev, verify_jwt};
     use crate::backend::backup::{BackupConfig, BackupManager, BackupRunOutcome};
     use crate::backend::checkin_push::{
@@ -554,24 +556,19 @@ pub mod server {
             .iter()
             .find(|t| t.id == trip_id)
             .map_or_else(|| "Upcoming Trip".to_owned(), |t| t.name.clone());
-        let other_trips: Vec<Trip> = all_trips
-            .iter()
-            .filter(|t| t.id != trip_id)
-            .cloned()
-            .collect();
-        let trip_events: Vec<ItineraryEvent> = all_events
-            .iter()
-            .filter(|e| e.trip_id == trip_id || e.trip_id.is_empty())
-            .cloned()
-            .collect();
+        // Pass all recent events across every trip (matching email ingest) so
+        // in-app chat can always see and update events regardless of which trip
+        // is selected in the Admin TripBar.
+        let (context_events, context_trips) =
+            filter_context_by_lookback(&all_events, &all_trips, chrono::Utc::now(), 90);
 
         match parse_chat_turn(
             &payload.message,
             &payload.history,
             &payload.pending_drafts,
-            &trip_events,
+            &context_events,
             &selected_trip_name,
-            &other_trips,
+            &context_trips,
             payload.allow_edit_cancel,
             "ai",
         )
@@ -581,7 +578,7 @@ pub mod server {
                 let conflicts = if payload.allow_edit_cancel {
                     Vec::new()
                 } else {
-                    detect_policy_conflicts(&trip_events, &outcome.items)
+                    detect_policy_conflicts(&all_events, &outcome.items)
                 };
                 let needs_clarification = outcome.confidence != "high"
                     || !outcome.questions.is_empty()
@@ -723,7 +720,33 @@ pub mod server {
             if report.canceled > 0 {
                 parts.push(format!("{} marked canceled", report.canceled));
             }
-            format!("Done: {}.", parts.join(", "))
+            let details_list: Vec<String> = report
+                .saved_events
+                .iter()
+                .map(|ev| {
+                    let tz_raw = if ev.end_timezone.trim().is_empty() {
+                        ev.timezone.as_str()
+                    } else {
+                        ev.end_timezone.as_str()
+                    };
+                    let tz = tz_raw
+                        .parse::<chrono_tz::Tz>()
+                        .unwrap_or(chrono_tz::America::New_York);
+                    match ev.end_time {
+                        Some(end) => format!(
+                            "{} (ends {})",
+                            ev.title,
+                            end.with_timezone(&tz).format("%a %b %d, %-I:%M %p %Z")
+                        ),
+                        None => ev.title.clone(),
+                    }
+                })
+                .collect();
+            if details_list.is_empty() {
+                format!("Done: {}.", parts.join(", "))
+            } else {
+                format!("Done: {} — {}.", parts.join(", "), details_list.join("; "))
+            }
         };
 
         if !report.flagged_critical.is_empty() {
