@@ -68,6 +68,7 @@ pub mod server {
     };
     use crate::backend::auth::auth_service::{is_local_dev, verify_jwt};
     use crate::backend::backup::{BackupConfig, BackupManager, BackupRunOutcome};
+    use crate::backend::calendar_feed::{build_ical_feed, tokens_equal_ct};
     use crate::backend::checkin_push::{
         dispatch_web_pushes, evaluate_checkin_reminders, ReminderPolicy, VapidConfig,
     };
@@ -82,7 +83,9 @@ pub mod server {
         apply_incoming_events, apply_incoming_events_with_policy, detect_policy_conflicts,
         IncomingEvent,
     };
-    use crate::backend::publish::publish_encrypted_snapshot;
+    use crate::backend::publish::{
+        publish_encrypted_snapshot, publish_encrypted_snapshot_with_calendar,
+    };
     use crate::models::{
         AdminBroadcastRequest, AdminBroadcastResponse, ChatRequest, ChatResponse, CheckInAction,
         CheckInRequest, CheckInResponse, CheckInStatus, CronCheckInSummary, EventStatus,
@@ -150,7 +153,11 @@ pub mod server {
             std::env::var("ITINERARY_PUBLISH_PATH")
                 .unwrap_or_else(|_| "docs/itinerary.enc.json".to_owned()),
         );
-        if let Err(e) = publish_encrypted_snapshot(
+        let calendar_token = db
+            .get_or_create_calendar_feed_token()
+            .await
+            .unwrap_or_default();
+        if let Err(e) = publish_encrypted_snapshot_with_calendar(
             &events_now,
             &trips_now,
             &notes_now,
@@ -159,6 +166,7 @@ pub mod server {
             &traveler_name,
             None,
             None,
+            &calendar_token,
         ) {
             tracing::error!("Auto-publish of family snapshot failed: {e:?}");
             return (false, None);
@@ -266,6 +274,32 @@ pub mod server {
     ) -> impl IntoResponse {
         let snap = cache.get(&id).await;
         ([(header::CACHE_CONTROL, "no-store")], Json(snap))
+    }
+
+    async fn calendar_feed_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        Path(raw_token): Path<String>,
+    ) -> impl IntoResponse {
+        let supplied = raw_token.strip_suffix(".ics").unwrap_or(&raw_token);
+        let Ok(expected) = db.get_or_create_calendar_feed_token().await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Calendar unavailable").into_response();
+        };
+        if !tokens_equal_ct(&expected, supplied) {
+            return (StatusCode::NOT_FOUND, "Calendar not found").into_response();
+        }
+        let events = db.get_events().await.unwrap_or_default();
+        let traveler_name =
+            std::env::var("ITINERARY_TRAVELER_NAME").unwrap_or_else(|_| "Zach".to_owned());
+        let ics = build_ical_feed(&traveler_name, &events, chrono::Utc::now());
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            ics,
+        )
+            .into_response()
     }
 
     async fn admin_broadcast_handler(
@@ -1600,6 +1634,7 @@ pub mod server {
             .route("/api/push/latest", get(push_latest_handler))
             .route("/api/push/history", get(push_history_handler))
             .route("/api/flight-status/{id}", get(flight_status_handler))
+            .route("/api/calendar/{token}", get(calendar_feed_handler))
             .route("/api/admin/broadcast", post(admin_broadcast_handler))
             .route("/api/push/log-error", post(push_log_error_handler))
             .route("/api/client-error", post(push_log_error_handler))
@@ -1632,7 +1667,11 @@ pub mod server {
         let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(db_path));
         let flight_cache = FlightStatusCache::new();
         if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::spawn(maybe_notify_deploy_update(Arc::clone(&db)));
+            let db_boot = Arc::clone(&db);
+            tokio::spawn(async move {
+                let _ = republish_snapshot(&db_boot).await;
+                maybe_notify_deploy_update(db_boot).await;
+            });
             spawn_flight_watcher(Arc::clone(&db), flight_cache.clone());
         }
 
@@ -1791,6 +1830,53 @@ pub mod server {
             assert_eq!(history.len(), 2);
             assert_eq!(history[0].id, "n-2");
             assert_eq!(history[1].id, "n-1");
+        }
+
+        #[tokio::test]
+        async fn serves_secret_calendar_feed_and_rejects_wrong_token() {
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_cal_feed_test_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let token = db.get_or_create_calendar_feed_token().await.unwrap();
+            let router = build_api_router(db);
+
+            let ok_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/api/calendar/{token}.ics"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok_resp.status(), StatusCode::OK);
+            assert_eq!(
+                ok_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "text/calendar; charset=utf-8"
+            );
+            let body = axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(String::from_utf8(body.to_vec())
+                .unwrap()
+                .starts_with("BEGIN:VCALENDAR\r\n"));
+
+            let bad_resp = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/calendar/wrong-token.ics")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let _ = std::fs::remove_file(tmp);
+            assert_eq!(bad_resp.status(), StatusCode::NOT_FOUND);
         }
     }
 }

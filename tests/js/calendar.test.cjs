@@ -290,3 +290,20 @@ test('download file name is a safe slug with the local date', () => {
   assert.equal(cal.icsFilename(baseEvent({ title: 'Flight: NYC → Rome / UA 104' })), 'flight-nyc-rome-ua-104-2026-07-04.ics');
   assert.equal(cal.icsFilename(baseEvent({ title: '' })), 'event-2026-07-04.ics');
 });
+
+test('Outlook / Live.com link encodes subject, ISO start/end, and location', () => {
+  const url = new URL(cal.outlookCalendarUrl(baseEvent(), { travelerName: 'Zach' }));
+  assert.equal(url.origin, 'https://outlook.live.com');
+  assert.equal(url.searchParams.get('subject'), 'Zach: Dinner at Example Bistro');
+  assert.equal(url.searchParams.get('startdt'), '2026-07-04T22:00:00.000Z');
+  assert.equal(url.searchParams.get('enddt'), '2026-07-05T00:00:00.000Z');
+  assert.equal(url.searchParams.get('location'), '1 Example Street, Sampletown');
+});
+
+test('calendarSubscribeLinks builds Apple webcal, Google, and Outlook/Live.com subscribe URLs', () => {
+  const links = cal.calendarSubscribeLinks('https://itinerary.zachary-ernst.dev', 'tok123', 'Zach');
+  assert.equal(links.httpsUrl, 'https://itinerary.zachary-ernst.dev/api/calendar/tok123.ics');
+  assert.equal(links.webcalUrl, 'webcal://itinerary.zachary-ernst.dev/api/calendar/tok123.ics');
+  assert.ok(links.googleUrl.startsWith('https://calendar.google.com/calendar/r?cid=webcal'));
+  assert.ok(links.outlookUrl.startsWith('https://outlook.live.com/calendar/0/addfromweb?url=https'));
+});

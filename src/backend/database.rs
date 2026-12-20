@@ -46,6 +46,7 @@ pub mod server_db {
         async fn set_latest_push_notice(&self, notice: PushNotice) -> anyhow::Result<()>;
         async fn get_last_notified_version(&self) -> anyhow::Result<Option<String>>;
         async fn set_last_notified_version(&self, version: String) -> anyhow::Result<()>;
+        async fn get_or_create_calendar_feed_token(&self) -> anyhow::Result<String>;
         async fn is_whitelisted(&self, email: &str) -> anyhow::Result<Option<String>>;
         async fn add_whitelist(&self, email: &str, role: &str) -> anyhow::Result<()>;
         async fn get_notes(&self) -> anyhow::Result<String>;
@@ -85,6 +86,8 @@ pub mod server_db {
         push_history: Vec<PushNotice>,
         #[serde(default)]
         last_notified_version: Option<String>,
+        #[serde(default)]
+        calendar_feed_token: Option<String>,
     }
 
     pub struct LocalJsonDb {
@@ -106,6 +109,7 @@ pub mod server_db {
                 latest_push_notice: None,
                 push_history: Vec::new(),
                 last_notified_version: None,
+                calendar_feed_token: None,
             };
 
             if file_path.exists() {
@@ -361,6 +365,32 @@ pub mod server_db {
             data.last_notified_version = Some(version);
             drop(data);
             self.save().await
+        }
+
+        async fn get_or_create_calendar_feed_token(&self) -> anyhow::Result<String> {
+            {
+                let data = self.state.read().await;
+                if let Some(ref tok) = data.calendar_feed_token {
+                    if !tok.trim().is_empty() {
+                        return Ok(tok.clone());
+                    }
+                }
+            }
+            let token = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            let mut data = self.state.write().await;
+            if let Some(ref tok) = data.calendar_feed_token {
+                if !tok.trim().is_empty() {
+                    return Ok(tok.clone());
+                }
+            }
+            data.calendar_feed_token = Some(token.clone());
+            drop(data);
+            self.save().await?;
+            Ok(token)
         }
 
         async fn is_whitelisted(&self, email: &str) -> anyhow::Result<Option<String>> {

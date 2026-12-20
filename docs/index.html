@@ -371,6 +371,7 @@
           <div id="updated-line" class="muted"></div>
         </div>
         <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center;">
+          <button id="cal-sub-btn" class="btn btn-secondary btn-sm hidden" type="button">📅 Subscribe to Calendar</button>
           <button id="notif-bell-btn" class="btn btn-secondary btn-sm" type="button" aria-label="Notifications">🔔 Updates</button>
           <button id="notify-btn" class="btn btn-secondary btn-sm hidden" type="button">Notify me of updates</button>
           <a id="header-admin-link" href="/admin" class="btn btn-secondary btn-sm" style="text-decoration:none;">Admin</a>
@@ -378,6 +379,17 @@
         </div>
       </div>
       <div id="notify-status" class="muted hidden" style="margin-bottom:0.85rem;"></div>
+      <div id="cal-sub-drawer" class="card hidden" style="margin-bottom:1rem; padding:0.9rem 1rem;">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.4rem;">
+          <strong style="font-size:0.95rem;">Subscribe to Live Calendar Feed</strong>
+          <button id="cal-sub-close" class="btn btn-secondary btn-sm" type="button">Close</button>
+        </div>
+        <p class="muted" style="font-size:0.84rem; margin:0 0 0.7rem 0; line-height:1.45;">
+          Subscribing adds a live, read-only copy of this itinerary to your calendar app (marked as <em>Free</em> so it never blocks your schedule). Whenever flights, stays, or times change — or new trips are added — your calendar automatically updates in the background with no need to re-download.
+        </p>
+        <div id="cal-sub-links" style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center;"></div>
+        <div id="cal-copy-status" class="muted hidden" style="font-size:0.8rem; margin-top:0.45rem;"></div>
+      </div>
       <div id="notif-drawer" class="card hidden" style="margin-bottom:1rem; padding:0.85rem 1rem;">
         <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.6rem;">
           <strong style="font-size:0.95rem;">Recent Updates</strong>
@@ -817,12 +829,15 @@
     function calendarActionsHtml(ev) {
       const cal = window.ItineraryCalendar;
       if (!cal || !ev.start_time) return '';
-      const google = cal.googleCalendarUrl(ev, { travelerName: travelerName() });
+      const opts = { travelerName: travelerName() };
+      const google = cal.googleCalendarUrl(ev, opts);
+      const outlook = cal.outlookCalendarUrl ? cal.outlookCalendarUrl(ev, opts) : null;
       return `
         <div class="cal-actions">
           <span class="meta-label">Add to your calendar:</span>
           <button class="btn btn-secondary btn-sm" type="button" data-ics-event="${escapeHtml(ev.id)}">\u{1F4C5} Apple / Outlook (.ics)</button>
           ${google ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(google)}" target="_blank" rel="noopener noreferrer">Google Calendar \u2197</a>` : ''}
+          ${outlook ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(outlook)}" target="_blank" rel="noopener noreferrer">Outlook / Live.com \u2197</a>` : ''}
         </div>
       `;
     }
@@ -913,6 +928,7 @@
       const next = events.find(e => effectiveWindow(e, events).start > nowMs);
 
       renderLocalClock(name, active, events, nowMs);
+      setupCalendarSubscribeBar(name);
 
       const heroEl = document.getElementById('hero-slot');
       if (active) {
@@ -1406,6 +1422,43 @@
         renderLocalClock(decryptedPayload.traveler_name || 'Traveler', ongoing[0] || null, evs, nowMs);
       }
     }, 30000);
+
+    function setupCalendarSubscribeBar(name) {
+      const btn = document.getElementById('cal-sub-btn');
+      const linksEl = document.getElementById('cal-sub-links');
+      const token = decryptedPayload && decryptedPayload.calendar_feed_token;
+      if (!btn || !linksEl || !token || !window.ItineraryCalendar || !window.ItineraryCalendar.calendarSubscribeLinks) {
+        return;
+      }
+      const links = window.ItineraryCalendar.calendarSubscribeLinks(window.location.origin, token, name);
+      if (!links) return;
+      btn.classList.remove('hidden');
+      linksEl.innerHTML = `
+        <a class="btn btn-sm" href="${escapeHtml(links.webcalUrl)}">Apple Calendar (iPhone / Mac)</a>
+        <a class="btn btn-secondary btn-sm" href="${escapeHtml(links.googleUrl)}" target="_blank" rel="noopener noreferrer">Google Calendar ↗</a>
+        <a class="btn btn-secondary btn-sm" href="${escapeHtml(links.outlookUrl)}" target="_blank" rel="noopener noreferrer">Outlook / Live.com ↗</a>
+        <button id="cal-copy-url" class="btn btn-secondary btn-sm" type="button">Copy Feed URL</button>
+      `;
+      const copyBtn = document.getElementById('cal-copy-url');
+      if (copyBtn) {
+        copyBtn.addEventListener('click', async () => {
+          const st = document.getElementById('cal-copy-status');
+          try {
+            await navigator.clipboard.writeText(links.httpsUrl);
+            st.textContent = 'Feed URL copied — paste it into any calendar app under "Subscribe from web / URL".';
+          } catch (_) {
+            st.textContent = links.httpsUrl;
+          }
+          st.classList.remove('hidden');
+        });
+      }
+    }
+    document.getElementById('cal-sub-btn').addEventListener('click', () => {
+      document.getElementById('cal-sub-drawer').classList.toggle('hidden');
+    });
+    document.getElementById('cal-sub-close').addEventListener('click', () => {
+      document.getElementById('cal-sub-drawer').classList.add('hidden');
+    });
 
     // Support 1-tap `#pass=...` share link (immediately stripped from URL bar) or saved passphrase.
     let activeVapidPublicKey = '';
