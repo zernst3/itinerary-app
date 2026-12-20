@@ -9,6 +9,7 @@ use crate::frontend::backup_panel::BackupPanel;
 use crate::frontend::checkin_panel::CheckInPanel;
 use crate::frontend::login::{clear_auth, get_token};
 use crate::frontend::push_settings::AdminPushSettings;
+use crate::frontend::timeline_rows::effective_window;
 use crate::frontend::trip_bar::TripBar;
 use crate::models::{
     AdminBroadcastRequest, AdminBroadcastResponse, ChatMessage, ChatRequest, ChatResponse,
@@ -511,11 +512,12 @@ pub fn Admin() -> Element {
         .cloned()
         .collect();
     let current_filter = *active_filter.read();
-    let filtered_events: Vec<ItineraryEvent> = scoped_events
+    let mut filtered_events: Vec<ItineraryEvent> = scoped_events
         .iter()
         .filter(|e| current_filter.matches(e))
         .cloned()
         .collect();
+    sort_events_chronologically(&mut filtered_events, &scoped_events);
     let current_pending = pending_drafts.read().clone();
     let has_pending = !current_pending.is_empty() || !pending_questions.read().is_empty();
 
@@ -1200,5 +1202,84 @@ fn ChoraleEventsPanel(
                 }),
             }
         }
+    }
+}
+
+/// Sort Admin table events using the same effective-window chronology as the
+/// family timeline (so a stay whose check-in opens before the arriving flight
+/// lands sorts right *after* that flight).
+fn sort_events_chronologically(events: &mut [ItineraryEvent], all_events: &[ItineraryEvent]) {
+    events.sort_by(|a, b| {
+        let ka = effective_window(a, all_events)
+            .map(|(s, _)| s)
+            .or(a.start_time);
+        let kb = effective_window(b, all_events)
+            .map(|(s, _)| s)
+            .or(b.start_time);
+        match (ka, kb) {
+            (Some(ta), Some(tb)) => ta.cmp(&tb).then_with(|| {
+                let a_stay = u8::from(a.event_type == EventType::Accommodation);
+                let b_stay = u8::from(b.event_type == EventType::Accommodation);
+                a_stay.cmp(&b_stay)
+            }),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.title.cmp(&b.title),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn admin_table_sorts_stay_after_arriving_flight_even_when_checkin_is_earlier() {
+        let stay = ItineraryEvent {
+            id: "stay-bk".to_owned(),
+            trip_id: "trip-1".to_owned(),
+            title: "Stay in Brooklyn".to_owned(),
+            // Check-in opens at 4:00 PM EST (21:00 UTC)
+            start_time: Some(Utc.with_ymd_and_hms(2026, 12, 28, 21, 0, 0).unwrap()),
+            end_time: Some(Utc.with_ymd_and_hms(2026, 12, 29, 16, 0, 0).unwrap()),
+            timezone: "America/New_York".to_owned(),
+            end_timezone: "America/New_York".to_owned(),
+            location_name: "Brooklyn".to_owned(),
+            address: String::new(),
+            city: "Brooklyn, NY".to_owned(),
+            provider: String::new(),
+            who: String::new(),
+            booking_ref: String::new(),
+            tracking_number: String::new(),
+            tracking_url: String::new(),
+            details: String::new(),
+            event_type: EventType::Accommodation,
+            source: "ai".to_owned(),
+            status: EventStatus::Scheduled,
+            status_note: String::new(),
+            check_in_status: CheckInStatus::Pending,
+            check_in_eta: None,
+            last_reminded_at: None,
+            reminder_count: 0,
+        };
+        let flight = ItineraryEvent {
+            id: "flt-home".to_owned(),
+            title: "Flight CHS -> LGA".to_owned(),
+            // Departs 5:24 PM EST (22:24 UTC), lands 7:30 PM EST (00:30 UTC Dec 29)
+            start_time: Some(Utc.with_ymd_and_hms(2026, 12, 28, 22, 24, 0).unwrap()),
+            end_time: Some(Utc.with_ymd_and_hms(2026, 12, 29, 0, 30, 0).unwrap()),
+            event_type: EventType::Flight,
+            ..stay.clone()
+        };
+
+        let all = vec![stay.clone(), flight.clone()];
+        let mut sorted = all.clone();
+        sort_events_chronologically(&mut sorted, &all);
+        assert_eq!(sorted[0].id, "flt-home");
+        assert_eq!(sorted[1].id, "stay-bk");
     }
 }
