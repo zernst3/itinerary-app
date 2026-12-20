@@ -300,6 +300,44 @@
     return 'https://calendar.google.com/calendar/render?' + query.join('&');
   }
 
+  // Single-event add link for Outlook.com / Live.com / Hotmail web calendars.
+  function outlookCalendarUrl(ev, opts) {
+    if (!ev) return null;
+    const startMs = parseMs(ev.start_time);
+    if (Number.isNaN(startMs)) return null;
+    const rawEndMs = parseMs(ev.end_time);
+    const endMs = !Number.isNaN(rawEndMs) && rawEndMs > startMs ? rawEndMs : startMs + 3600000;
+    let body = descriptionText(ev);
+    if (body.length > GOOGLE_DETAILS_MAX) body = body.slice(0, GOOGLE_DETAILS_MAX - 1) + '…';
+    const params = [
+      'path=/calendar/action/compose',
+      'rru=addevent',
+      'subject=' + encodeURIComponent(summaryText(ev, opts)),
+      'startdt=' + encodeURIComponent(new Date(startMs).toISOString()),
+      'enddt=' + encodeURIComponent(new Date(endMs).toISOString()),
+    ];
+    const loc = locationText(ev);
+    if (loc) params.push('location=' + encodeURIComponent(loc));
+    if (body) params.push('body=' + encodeURIComponent(body));
+    return 'https://outlook.live.com/calendar/0/deeplink/compose?' + params.join('&');
+  }
+
+  // Subscription URLs for live auto-updating calendar feeds across Apple,
+  // Google, and Outlook/Live.com.
+  function calendarSubscribeLinks(origin, token, travelerName) {
+    const cleanToken = trimStr(token);
+    if (!origin || !cleanToken) return null;
+    const httpsUrl = `${origin.replace(/\/+$/, '')}/api/calendar/${encodeURIComponent(cleanToken)}.ics`;
+    const webcalUrl = httpsUrl.replace(/^https?:\/\//i, 'webcal://');
+    const name = `${trimStr(travelerName) || 'Zach'}'s Travel Itinerary`;
+    return {
+      httpsUrl,
+      webcalUrl,
+      googleUrl: `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(webcalUrl)}`,
+      outlookUrl: `https://outlook.live.com/calendar/0/addfromweb?url=${encodeURIComponent(httpsUrl)}&name=${encodeURIComponent(name)}`,
+    };
+  }
+
   function icsFilename(ev) {
     const slug = trimStr(ev && ev.title)
       .toLowerCase()
@@ -321,6 +359,8 @@
   return {
     buildIcs,
     googleCalendarUrl,
+    outlookCalendarUrl,
+    calendarSubscribeLinks,
     icsFilename,
     isAllDay,
     escapeText,

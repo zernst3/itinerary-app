@@ -2,6 +2,7 @@ pub mod ai;
 pub mod auth;
 pub mod auth_handlers;
 pub mod backup;
+pub mod calendar_feed;
 pub mod checkin_push;
 pub mod config;
 pub mod database;

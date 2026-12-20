@@ -45,6 +45,10 @@ pub struct PublishedPayload {
     #[serde(default)]
     pub trips: Vec<Trip>,
     pub events: Vec<ItineraryEvent>,
+    /// Secret 256-bit token for `/api/calendar/{token}.ics`, distributed only
+    /// inside this passphrase-encrypted family snapshot.
+    #[serde(default)]
+    pub calendar_feed_token: String,
 }
 
 /// Encrypt `payload` with `passphrase` using PBKDF2-HMAC-SHA256 + AES-256-GCM.
@@ -169,6 +173,31 @@ pub fn publish_encrypted_snapshot(
     backup_dir: Option<&Path>,
     local_db_path: Option<&Path>,
 ) -> anyhow::Result<PublishResponse> {
+    publish_encrypted_snapshot_with_calendar(
+        events,
+        trips,
+        notes,
+        output_path,
+        passphrase,
+        traveler_name,
+        backup_dir,
+        local_db_path,
+        "",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn publish_encrypted_snapshot_with_calendar(
+    events: &[ItineraryEvent],
+    trips: &[Trip],
+    notes: &str,
+    output_path: &Path,
+    passphrase: &str,
+    traveler_name: &str,
+    backup_dir: Option<&Path>,
+    local_db_path: Option<&Path>,
+    calendar_feed_token: &str,
+) -> anyhow::Result<PublishResponse> {
     let scheduled_events: Vec<&ItineraryEvent> = events
         .iter()
         .filter(|e| e.status != EventStatus::Canceled)
@@ -200,6 +229,7 @@ pub fn publish_encrypted_snapshot(
         notes: strip_sensitive_travel_pii(notes.trim()),
         trips: sanitized_trips,
         events: dated.clone(),
+        calendar_feed_token: calendar_feed_token.to_owned(),
     };
 
     let envelope = encrypt_payload(&payload, passphrase)?;
