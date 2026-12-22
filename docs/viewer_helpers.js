@@ -252,16 +252,36 @@
       return { mode: 'transit', vehicle: 'road', locationQuery: activeEvent.city || activeEvent.location_name || activeEvent.location || '' };
     }
 
-    const locQuery = [activeEvent.address, activeEvent.location_name || activeEvent.location, activeEvent.city]
-      .filter(Boolean)
-      .join(', ')
-      .trim();
-    const label = activeEvent.city || activeEvent.location_name || activeEvent.location || activeEvent.title || home.label;
+    const addr = String(activeEvent.address || '').trim();
+    const locName = String(activeEvent.location_name || activeEvent.location || '').trim();
+    const city = String(activeEvent.city || '').trim();
+    const locationQueries = [];
+    // 1. Clean street address alone (never concatenate personal house/host names onto it!)
+    if (addr) locationQueries.push(addr);
+    // 2. Venue/hotel name + city (for named landmarks without a street address)
+    if (locName && city && !locName.toLowerCase().includes(city.toLowerCase())) {
+      locationQueries.push(`${locName}, ${city}`);
+    } else if (locName) {
+      locationQueries.push(locName);
+    }
+    // 3. City alone (guaranteed fallback if a brand-new subdivision street isn't indexed yet)
+    if (city && !locationQueries.includes(city)) locationQueries.push(city);
+    // Also extract "City, ST" from address if city field was empty
+    if (!city && addr) {
+      const parts = addr.split(',').map(s => s.trim()).filter(Boolean);
+      if (parts.length >= 2) {
+        const tail = parts.slice(-2).join(', ');
+        if (!locationQueries.includes(tail)) locationQueries.push(tail);
+      }
+    }
+
+    const locQuery = locationQueries[0] || '';
+    const label = city || locName || activeEvent.title || home.label;
 
     if (kind === 'accommodation' || kind === 'lodging' || kind === 'stay' || kind === 'hotel') {
-      return { mode: 'lodging', locationQuery: locQuery, label };
+      return { mode: 'lodging', locationQuery: locQuery, locationQueries, label };
     }
-    return { mode: 'experience', locationQuery: locQuery, label };
+    return { mode: 'experience', locationQuery: locQuery, locationQueries, label };
   }
 
   return {

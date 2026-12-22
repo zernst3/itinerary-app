@@ -128,11 +128,16 @@ test('resolveBackgroundModeForEvent maps flight, transit, accommodation, experie
 
   const stay = H.resolveBackgroundModeForEvent({
     event_type: 'accommodation',
-    address: '100 Example Way, Rome, Italy',
-    location_name: 'Hotel Test'
+    address: '100 Example Way, Suburbia, SC 29486',
+    location_name: 'Family House',
+    city: 'Suburbia, SC'
   });
   assert.equal(stay.mode, 'lodging');
-  assert.ok(stay.locationQuery.includes('Rome'));
+  // Clean street address must be tried first without personal house name appended,
+  // followed by broader city fallback so Nominatim never returns empty and falls back to NYC!
+  assert.equal(stay.locationQueries[0], '100 Example Way, Suburbia, SC 29486');
+  assert.equal(stay.locationQueries[stay.locationQueries.length - 1], 'Suburbia, SC');
+  assert.ok(!stay.locationQueries[0].includes('Family House'));
 
   const dining = H.resolveBackgroundModeForEvent({
     event_type: 'activity',
