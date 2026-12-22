@@ -5,13 +5,30 @@
   'use strict';
 
   const DEFAULT_VISITED_ISO = [
-    '840', // United States
+    // Asia (2)
+    '376', // Israel
+    '392', // Japan
+    // Europe (15)
+    '040', // Austria
+    '191', // Croatia
+    '203', // Czech Republic
+    '208', // Denmark
+    '233', // Estonia
+    '246', // Finland
+    '276', // Germany
+    '372', // Ireland
+    '380', // Italy
+    '428', // Latvia
+    '440', // Lithuania
     '528', // Netherlands
     '616', // Poland
-    '233', // Estonia
-    '428', // Latvia
-    '392', // Japan
-    '380', // Italy
+    '826', // United Kingdom
+    '336', // Vatican City
+    // North America (4)
+    '044', // Bahamas
+    '124', // Canada
+    '388', // Jamaica
+    '840', // United States
   ];
 
   function latLonToVec3(lat, lon, r) {
@@ -454,7 +471,7 @@
       this.onStatus('Loading world country borders over NASA Blue/Black Marble…');
       const geo = await this.loadWorldCountries();
       if (geo && Array.isArray(geo.features)) {
-        const visitedSet = new Set((this.flightConfig.visitedIso || []).map(String));
+        const visitedSet = new Set((this.flightConfig.visitedIso || []).map(id => String(id).padStart(3, '0')));
 
         const normalPts = [];
         const visitedPts = [];
@@ -466,7 +483,7 @@
           }
         };
         for (const feat of geo.features) {
-          const isVisited = visitedSet.has(String(feat.id));
+          const isVisited = visitedSet.has(String(feat.id).padStart(3, '0'));
           const target = isVisited ? visitedPts : normalPts;
           const g = feat.geometry;
           if (!g) continue;
