@@ -182,6 +182,88 @@
     return out;
   }
 
+  const AIRPORT_COORDS = {
+    JFK: { lat: 40.6413, lon: -73.7781, label: 'NYC (JFK)' },
+    LGA: { lat: 40.7769, lon: -73.8740, label: 'NYC (LGA)' },
+    EWR: { lat: 40.6895, lon: -74.1745, label: 'Newark (EWR)' },
+    CHS: { lat: 32.8986, lon: -80.0405, label: 'Charleston (CHS)' },
+    FCO: { lat: 41.8003, lon: 12.2389, label: 'Rome (FCO)' },
+    RIX: { lat: 56.9236, lon: 23.9711, label: 'Riga (RIX)' },
+    AMS: { lat: 52.3105, lon: 4.7683, label: 'Amsterdam (AMS)' },
+    WAW: { lat: 52.1657, lon: 20.9671, label: 'Warsaw (WAW)' },
+    TLL: { lat: 59.4133, lon: 24.8328, label: 'Tallinn (TLL)' },
+    KIX: { lat: 34.4347, lon: 135.2441, label: 'Osaka/Kyoto (KIX)' },
+    HND: { lat: 35.5494, lon: 139.7798, label: 'Tokyo (HND)' },
+    NRT: { lat: 35.7720, lon: 140.3929, label: 'Tokyo (NRT)' },
+    DCA: { lat: 38.8512, lon: -77.0402, label: 'Washington (DCA)' },
+    IAD: { lat: 38.9531, lon: -77.4565, label: 'Washington (IAD)' },
+    BOS: { lat: 42.3656, lon: -71.0096, label: 'Boston (BOS)' },
+    ORD: { lat: 41.9742, lon: -87.9073, label: 'Chicago (ORD)' },
+    ATL: { lat: 33.6407, lon: -84.4277, label: 'Atlanta (ATL)' },
+    MIA: { lat: 25.7959, lon: -80.2870, label: 'Miami (MIA)' },
+    LAX: { lat: 33.9416, lon: -118.4085, label: 'Los Angeles (LAX)' },
+    SFO: { lat: 37.6213, lon: -122.3790, label: 'San Francisco (SFO)' },
+    LHR: { lat: 51.4700, lon: -0.4543, label: 'London (LHR)' },
+    CDG: { lat: 49.0097, lon: 2.5479, label: 'Paris (CDG)' },
+    FRA: { lat: 50.0379, lon: 8.5622, label: 'Frankfurt (FRA)' },
+    MUC: { lat: 48.3537, lon: 11.7750, label: 'Munich (MUC)' },
+    DUB: { lat: 53.4264, lon: -6.2499, label: 'Dublin (DUB)' },
+    ZRH: { lat: 47.4647, lon: 8.5492, label: 'Zurich (ZRH)' },
+    VIE: { lat: 48.1103, lon: 16.5697, label: 'Vienna (VIE)' },
+    CPH: { lat: 55.6180, lon: 12.6508, label: 'Copenhagen (CPH)' },
+    ARN: { lat: 59.6519, lon: 17.9186, label: 'Stockholm (ARN)' },
+    HEL: { lat: 60.3172, lon: 24.9633, label: 'Helsinki (HEL)' },
+    LIS: { lat: 38.7756, lon: -9.1354, label: 'Lisbon (LIS)' },
+    MAD: { lat: 40.4983, lon: -3.5676, label: 'Madrid (MAD)' },
+    BCN: { lat: 41.2974, lon: 2.0833, label: 'Barcelona (BCN)' }
+  };
+
+  function lookupAirportCoords(code) {
+    if (!code) return null;
+    return AIRPORT_COORDS[String(code).trim().toUpperCase()] || null;
+  }
+
+  // Map the active itinerary event to the Three.js 3D background mode & parameters.
+  function resolveBackgroundModeForEvent(activeEvent, nowMs, homeConfig) {
+    const home = homeConfig || { lat: 40.7128, lon: -74.006, label: 'NYC' };
+    if (!activeEvent) {
+      return { mode: 'idle', lat: home.lat, lon: home.lon, label: home.label };
+    }
+    const kind = String(activeEvent.event_type || '').toLowerCase();
+    const title = String(activeEvent.title || '');
+
+    if (kind === 'flight') {
+      const m = title.match(/\b([A-Z]{3})\s*(?:->|→|to|-)\s*([A-Z]{3})\b/i);
+      const from = (m && lookupAirportCoords(m[1])) || home;
+      const to = (m && lookupAirportCoords(m[2])) || { lat: 41.8003, lon: 12.2389, label: 'Destination' };
+      const sMs = activeEvent.start_time ? Date.parse(activeEvent.start_time) : NaN;
+      const eMs = activeEvent.end_time ? Date.parse(activeEvent.end_time) : NaN;
+      let progress = 0.45;
+      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs > sMs) {
+        progress = Math.max(0.02, Math.min(0.98, ((nowMs || Date.now()) - sMs) / (eMs - sMs)));
+      }
+      return { mode: 'flight', from, to, progress, lockProgress: true };
+    }
+
+    if (kind === 'train' || kind === 'rail' || kind === 'transit') {
+      return { mode: 'transit', vehicle: 'train', locationQuery: activeEvent.city || activeEvent.location_name || activeEvent.location || '' };
+    }
+    if (kind === 'bus' || kind === 'car' || kind === 'drive' || kind === 'ferry') {
+      return { mode: 'transit', vehicle: 'road', locationQuery: activeEvent.city || activeEvent.location_name || activeEvent.location || '' };
+    }
+
+    const locQuery = [activeEvent.address, activeEvent.location_name || activeEvent.location, activeEvent.city]
+      .filter(Boolean)
+      .join(', ')
+      .trim();
+    const label = activeEvent.city || activeEvent.location_name || activeEvent.location || activeEvent.title || home.label;
+
+    if (kind === 'accommodation' || kind === 'lodging' || kind === 'stay' || kind === 'hotel') {
+      return { mode: 'lodging', locationQuery: locQuery, label };
+    }
+    return { mode: 'experience', locationQuery: locQuery, label };
+  }
+
   return {
     localDateParts,
     buildDateScopedFlightLink,
@@ -190,6 +272,8 @@
     extractEventIdFromUrl,
     countUnreadNotices,
     buildEmbeddedMapUrl,
-    formatStatusNoteForViewer
+    formatStatusNoteForViewer,
+    lookupAirportCoords,
+    resolveBackgroundModeForEvent
   };
 });
