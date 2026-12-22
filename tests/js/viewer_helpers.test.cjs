@@ -108,3 +108,40 @@ test('formatStatusNoteForViewer converts legacy UTC status notes to local time',
   assert.ok(!formatted.includes('UTC'));
   assert.ok(!formatted.toLowerCase().includes('checked in'));
 });
+
+test('resolveBackgroundModeForEvent maps flight, transit, accommodation, experience, and idle accurately', () => {
+  const flight = H.resolveBackgroundModeForEvent({
+    event_type: 'flight',
+    title: 'Flight JFK -> FCO',
+    start_time: '2026-12-29T22:00:00Z',
+    end_time: '2026-12-30T06:00:00Z'
+  }, Date.parse('2026-12-30T02:00:00Z'));
+  assert.equal(flight.mode, 'flight');
+  assert.equal(flight.from.label, 'NYC (JFK)');
+  assert.equal(flight.to.label, 'Rome (FCO)');
+  assert.equal(flight.progress, 0.5);
+  assert.equal(flight.lockProgress, true);
+
+  const train = H.resolveBackgroundModeForEvent({ event_type: 'train', city: 'Warsaw' });
+  assert.equal(train.mode, 'transit');
+  assert.equal(train.vehicle, 'train');
+
+  const stay = H.resolveBackgroundModeForEvent({
+    event_type: 'accommodation',
+    address: '100 Example Way, Rome, Italy',
+    location_name: 'Hotel Test'
+  });
+  assert.equal(stay.mode, 'lodging');
+  assert.ok(stay.locationQuery.includes('Rome'));
+
+  const dining = H.resolveBackgroundModeForEvent({
+    event_type: 'activity',
+    location_name: 'Trastevere Bistro',
+    city: 'Rome'
+  });
+  assert.equal(dining.mode, 'experience');
+
+  const idle = H.resolveBackgroundModeForEvent(null);
+  assert.equal(idle.mode, 'idle');
+  assert.equal(idle.label, 'NYC');
+});

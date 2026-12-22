@@ -1589,6 +1589,14 @@ pub mod server {
                 }),
             )
             .route(
+                "/bg_textures.js",
+                get(|| family_doc_asset_handler("docs/bg_textures.js", "application/javascript")),
+            )
+            .route(
+                "/bg_scene.js",
+                get(|| family_doc_asset_handler("docs/bg_scene.js", "application/javascript")),
+            )
+            .route(
                 "/robots.txt",
                 get(|| family_doc_asset_handler("docs/robots.txt", "text/plain; charset=utf-8")),
             )
@@ -1691,6 +1699,7 @@ pub mod server {
                 ),
             )
             .nest_service("/icons", ServeDir::new("docs/icons"))
+            .nest_service("/textures", ServeDir::new("docs/textures"))
             .nest_service("/preview", ServeDir::new("docs"))
             .serve_static_assets()
             .register_server_functions();

@@ -14,9 +14,9 @@
   <style>
     :root {
       --bg-primary: #003135;
-      --bg-secondary: rgba(0, 49, 53, 0.65);
-      --bg-active: rgba(2, 73, 80, 0.68);
-      --bg-input: rgba(0, 38, 42, 0.65);
+      --bg-secondary: rgba(0, 34, 38, 0.56);
+      --bg-active: rgba(2, 58, 64, 0.62);
+      --bg-input: rgba(0, 30, 34, 0.65);
       --text-primary: #f4fbfc;
       --text-secondary: #AFDDE5;
       --text-muted: #93ced8;
@@ -48,7 +48,17 @@
       overflow-x: hidden;
       -webkit-font-smoothing: antialiased;
     }
+    #bg-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      z-index: 0;
+      pointer-events: none;
+    }
     .container {
+      position: relative;
+      z-index: 1;
       max-width: 780px;
       margin: 0 auto;
       padding: 1.5rem 1rem 5rem;
@@ -83,11 +93,12 @@
     }
     .card {
       background: var(--bg-secondary);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
+      backdrop-filter: blur(2.5px);
+      -webkit-backdrop-filter: blur(2.5px);
       border: 1px solid var(--border);
       border-radius: 14px;
       padding: 1.3rem;
+      text-shadow: 0 1px 3px rgba(0, 10, 14, 0.72);
       margin-bottom: 1rem;
       box-shadow: 0 8px 30px rgba(0, 22, 26, 0.34);
     }
@@ -344,6 +355,7 @@
   </style>
 </head>
 <body>
+  <canvas id="bg-canvas" aria-hidden="true"></canvas>
   <div class="container">
     <!-- Passphrase Unlock Gate -->
     <div id="gate" class="card gate-card">
@@ -929,6 +941,9 @@
 
       renderLocalClock(name, active, events, nowMs);
       setupCalendarSubscribeBar(name);
+      if (typeof window.syncItineraryBg === 'function') {
+        window.syncItineraryBg(active, nowMs);
+      }
 
       const heroEl = document.getElementById('hero-slot');
       if (active) {
@@ -1633,6 +1648,112 @@
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) tryUnlock(saved);
       setInterval(() => { if (decryptedPayload) renderAll(); }, 60000);
+    })();
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/topojson-client@3/dist/topojson-client.min.js" defer></script>
+  <script type="module">
+    // Non-blocking Event-Adaptive Three.js 3D Background initializer.
+    // Fails gracefully to the CSS gradient if WebGL or external modules are unavailable.
+    let bgCtrl = null;
+    let lastBgKey = '';
+    let pendingArgs = null;
+
+    async function geocodeCached(query) {
+      if (!query) return null;
+      const cacheKey = 'itin_geo_v1_' + query.toLowerCase();
+      try {
+        const hit = localStorage.getItem(cacheKey);
+        if (hit) return JSON.parse(hit);
+      } catch (_) {}
+      try {
+        const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(query)}`);
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (data && data.length) {
+          const out = { lat: Number(data[0].lat), lon: Number(data[0].lon) };
+          try { localStorage.setItem(cacheKey, JSON.stringify(out)); } catch (_) {}
+          return out;
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    async function applyBgForEvent(active, nowMs) {
+      if (!bgCtrl || !window.ItineraryViewerHelpers) {
+        pendingArgs = [active, nowMs];
+        return;
+      }
+      const spec = window.ItineraryViewerHelpers.resolveBackgroundModeForEvent(active, nowMs);
+      bgCtrl.setDateTime(new Date(nowMs || Date.now()));
+      if (spec.mode === 'flight') {
+        const key = `flight:${spec.from.label}:${spec.to.label}`;
+        if (key !== lastBgKey) {
+          lastBgKey = key;
+          await bgCtrl.setMode('flight', { from: spec.from, to: spec.to, progress: spec.progress, lockProgress: true });
+        } else {
+          bgCtrl.flightConfig.progress = spec.progress;
+          bgCtrl.flightConfig.lockProgress = true;
+        }
+        return;
+      }
+      if (spec.mode === 'transit') {
+        const key = `transit:${spec.vehicle}:${spec.locationQuery || ''}`;
+        if (key !== lastBgKey) {
+          lastBgKey = key;
+          const coords = await geocodeCached(spec.locationQuery);
+          await bgCtrl.setMode('transit', {
+            vehicle: spec.vehicle,
+            autoDetect: Boolean(coords),
+            lat: coords ? coords.lat : 40.7128,
+            lon: coords ? coords.lon : -74.006,
+          });
+        }
+        return;
+      }
+      const key = `${spec.mode}:${spec.locationQuery || spec.label || 'home'}`;
+      if (key !== lastBgKey) {
+        lastBgKey = key;
+        const coords = spec.lat && spec.lon
+          ? { lat: spec.lat, lon: spec.lon }
+          : (await geocodeCached(spec.locationQuery)) || { lat: 40.7128, lon: -74.006 };
+        await bgCtrl.setMode(spec.mode, { lat: coords.lat, lon: coords.lon, label: spec.label || 'NYC' });
+      }
+    }
+
+    window.syncItineraryBg = (active, nowMs) => {
+      applyBgForEvent(active, nowMs).catch(() => {});
+    };
+
+    (async function bootBg() {
+      const canvas = document.getElementById('bg-canvas');
+      if (!canvas) return;
+      try {
+        const [THREE, vtMod, pbfMod] = await Promise.all([
+          import('https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js'),
+          import('https://cdn.jsdelivr.net/npm/@mapbox/vector-tile@2.0.3/+esm'),
+          import('https://cdn.jsdelivr.net/npm/pbf@4.0.1/+esm'),
+        ]);
+        window.THREE = THREE;
+        window.VectorTile = vtMod.VectorTile;
+        window.Pbf = pbfMod.default || pbfMod.Pbf;
+        for (const src of ['/bg_textures.js', '/bg_scene.js']) {
+          await new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = src;
+            s.onload = resolve;
+            s.onerror = reject;
+            document.head.appendChild(s);
+          });
+        }
+        bgCtrl = window.ItineraryBgScene.create(canvas, {});
+        if (pendingArgs) {
+          await applyBgForEvent(pendingArgs[0], pendingArgs[1]);
+        } else {
+          await applyBgForEvent(null, Date.now());
+        }
+      } catch (_) {
+        // Silently degrade to the CSS gradient background if WebGL or CDN modules fail.
+      }
     })();
   </script>
 </body>
