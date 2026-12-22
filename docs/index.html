@@ -1678,6 +1678,15 @@
       return null;
     }
 
+    async function geocodeCandidates(queries) {
+      const list = Array.isArray(queries) ? queries : (queries ? [queries] : []);
+      for (const q of list) {
+        const hit = await geocodeCached(q);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
     async function applyBgForEvent(active, nowMs) {
       if (!bgCtrl || !window.ItineraryViewerHelpers) {
         pendingArgs = [active, nowMs];
@@ -1700,7 +1709,7 @@
         const key = `transit:${spec.vehicle}:${spec.locationQuery || ''}`;
         if (key !== lastBgKey) {
           lastBgKey = key;
-          const coords = await geocodeCached(spec.locationQuery);
+          const coords = await geocodeCandidates(spec.locationQuery);
           await bgCtrl.setMode('transit', {
             vehicle: spec.vehicle,
             autoDetect: Boolean(coords),
@@ -1710,12 +1719,13 @@
         }
         return;
       }
-      const key = `${spec.mode}:${spec.locationQuery || spec.label || 'home'}`;
+      const queries = spec.locationQueries && spec.locationQueries.length ? spec.locationQueries : [spec.locationQuery].filter(Boolean);
+      const key = `${spec.mode}:${queries.join('|') || spec.label || 'home'}`;
       if (key !== lastBgKey) {
         lastBgKey = key;
         const coords = spec.lat && spec.lon
           ? { lat: spec.lat, lon: spec.lon }
-          : (await geocodeCached(spec.locationQuery)) || { lat: 40.7128, lon: -74.006 };
+          : (await geocodeCandidates(queries)) || { lat: 40.7128, lon: -74.006 };
         await bgCtrl.setMode(spec.mode, { lat: coords.lat, lon: coords.lon, label: spec.label || 'NYC' });
       }
     }
