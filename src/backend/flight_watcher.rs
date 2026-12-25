@@ -135,6 +135,7 @@ pub fn evaluate_flight_update(
                 body: format!("{} has been diverted to {}.", ev.title, dest.trim()),
                 url: format!("/?event={}", ev.id),
                 tag: "itinerary-flight-alert".to_owned(),
+                image: None,
                 created_at: next.fetched_at,
             });
         }
@@ -151,6 +152,7 @@ pub fn evaluate_flight_update(
             body: format!("{} has been canceled.", ev.title),
             url: format!("/?event={}", ev.id),
             tag: "itinerary-flight-alert".to_owned(),
+            image: None,
             created_at: next.fetched_at,
         });
     }
@@ -169,6 +171,7 @@ pub fn evaluate_flight_update(
             ),
             url: format!("/?event={}", ev.id),
             tag: "itinerary-flight-alert".to_owned(),
+            image: None,
             created_at: next.fetched_at,
         });
     }
@@ -190,6 +193,7 @@ pub fn evaluate_flight_update(
                     ),
                     url: format!("/?event={}", ev.id),
                     tag: "itinerary-flight-alert".to_owned(),
+                    image: None,
                     created_at: next.fetched_at,
                 });
             }
@@ -372,6 +376,7 @@ mod tests {
             check_in_eta: None,
             last_reminded_at: None,
             reminder_count: 0,
+            postcard_token: String::new(),
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,

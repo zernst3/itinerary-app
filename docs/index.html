@@ -865,16 +865,27 @@
       return label ? `<span class="trip-chip">${escapeHtml(label)}</span>` : '';
     }
 
-    function postcardHtml(ev) {
-      const img = ev && typeof ev.postcard_image === 'string' ? ev.postcard_image.trim() : '';
-      if (!img || (!img.startsWith('data:image/jpeg;base64,') && !img.startsWith('data:image/webp;base64,'))) {
-        return '';
+    function postcardSrcForEvent(ev) {
+      if (!ev) return '';
+      const tok = typeof ev.postcard_token === 'string' ? ev.postcard_token.trim() : '';
+      if (tok && /^[a-f0-9]{16,64}$/i.test(tok)) {
+        return `/api/postcard/${tok}.jpg`;
       }
+      const img = typeof ev.postcard_image === 'string' ? ev.postcard_image.trim() : '';
+      if (img && (img.startsWith('data:image/jpeg;base64,') || img.startsWith('data:image/webp;base64,'))) {
+        return img;
+      }
+      return '';
+    }
+
+    function postcardHtml(ev) {
+      const src = postcardSrcForEvent(ev);
+      if (!src) return '';
       const cap = ev.postcard_caption ? escapeHtml(ev.postcard_caption) : '';
       const when = ev.postcard_taken_at ? formatTimeHtml(ev.postcard_taken_at, arrivalTimezone(ev)) : '';
       return `
         <div class="postcard-frame">
-          <img class="postcard-img" src="${img}" alt="Live Postcard" data-postcard-event="${escapeHtml(ev.id)}" />
+          <img class="postcard-img" src="${src}" loading="lazy" alt="Live Postcard" data-postcard-event="${escapeHtml(ev.id)}" />
           <div class="postcard-meta">
             <div class="postcard-label">📷 Live Postcard${when ? ` · ${when}` : ''}</div>
             ${cap ? `<div>${cap}</div>` : ''}
@@ -1739,11 +1750,12 @@
         const img = e.target && e.target.closest ? e.target.closest('img[data-postcard-event]') : null;
         if (!img || !decryptedPayload || !Array.isArray(decryptedPayload.events)) return;
         const ev = decryptedPayload.events.find(x => x.id === img.dataset.postcardEvent);
-        if (!ev || !ev.postcard_image) return;
+        const src = postcardSrcForEvent(ev);
+        if (!ev || !src) return;
         const lb = document.createElement('div');
         lb.className = 'postcard-lightbox';
         const full = document.createElement('img');
-        full.src = ev.postcard_image;
+        full.src = src;
         full.alt = ev.postcard_caption || 'Live Postcard';
         lb.appendChild(full);
         if (ev.postcard_caption) {
