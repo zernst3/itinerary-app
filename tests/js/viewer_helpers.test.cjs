@@ -189,3 +189,25 @@ test('computeAnchoredTransitProgress drifts smoothly forward from a GPS ping tow
   // No ping -> falls back to schedule progress
   assert.equal(H.computeAnchoredTransitProgress(NaN, NaN, tMid, tEnd, 0.42), 0.42);
 });
+
+test('paginateNotifications filters unread/all and paginates in chunks of 10', () => {
+  const items = Array.from({ length: 24 }, (_, i) => ({ id: `n-${i + 1}`, title: `Update ${i + 1}` }));
+  const read = new Set(['n-1', 'n-2', 'n-3', 'n-4']);
+
+  const page1 = H.paginateNotifications(items, read, 'all', 10);
+  assert.equal(page1.visible.length, 10);
+  assert.equal(page1.total, 24);
+  assert.equal(page1.unreadCount, 20);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.remaining, 14);
+
+  const page2 = H.paginateNotifications(items, read, 'all', 20);
+  assert.equal(page2.visible.length, 20);
+  assert.equal(page2.remaining, 4);
+
+  const unreadOnly = H.paginateNotifications(items, read, 'unread', 10);
+  assert.equal(unreadOnly.visible.length, 10);
+  assert.equal(unreadOnly.visible[0].id, 'n-5');
+  assert.equal(unreadOnly.total, 20);
+  assert.equal(unreadOnly.hasMore, true);
+});

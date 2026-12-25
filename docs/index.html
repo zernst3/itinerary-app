@@ -417,6 +417,66 @@
       font-size: 0.82rem;
       font-family: inherit;
     }
+    /* Fixed-size floating Notification Center modal/popover */
+    .notif-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 9390;
+      background: rgba(2, 14, 18, 0.58);
+      backdrop-filter: blur(2px);
+    }
+    #notif-drawer {
+      position: fixed;
+      top: 58px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 9400;
+      width: min(94vw, 460px);
+      max-height: min(74vh, 520px);
+      display: flex;
+      flex-direction: column;
+      background: rgba(0, 34, 40, 0.97);
+      border: 1px solid rgba(72, 220, 230, 0.45);
+      border-radius: 14px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+      padding: 0.85rem 0.95rem;
+      margin: 0;
+    }
+    #notif-drawer.hidden { display: none; }
+    .notif-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      padding-bottom: 0.55rem;
+      border-bottom: 1px solid rgba(175, 221, 229, 0.18);
+      flex-shrink: 0;
+    }
+    .notif-tabs {
+      display: flex;
+      gap: 0.4rem;
+      margin: 0.55rem 0;
+      flex-shrink: 0;
+    }
+    .notif-tab.active {
+      background: #0f766e;
+      border-color: #5eead4;
+      color: #fff;
+    }
+    #notif-list {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding-right: 0.2rem;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(175, 221, 229, 0.35) transparent;
+    }
+    .notif-footer {
+      padding-top: 0.55rem;
+      border-top: 1px solid rgba(175, 221, 229, 0.16);
+      display: flex;
+      justify-content: center;
+      flex-shrink: 0;
+    }
     .ongoing-card {
       background: var(--bg-secondary);
       border: 1px solid var(--border-strong);
@@ -529,12 +589,23 @@
         <div id="cal-sub-links" style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center;"></div>
         <div id="cal-copy-status" class="muted hidden" style="font-size:0.8rem; margin-top:0.45rem;"></div>
       </div>
-      <div id="notif-drawer" class="card hidden" style="margin-bottom:1rem; padding:0.85rem 1rem;">
-        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.6rem;">
-          <strong style="font-size:0.95rem;">Recent Updates</strong>
-          <button id="notif-mark-all" class="btn btn-secondary btn-sm" type="button">Mark all read</button>
+      <div id="notif-backdrop" class="notif-backdrop hidden"></div>
+      <div id="notif-drawer" class="hidden" role="dialog" aria-label="Notifications">
+        <div class="notif-header">
+          <strong style="font-size:0.96rem;">🔔 Notifications</strong>
+          <div style="display:flex; gap:0.4rem;">
+            <button id="notif-mark-all" class="btn btn-secondary btn-sm" type="button">Mark all read</button>
+            <button id="notif-close-btn" class="btn btn-secondary btn-sm" type="button" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div class="notif-tabs">
+          <button id="notif-tab-all" class="btn btn-secondary btn-sm notif-tab active" type="button">All</button>
+          <button id="notif-tab-unread" class="btn btn-secondary btn-sm notif-tab" type="button">Unread</button>
         </div>
         <div id="notif-list" class="muted" style="font-size:0.86rem;">No updates yet.</div>
+        <div id="notif-footer" class="notif-footer hidden">
+          <button id="notif-show-more" class="btn btn-secondary btn-sm" type="button">Show more (next 10)</button>
+        </div>
       </div>
 
       <!-- Preview-only Time Simulator (shown on localhost or ?preview=1) -->
@@ -1363,28 +1434,53 @@
         localStorage.setItem(READ_NOTICES_KEY, JSON.stringify(Array.from(set).slice(-100)));
       } catch (_) {}
     }
+    let notifFilter = 'all'; // 'all' | 'unread'
+    let notifVisibleLimit = 10;
+
+    function closeNotifDrawer() {
+      document.getElementById('notif-drawer').classList.add('hidden');
+      const bd = document.getElementById('notif-backdrop');
+      if (bd) bd.classList.add('hidden');
+    }
+
     function renderNotificationHistory() {
       const bell = document.getElementById('notif-bell-btn');
       const list = document.getElementById('notif-list');
+      const footer = document.getElementById('notif-footer');
+      const moreBtn = document.getElementById('notif-show-more');
+      const tabAll = document.getElementById('notif-tab-all');
+      const tabUnread = document.getElementById('notif-tab-unread');
       if (!bell || !list) return;
       const readSet = getReadNoticeIds();
-      const unread = window.ItineraryViewerHelpers
-        ? window.ItineraryViewerHelpers.countUnreadNotices(pushHistoryItems, readSet)
-        : pushHistoryItems.filter(n => !readSet.has(n.id)).length;
-      bell.textContent = unread > 0 ? `🔔 Updates (${unread})` : '🔔 Updates';
-      if (!pushHistoryItems.length) {
-        list.innerHTML = '<div class="muted">No updates yet.</div>';
+      const page = window.ItineraryViewerHelpers && window.ItineraryViewerHelpers.paginateNotifications
+        ? window.ItineraryViewerHelpers.paginateNotifications(pushHistoryItems, readSet, notifFilter, notifVisibleLimit)
+        : { visible: pushHistoryItems.slice(0, notifVisibleLimit), total: pushHistoryItems.length, unreadCount: pushHistoryItems.filter(n => !readSet.has(n.id)).length, hasMore: pushHistoryItems.length > notifVisibleLimit, remaining: Math.max(0, pushHistoryItems.length - notifVisibleLimit) };
+
+      bell.textContent = page.unreadCount > 0 ? `🔔 Updates (${page.unreadCount})` : '🔔 Updates';
+      if (tabAll) {
+        tabAll.classList.toggle('active', notifFilter === 'all');
+        tabAll.textContent = `All (${pushHistoryItems.length})`;
+      }
+      if (tabUnread) {
+        tabUnread.classList.toggle('active', notifFilter === 'unread');
+        tabUnread.textContent = `Unread (${page.unreadCount})`;
+      }
+      if (!page.visible.length) {
+        list.innerHTML = notifFilter === 'unread'
+          ? '<div class="muted" style="padding:1rem 0; text-align:center;">You’re all caught up!</div>'
+          : '<div class="muted" style="padding:1rem 0; text-align:center;">No updates yet.</div>';
+        if (footer) footer.classList.add('hidden');
         return;
       }
-      list.innerHTML = pushHistoryItems.map(n => {
+      list.innerHTML = page.visible.map(n => {
         const isUnread = !readSet.has(n.id);
         const when = n.created_at ? formatTime(n.created_at, '') : '';
         return `
           <div data-notice-id="${escapeHtml(n.id)}" data-notice-url="${escapeHtml(n.url || '/')}" data-notice-tag="${escapeHtml(n.tag || '')}"
-               style="padding:0.55rem 0.65rem; border-radius:8px; cursor:pointer; margin-bottom:0.35rem; background:${isUnread ? 'rgba(79, 209, 197, 0.14)' : 'rgba(255,255,255,0.03)'}; border:1px solid ${isUnread ? 'rgba(79, 209, 197, 0.45)' : 'rgba(255,255,255,0.08)'};">
+               style="padding:0.6rem 0.7rem; border-radius:9px; cursor:pointer; margin-bottom:0.45rem; background:${isUnread ? 'rgba(72, 220, 230, 0.14)' : 'rgba(255,255,255,0.03)'}; border:1px solid ${isUnread ? 'rgba(72, 220, 230, 0.45)' : 'rgba(255,255,255,0.08)'}; opacity:${isUnread ? '1' : '0.76'};">
             <div style="display:flex; justify-content:space-between; gap:0.5rem; align-items:baseline;">
               <strong style="font-size:0.88rem; color:#fff;">${isUnread ? '● ' : ''}${escapeHtml(n.title)}</strong>
-              <span class="muted" style="font-size:0.75rem;">${escapeHtml(when)}</span>
+              <span class="muted" style="font-size:0.74rem; flex-shrink:0;">${escapeHtml(when)}</span>
             </div>
             <div style="font-size:0.84rem; color:#d7ecee; margin-top:0.2rem;">${escapeHtml(n.body)}</div>
             ${(() => {
@@ -1394,6 +1490,14 @@
           </div>
         `;
       }).join('');
+      if (footer && moreBtn) {
+        if (page.hasMore) {
+          footer.classList.remove('hidden');
+          moreBtn.textContent = `Show more (next ${Math.min(10, page.remaining)} of ${page.remaining})`;
+        } else {
+          footer.classList.add('hidden');
+        }
+      }
     }
     async function loadNotificationHistory() {
       try {
@@ -1408,10 +1512,32 @@
     }
     document.getElementById('notif-bell-btn').addEventListener('click', () => {
       const drawer = document.getElementById('notif-drawer');
-      drawer.classList.toggle('hidden');
-      if (!drawer.classList.contains('hidden')) {
+      const bd = document.getElementById('notif-backdrop');
+      const opening = drawer.classList.contains('hidden');
+      if (opening) {
+        notifVisibleLimit = 10;
+        drawer.classList.remove('hidden');
+        if (bd) bd.classList.remove('hidden');
         loadNotificationHistory();
+      } else {
+        closeNotifDrawer();
       }
+    });
+    document.getElementById('notif-close-btn').addEventListener('click', closeNotifDrawer);
+    document.getElementById('notif-backdrop').addEventListener('click', closeNotifDrawer);
+    document.getElementById('notif-tab-all').addEventListener('click', () => {
+      notifFilter = 'all';
+      notifVisibleLimit = 10;
+      renderNotificationHistory();
+    });
+    document.getElementById('notif-tab-unread').addEventListener('click', () => {
+      notifFilter = 'unread';
+      notifVisibleLimit = 10;
+      renderNotificationHistory();
+    });
+    document.getElementById('notif-show-more').addEventListener('click', () => {
+      notifVisibleLimit += 10;
+      renderNotificationHistory();
     });
     document.getElementById('notif-mark-all').addEventListener('click', () => {
       const readSet = getReadNoticeIds();
@@ -1420,13 +1546,14 @@
       renderNotificationHistory();
     });
     document.getElementById('notif-list').addEventListener('click', (e) => {
+      if (e.target && e.target.closest && e.target.closest('.reply-bar')) return;
       const row = e.target.closest('[data-notice-id]');
       if (!row) return;
       const readSet = getReadNoticeIds();
       readSet.add(row.dataset.noticeId);
       saveReadNoticeIds(readSet);
       renderNotificationHistory();
-      document.getElementById('notif-drawer').classList.add('hidden');
+      closeNotifDrawer();
       if (row.dataset.noticeTag === 'app-updated') {
         window.location.reload();
         return;

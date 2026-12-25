@@ -315,6 +315,27 @@
     return base;
   }
 
+  // Paginate & filter notifications for the fixed-size scrollable Notification Center
+  // (filter: 'all' | 'unread', page size default 10, with "Show more" increments).
+  function paginateNotifications(items, readSet, filter, limit) {
+    const list = Array.isArray(items) ? items : [];
+    const read = readSet instanceof Set ? readSet : new Set(Array.isArray(readSet) ? readSet : []);
+    const unreadCount = countUnreadNotices(list, read);
+    const filtered = filter === 'unread'
+      ? list.filter(n => n && n.id && !read.has(n.id))
+      : list;
+    const cap = Math.max(1, Number(limit) || 10);
+    const visible = filtered.slice(0, cap);
+    const remaining = Math.max(0, filtered.length - visible.length);
+    return {
+      visible,
+      total: filtered.length,
+      unreadCount,
+      hasMore: remaining > 0,
+      remaining
+    };
+  }
+
   return {
     localDateParts,
     buildDateScopedFlightLink,
@@ -322,6 +343,7 @@
     formatRelativeOffset,
     extractEventIdFromUrl,
     countUnreadNotices,
+    paginateNotifications,
     buildEmbeddedMapUrl,
     formatStatusNoteForViewer,
     lookupAirportCoords,

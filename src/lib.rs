@@ -511,6 +511,17 @@ pub mod server {
         ([(header::CACHE_CONTROL, "no-store")], Json(replies)).into_response()
     }
 
+    async fn admin_notifications_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let history = db.get_admin_push_history().await.unwrap_or_default();
+        ([(header::CACHE_CONTROL, "no-store")], Json(history)).into_response()
+    }
+
     async fn upsert_event_handler(
         State(db): State<Arc<dyn ItineraryDb>>,
         headers: axum::http::HeaderMap,
@@ -2107,6 +2118,7 @@ pub mod server {
             .route("/api/viewer-config", get(viewer_config_handler))
             .route("/api/admin/android-apk", get(admin_android_apk_handler))
             .route("/api/admin/replies", get(admin_replies_handler))
+            .route("/api/admin/notifications", get(admin_notifications_handler))
             .route(
                 "/api/admin/location-ping",
                 post(admin_location_ping_handler),
@@ -2706,12 +2718,13 @@ pub mod server {
             assert_eq!(replies[0].reaction, "👍");
             assert_eq!(replies[0].message, "Glad you landed safely!");
 
-            // 4. Admin-scoped latest notice carries sender name + message (without polluting family history)
+            // 4. Admin-scoped latest notice & history carry sender name + message (without polluting family history)
             let admin_notice = db.get_latest_admin_notice().await.unwrap().unwrap();
             assert_eq!(admin_notice.title, "👍 Mom replied");
             assert!(admin_notice.body.contains("Glad you landed safely!"));
             assert_eq!(admin_notice.url, "/admin");
             assert!(db.get_push_history().await.unwrap().is_empty());
+            assert_eq!(db.get_admin_push_history().await.unwrap().len(), 1);
         }
     }
 }
