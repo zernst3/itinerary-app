@@ -656,4 +656,34 @@ mod tests {
         let picked = pick_default_checkin_event(&[stay, flight], now);
         assert_eq!(picked.as_deref(), Some("flight-chs-lga"));
     }
+
+    #[test]
+    fn skips_canceled_and_arrived_events_to_pick_next_upcoming() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 25, 18, 0, 0).unwrap();
+        let mut arrived_stay = make_ev(
+            "stay-now",
+            EventType::Accommodation,
+            Utc.with_ymd_and_hms(2026, 12, 24, 15, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 28, 15, 0, 0).unwrap(),
+        );
+        arrived_stay.check_in_status = CheckInStatus::Arrived;
+
+        let mut canceled_flight = make_ev(
+            "flight-canceled",
+            EventType::Flight,
+            Utc.with_ymd_and_hms(2026, 12, 26, 12, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 26, 14, 0, 0).unwrap(),
+        );
+        canceled_flight.status = EventStatus::Canceled;
+
+        let next_flight = make_ev(
+            "flight-next",
+            EventType::Flight,
+            Utc.with_ymd_and_hms(2026, 12, 27, 12, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 27, 14, 0, 0).unwrap(),
+        );
+
+        let picked = pick_default_checkin_event(&[arrived_stay, canceled_flight, next_flight], now);
+        assert_eq!(picked.as_deref(), Some("flight-next"));
+    }
 }

@@ -2726,5 +2726,239 @@ pub mod server {
             assert!(db.get_push_history().await.unwrap().is_empty());
             assert_eq!(db.get_admin_push_history().await.unwrap().len(), 1);
         }
+
+        #[tokio::test]
+        async fn push_latest_isolates_admin_notices_from_family_devices() {
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_push_iso_test_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let admin_ep = "https://fcm.googleapis.com/fcm/send/admin-dev".to_owned();
+            let family_ep = "https://fcm.googleapis.com/fcm/send/family-dev".to_owned();
+
+            db.save_push_subscription(PushSubscriptionRecord {
+                id: "s-adm".to_owned(),
+                role: PushSubscriptionRole::Admin,
+                endpoint: admin_ep.clone(),
+                p256dh: "k1".to_owned(),
+                auth: "a1".to_owned(),
+                label: "Admin Pixel".to_owned(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+            db.save_push_subscription(PushSubscriptionRecord {
+                id: "s-fam".to_owned(),
+                role: PushSubscriptionRole::Family,
+                endpoint: family_ep.clone(),
+                p256dh: "k2".to_owned(),
+                auth: "a2".to_owned(),
+                label: "Mom Phone".to_owned(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .await
+            .unwrap();
+
+            // Older family notice, newer admin reply notice
+            let t1 = chrono::Utc::now() - chrono::Duration::seconds(30);
+            let t2 = chrono::Utc::now();
+            db.set_latest_push_notice(PushNotice {
+                id: "fam-1".to_owned(),
+                title: "Travel Update".to_owned(),
+                body: "Landed in Rome!".to_owned(),
+                url: "/?event=ev-1".to_owned(),
+                tag: "itinerary-family-update".to_owned(),
+                image: None,
+                created_at: t1,
+            })
+            .await
+            .unwrap();
+            db.set_latest_admin_notice(PushNotice {
+                id: "adm-1".to_owned(),
+                title: "👍 Mom replied".to_owned(),
+                body: "Glad you landed!".to_owned(),
+                url: "/admin".to_owned(),
+                tag: "itinerary-admin-reply-1".to_owned(),
+                image: None,
+                created_at: t2,
+            })
+            .await
+            .unwrap();
+
+            let router = build_api_router(Arc::clone(&db));
+
+            // Admin device gets the newer admin notice
+            let adm_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/api/push/latest?endpoint={admin_ep}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let adm_body = axum::body::to_bytes(adm_resp.into_body(), 8192)
+                .await
+                .unwrap();
+            let adm_json: serde_json::Value = serde_json::from_slice(&adm_body).unwrap();
+            assert_eq!(adm_json["id"], "adm-1");
+
+            // Family device NEVER sees the admin notice
+            let fam_resp = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/api/push/latest?endpoint={family_ep}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let _ = std::fs::remove_file(tmp);
+            let fam_body = axum::body::to_bytes(fam_resp.into_body(), 8192)
+                .await
+                .unwrap();
+            let fam_json: serde_json::Value = serde_json::from_slice(&fam_body).unwrap();
+            assert_eq!(fam_json["id"], "fam-1");
+        }
+
+        #[tokio::test]
+        async fn checkin_attaches_postcard_image_and_upsert_preserves_postcard() {
+            use tower::ServiceExt;
+
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "itinerary_pc_preserve_test_{}",
+                uuid::Uuid::new_v4()
+            ));
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let tmp = tmp_dir.join("local_db.json");
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let ev = ItineraryEvent {
+                id: "ev-rome-1".to_owned(),
+                trip_id: "t-1".to_owned(),
+                title: "Stay in Rome".to_owned(),
+                start_time: Some(chrono::Utc::now()),
+                end_time: None,
+                timezone: "Europe/Rome".to_owned(),
+                end_timezone: String::new(),
+                location_name: "Trastevere".to_owned(),
+                address: String::new(),
+                city: "Rome".to_owned(),
+                provider: String::new(),
+                who: String::new(),
+                booking_ref: String::new(),
+                tracking_number: String::new(),
+                tracking_url: String::new(),
+                details: String::new(),
+                event_type: crate::models::EventType::Accommodation,
+                source: "manual".to_owned(),
+                status: EventStatus::Scheduled,
+                status_note: String::new(),
+                check_in_status: CheckInStatus::Pending,
+                check_in_eta: None,
+                last_reminded_at: None,
+                reminder_count: 0,
+                postcard_token: String::new(),
+                postcard_image: String::new(),
+                postcard_caption: String::new(),
+                postcard_taken_at: None,
+            };
+            db.save_event(ev.clone()).await.unwrap();
+            let router = build_api_router(Arc::clone(&db));
+
+            // 1. Attach postcard #1
+            let pc1 = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/events/ev-rome-1/postcard")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"image_data_url":"data:image/jpeg;base64,/9j/4AAQSkZJRg==","caption":"Balcony view","notify_family":false}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pc1.status(), StatusCode::OK);
+            let tok1 = db.get_events().await.unwrap()[0].postcard_token.clone();
+            assert!(tmp_dir
+                .join("postcards")
+                .join(format!("{tok1}.jpg"))
+                .exists());
+
+            // 2. Replace with postcard #2 -> old file is cleaned up from disk
+            let pc2 = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/events/ev-rome-1/postcard")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"image_data_url":"data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==","caption":"Sunset view","notify_family":false}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pc2.status(), StatusCode::OK);
+            let tok2 = db.get_events().await.unwrap()[0].postcard_token.clone();
+            assert_ne!(tok1, tok2);
+            assert!(!tmp_dir
+                .join("postcards")
+                .join(format!("{tok1}.jpg"))
+                .exists());
+            assert!(tmp_dir
+                .join("postcards")
+                .join(format!("{tok2}.jpg"))
+                .exists());
+
+            // 3. Editing event title via POST /api/events preserves postcard_token & caption
+            let mut edited = ev;
+            edited.title = "Stay in Trastevere, Rome".to_owned();
+            let up = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/events")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(serde_json::to_vec(&edited).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(up.status(), StatusCode::OK);
+            let after_edit = db.get_events().await.unwrap();
+            assert_eq!(after_edit[0].postcard_token, tok2);
+            assert_eq!(after_edit[0].postcard_caption, "Sunset view");
+
+            // 4. Arrival check-in automatically carries the postcard image URL on the push notice
+            let ci = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/checkin/ev-rome-1")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"action":"arrived","note":"Checked in!"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ci.status(), StatusCode::OK);
+            let latest = db.get_latest_push_notice().await.unwrap().unwrap();
+            assert_eq!(
+                latest.image.as_deref(),
+                Some(format!("/api/postcard/{tok2}.jpg").as_str())
+            );
+            let _ = std::fs::remove_dir_all(tmp_dir);
+        }
     }
 }
