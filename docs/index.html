@@ -511,6 +511,7 @@
         <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center;">
           <button id="cal-sub-btn" class="btn btn-secondary btn-sm hidden" type="button">📅 Subscribe to Calendar</button>
           <button id="notif-bell-btn" class="btn btn-secondary btn-sm" type="button" aria-label="Notifications">🔔 Updates</button>
+          <button id="family-name-btn" class="btn btn-secondary btn-sm" type="button" title="Set your name for check-in replies">👤 Set Name</button>
           <button id="notify-btn" class="btn btn-secondary btn-sm hidden" type="button">Notify me of updates</button>
           <a id="header-admin-link" href="/admin" class="btn btn-secondary btn-sm" style="text-decoration:none;">Admin</a>
           <button id="lock-btn" class="btn btn-secondary btn-sm" type="button">Lock</button>
@@ -1831,10 +1832,36 @@
       if (saved) tryUnlock(saved);
       setInterval(() => { if (decryptedPayload) renderAll(); }, 60000);
 
+      // Recipient / Display Name button so family members can set who they are for 👍 & replies
+      const familyNameBtn = document.getElementById('family-name-btn');
+      function syncFamilyNameBtn() {
+        if (!familyNameBtn) return;
+        let saved = '';
+        try { saved = (localStorage.getItem('itin_family_name') || '').trim(); } catch (_) {}
+        familyNameBtn.textContent = saved ? `👤 ${saved} ✎` : '👤 Set Name';
+      }
+      syncFamilyNameBtn();
+      if (familyNameBtn) {
+        familyNameBtn.addEventListener('click', () => {
+          let current = '';
+          try { current = (localStorage.getItem('itin_family_name') || '').trim(); } catch (_) {}
+          const next = window.prompt('Enter your name (shown to Zach when you send a 👍 or reply):', current);
+          if (next === null) return;
+          const cleaned = next.trim().slice(0, 40);
+          try {
+            if (cleaned) localStorage.setItem('itin_family_name', cleaned);
+            else localStorage.removeItem('itin_family_name');
+          } catch (_) {}
+          syncFamilyNameBtn();
+          if (decryptedPayload) renderAll();
+        });
+      }
+
       // Helper: send a 👍 acknowledge or optional reply to Zach's admin console
       async function sendCheckInReply(eventId, senderName, message, statusEl) {
         if (senderName) {
           try { localStorage.setItem('itin_family_name', senderName); } catch (_) {}
+          syncFamilyNameBtn();
         }
         if (statusEl) statusEl.textContent = 'Sending…';
         try {
@@ -1858,8 +1885,16 @@
           const eid = ackBtn.dataset.quickAck;
           const wrap = ackBtn.closest('[data-reply-wrap]');
           const nameIn = wrap ? wrap.querySelector('[data-reply-name]') : null;
+          const form = wrap ? wrap.querySelector('[data-reply-form]') : null;
           const st = wrap ? wrap.querySelector('[data-reply-status]') : null;
-          const savedName = (nameIn && nameIn.value.trim()) || (() => { try { return localStorage.getItem('itin_family_name') || ''; } catch (_) { return ''; } })();
+          const savedName = (nameIn && nameIn.value.trim()) || (() => { try { return (localStorage.getItem('itin_family_name') || '').trim(); } catch (_) { return ''; } })();
+          // If the recipient hasn't set their name yet, prompt them inline once so Zach knows who sent the 👍!
+          if (!savedName && form && nameIn) {
+            form.classList.remove('hidden');
+            nameIn.focus();
+            if (st) st.textContent = 'Enter your name once (saved for future 👍), then tap Send 👍';
+            return;
+          }
           sendCheckInReply(eid, savedName, '', st);
           return;
         }

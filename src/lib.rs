@@ -258,8 +258,42 @@ pub mod server {
         (notified, pruned)
     }
 
-    async fn push_latest_handler(State(db): State<Arc<dyn ItineraryDb>>) -> impl IntoResponse {
-        let notice = db.get_latest_push_notice().await.ok().flatten();
+    #[derive(serde::Deserialize, Default)]
+    struct PushLatestQuery {
+        #[serde(default)]
+        endpoint: Option<String>,
+    }
+
+    async fn push_latest_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        axum::extract::Query(q): axum::extract::Query<PushLatestQuery>,
+    ) -> impl IntoResponse {
+        let family_notice = db.get_latest_push_notice().await.ok().flatten();
+        let is_admin_device = if let Some(ep) = q.endpoint.as_deref() {
+            db.get_push_subscriptions()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|s| s.endpoint == ep && s.role == PushSubscriptionRole::Admin)
+        } else {
+            false
+        };
+        let notice = if is_admin_device {
+            let admin_notice = db.get_latest_admin_notice().await.ok().flatten();
+            match (admin_notice, family_notice) {
+                (Some(a), Some(f)) => {
+                    if a.created_at >= f.created_at {
+                        Some(a)
+                    } else {
+                        Some(f)
+                    }
+                }
+                (Some(a), None) => Some(a),
+                (None, f) => f,
+            }
+        } else {
+            family_notice
+        };
         ([(header::CACHE_CONTROL, "no-store")], Json(notice))
     }
 
@@ -428,12 +462,23 @@ pub mod server {
                 .into_response();
         }
 
-        // Notify Admin (traveler) device(s) only — never broadcasts to other family members.
+        // Notify Admin (traveler) device(s) only — store an Admin-scoped PushNotice so
+        // sw.js displays who replied & what they said without polluting family push_history.
         let body = if message.is_empty() {
-            format!("{reaction} {sender} acknowledged {event_title}")
+            format!("{sender} acknowledged {event_title}")
         } else {
-            format!("{reaction} {sender} on {event_title}: {message}")
+            format!("{event_title}: {message}")
         };
+        let admin_notice = PushNotice {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: format!("{reaction} {sender} replied"),
+            body: body.clone(),
+            url: "/admin".to_owned(),
+            tag: format!("itinerary-admin-reply-{}", reply.id),
+            image: None,
+            created_at: chrono::Utc::now(),
+        };
+        let _ = db.set_latest_admin_notice(admin_notice).await;
         let admin_subs: Vec<PushSubscriptionRecord> = db
             .get_push_subscriptions()
             .await
@@ -2660,6 +2705,13 @@ pub mod server {
             assert_eq!(replies[0].sender_name, "Mom");
             assert_eq!(replies[0].reaction, "👍");
             assert_eq!(replies[0].message, "Glad you landed safely!");
+
+            // 4. Admin-scoped latest notice carries sender name + message (without polluting family history)
+            let admin_notice = db.get_latest_admin_notice().await.unwrap().unwrap();
+            assert_eq!(admin_notice.title, "👍 Mom replied");
+            assert!(admin_notice.body.contains("Glad you landed safely!"));
+            assert_eq!(admin_notice.url, "/admin");
+            assert!(db.get_push_history().await.unwrap().is_empty());
         }
     }
 }

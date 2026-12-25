@@ -42,8 +42,10 @@ pub mod server_db {
             role: PushSubscriptionRole,
         ) -> anyhow::Result<()>;
         async fn get_latest_push_notice(&self) -> anyhow::Result<Option<PushNotice>>;
+        async fn get_latest_admin_notice(&self) -> anyhow::Result<Option<PushNotice>>;
         async fn get_push_history(&self) -> anyhow::Result<Vec<PushNotice>>;
         async fn set_latest_push_notice(&self, notice: PushNotice) -> anyhow::Result<()>;
+        async fn set_latest_admin_notice(&self, notice: PushNotice) -> anyhow::Result<()>;
         async fn get_checkin_replies(&self) -> anyhow::Result<Vec<CheckInReplyRecord>>;
         async fn add_checkin_reply(&self, reply: CheckInReplyRecord) -> anyhow::Result<()>;
         async fn get_last_notified_version(&self) -> anyhow::Result<Option<String>>;
@@ -85,6 +87,8 @@ pub mod server_db {
         #[serde(default)]
         latest_push_notice: Option<PushNotice>,
         #[serde(default)]
+        latest_admin_notice: Option<PushNotice>,
+        #[serde(default)]
         push_history: Vec<PushNotice>,
         #[serde(default)]
         checkin_replies: Vec<CheckInReplyRecord>,
@@ -111,6 +115,7 @@ pub mod server_db {
                 email_threads: Vec::new(),
                 processed_email_ids: Vec::new(),
                 latest_push_notice: None,
+                latest_admin_notice: None,
                 push_history: Vec::new(),
                 checkin_replies: Vec::new(),
                 last_notified_version: None,
@@ -336,6 +341,19 @@ pub mod server_db {
                 .first()
                 .cloned()
                 .or_else(|| data.latest_push_notice.clone()))
+        }
+
+        async fn get_latest_admin_notice(&self) -> anyhow::Result<Option<PushNotice>> {
+            let data = self.state.read().await;
+            Ok(data.latest_admin_notice.clone())
+        }
+
+        async fn set_latest_admin_notice(&self, notice: PushNotice) -> anyhow::Result<()> {
+            let mut data = self.state.write().await;
+            data.latest_admin_notice = Some(notice);
+            drop(data);
+            self.save().await?;
+            Ok(())
         }
 
         async fn get_push_history(&self) -> anyhow::Result<Vec<PushNotice>> {
