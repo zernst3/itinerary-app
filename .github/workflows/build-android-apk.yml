@@ -1,0 +1,106 @@
+name: Build Personal Android APK (Capacitor)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish the APK under"
+        required: false
+        default: "android-latest"
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Install Capacitor dependencies & generate Android project
+        working-directory: capacitor-android
+        run: |
+          npm install
+          npx cap add android
+          npx cap sync android
+
+      - name: Configure Android location permissions & app icon
+        run: |
+          MANIFEST="capacitor-android/android/app/src/main/AndroidManifest.xml"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("capacitor-android/android/app/src/main/AndroidManifest.xml")
+          txt = p.read_text(encoding="utf-8")
+          perms = [
+              '    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />',
+              '    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />',
+              '    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />',
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />',
+              '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+          ]
+          inject = "\n".join(line for line in perms if line.strip() not in txt)
+          if inject:
+              txt = txt.replace("<application", inject + "\n    <application", 1)
+              p.write_text(txt, encoding="utf-8")
+          PY
+          # Copy PWA icon into Android mipmap launcher icons so the installed app matches the PWA icon
+          for dir in capacitor-android/android/app/src/main/res/mipmap-*; do
+            if [ -d "$dir" ]; then
+              cp docs/icons/icon-512.png "$dir/ic_launcher.png" || true
+              cp docs/icons/icon-512.png "$dir/ic_launcher_round.png" || true
+              cp docs/icons/icon-512.png "$dir/ic_launcher_foreground.png" || true
+            fi
+          done
+
+      - name: Build Android APK (signed release if keystore secrets exist, else debug)
+        working-directory: capacitor-android/android
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          chmod +x gradlew
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 --decode > release.keystore
+            ./gradlew assembleRelease \
+              -Pandroid.injected.signing.store.file="$(pwd)/release.keystore" \
+              -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASS" \
+              -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASS"
+            cp app/build/outputs/apk/release/app-release.apk ../../itinerary-android.apk
+            rm -f release.keystore
+          else
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk ../../itinerary-android.apk
+          fi
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: itinerary-android-apk
+          path: itinerary-android.apk
+          retention-days: 30
+
+      - name: Publish APK to GitHub Release (${{ github.event.inputs.release_tag || 'android-latest' }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag || 'android-latest' }}
+        run: |
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG" itinerary-android.apk \
+            --title "Personal Android App (Capacitor)" \
+            --notes "Capacitor Android wrapper for itinerary.zachary-ernst.dev with native background geolocation for Silent Transit Location."
