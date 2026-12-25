@@ -219,6 +219,11 @@ resource "azurerm_container_app" "main" {
     identity            = azurerm_user_assigned_identity.app.id
     key_vault_secret_id = azurerm_key_vault_secret.cron.versionless_id
   }
+  secret {
+    name                = "google-maps-api-key"
+    identity            = azurerm_user_assigned_identity.app.id
+    key_vault_secret_id = "${azurerm_key_vault.main.vault_uri}secrets/google-maps-api-key"
+  }
   dynamic "secret" {
     for_each = var.vapid_private_key != "" ? [1] : []
     content {
@@ -338,6 +343,10 @@ resource "azurerm_container_app" "main" {
       env {
         name        = "CRON_SECRET"
         secret_name = "cron-secret"
+      }
+      env {
+        name        = "GOOGLE_MAPS_API_KEY"
+        secret_name = "google-maps-api-key"
       }
       dynamic "env" {
         for_each = var.vapid_private_key != "" ? [1] : []
