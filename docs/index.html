@@ -357,6 +357,66 @@
       color: #f4fbfc;
       font-size: 0.95rem;
     }
+    /* Top toast stack: app update Refresh banner & foreground push notifications */
+    #toast-stack {
+      position: fixed;
+      top: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 9500;
+      width: min(94vw, 460px);
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+      pointer-events: none;
+    }
+    .app-toast {
+      pointer-events: auto;
+      background: rgba(0, 38, 44, 0.96);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(72, 220, 230, 0.55);
+      border-radius: 12px;
+      padding: 0.75rem 0.9rem;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+      color: #f4fbfc;
+      font-size: 0.88rem;
+      line-height: 1.4;
+    }
+    .app-toast-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.65rem;
+    }
+    .reply-bar {
+      margin-top: 0.6rem;
+      padding-top: 0.55rem;
+      border-top: 1px solid rgba(175, 221, 229, 0.2);
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+    }
+    .reply-btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+    }
+    .reply-form {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      margin-top: 0.25rem;
+    }
+    .reply-form input {
+      background: rgba(0, 26, 30, 0.85);
+      border: 1px solid rgba(175, 221, 229, 0.35);
+      border-radius: 8px;
+      color: #f4fbfc;
+      padding: 0.38rem 0.55rem;
+      font-size: 0.82rem;
+      font-family: inherit;
+    }
     .ongoing-card {
       background: var(--bg-secondary);
       border: 1px solid var(--border-strong);
@@ -421,6 +481,7 @@
 </head>
 <body>
   <div id="bg-stage" aria-hidden="true"></div>
+  <div id="toast-stack" aria-live="polite"></div>
   <div class="container">
     <!-- Passphrase Unlock Gate -->
     <div id="gate" class="card gate-card">
@@ -894,6 +955,26 @@
       `;
     }
 
+    function checkinReplyBarHtml(eventId) {
+      if (!eventId) return '';
+      const safeId = escapeHtml(eventId);
+      const savedName = (() => { try { return localStorage.getItem('itin_family_name') || ''; } catch (_) { return ''; } })();
+      return `
+        <div class="reply-bar" data-reply-wrap="${safeId}">
+          <div class="reply-btn-row">
+            <button class="btn btn-secondary btn-sm" type="button" data-quick-ack="${safeId}">👍 Acknowledge</button>
+            <button class="btn btn-secondary btn-sm" type="button" data-open-reply="${safeId}">💬 Reply</button>
+            <span class="muted" style="font-size:0.78rem;" data-reply-status="${safeId}"></span>
+          </div>
+          <div class="reply-form hidden" data-reply-form="${safeId}">
+            <input type="text" placeholder="Your name (e.g. Mom)" value="${escapeHtml(savedName)}" style="flex:1 1 110px;" data-reply-name="${safeId}" />
+            <input type="text" placeholder="Optional note (e.g. Glad you made it!)" style="flex:2 1 180px;" data-reply-msg="${safeId}" />
+            <button class="btn btn-sm" type="button" data-send-reply="${safeId}">Send 👍</button>
+          </div>
+        </div>
+      `;
+    }
+
     function renderEventCard(ev, isLive, isPast, tripLabel, isOngoing) {
       const b = badgeInfo(ev.event_type);
       const url = mapsUrl(ev);
@@ -1067,6 +1148,7 @@
               ${active.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(active.address)}</div>` : ''}
             </div>
             ${postcardHtml(active)}
+            ${(active.status_note || (active.check_in_status && active.check_in_status !== 'pending')) ? checkinReplyBarHtml(active.id) : ''}
             ${(embedMapUrl && showHeroMap) ? `
               <div style="margin-top:0.75rem; border-radius:10px; overflow:hidden; border:1px solid rgba(255,255,255,0.14);">
                 <iframe
@@ -1304,6 +1386,10 @@
               <span class="muted" style="font-size:0.75rem;">${escapeHtml(when)}</span>
             </div>
             <div style="font-size:0.84rem; color:#d7ecee; margin-top:0.2rem;">${escapeHtml(n.body)}</div>
+            ${(() => {
+              const evId = window.ItineraryViewerHelpers ? window.ItineraryViewerHelpers.extractEventIdFromUrl(n.url || '') : null;
+              return evId ? checkinReplyBarHtml(evId) : '';
+            })()}
           </div>
         `;
       }).join('');
@@ -1744,6 +1830,152 @@
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) tryUnlock(saved);
       setInterval(() => { if (decryptedPayload) renderAll(); }, 60000);
+
+      // Helper: send a 👍 acknowledge or optional reply to Zach's admin console
+      async function sendCheckInReply(eventId, senderName, message, statusEl) {
+        if (senderName) {
+          try { localStorage.setItem('itin_family_name', senderName); } catch (_) {}
+        }
+        if (statusEl) statusEl.textContent = 'Sending…';
+        try {
+          const resp = await fetch('/api/checkin/' + encodeURIComponent(eventId) + '/reply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sender_name: senderName || '', reaction: '👍', message: message || '' })
+          });
+          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          if (statusEl) statusEl.textContent = message ? '👍 Reply sent!' : '👍 Acknowledged!';
+        } catch (_) {
+          if (statusEl) statusEl.textContent = 'Could not send — try again.';
+        }
+      }
+
+      // Delegated handlers for 👍 Acknowledge / 💬 Reply across cards, drawer, and foreground toasts
+      document.addEventListener('click', (e) => {
+        const ackBtn = e.target && e.target.closest ? e.target.closest('button[data-quick-ack]') : null;
+        if (ackBtn) {
+          e.stopPropagation();
+          const eid = ackBtn.dataset.quickAck;
+          const wrap = ackBtn.closest('[data-reply-wrap]');
+          const nameIn = wrap ? wrap.querySelector('[data-reply-name]') : null;
+          const st = wrap ? wrap.querySelector('[data-reply-status]') : null;
+          const savedName = (nameIn && nameIn.value.trim()) || (() => { try { return localStorage.getItem('itin_family_name') || ''; } catch (_) { return ''; } })();
+          sendCheckInReply(eid, savedName, '', st);
+          return;
+        }
+        const openBtn = e.target && e.target.closest ? e.target.closest('button[data-open-reply]') : null;
+        if (openBtn) {
+          e.stopPropagation();
+          const wrap = openBtn.closest('[data-reply-wrap]');
+          const form = wrap ? wrap.querySelector('[data-reply-form]') : null;
+          if (form) form.classList.toggle('hidden');
+          return;
+        }
+        const sendBtn = e.target && e.target.closest ? e.target.closest('button[data-send-reply]') : null;
+        if (sendBtn) {
+          e.stopPropagation();
+          const eid = sendBtn.dataset.sendReply;
+          const wrap = sendBtn.closest('[data-reply-wrap]');
+          const nameIn = wrap ? wrap.querySelector('[data-reply-name]') : null;
+          const msgIn = wrap ? wrap.querySelector('[data-reply-msg]') : null;
+          const st = wrap ? wrap.querySelector('[data-reply-status]') : null;
+          const form = wrap ? wrap.querySelector('[data-reply-form]') : null;
+          const name = nameIn ? nameIn.value.trim() : '';
+          const msg = msgIn ? msgIn.value.trim() : '';
+          sendCheckInReply(eid, name, msg, st).then(() => {
+            if (msgIn) msgIn.value = '';
+            if (form) form.classList.add('hidden');
+          });
+          return;
+        }
+      });
+
+      // Top Toast Stack: In-app App Update Refresh Toast (replaces app-updated OS push!)
+      let loadedAppVersion = null;
+      let updateToastShown = false;
+      function showAppUpdateToast() {
+        if (updateToastShown) return;
+        updateToastShown = true;
+        const stack = document.getElementById('toast-stack');
+        if (!stack) return;
+        const el = document.createElement('div');
+        el.className = 'app-toast';
+        el.innerHTML = `
+          <div class="app-toast-row">
+            <span><strong>✨ App updated</strong> — a newer version is ready.</span>
+            <div style="display:flex;gap:0.4rem;flex-shrink:0;">
+              <button class="btn btn-sm" type="button" data-toast-refresh="1">Refresh</button>
+              <button class="btn btn-secondary btn-sm" type="button" data-toast-dismiss="1">✕</button>
+            </div>
+          </div>
+        `;
+        el.querySelector('[data-toast-refresh]').addEventListener('click', async () => {
+          try {
+            if ('caches' in window) {
+              const keys = await caches.keys();
+              await Promise.all(keys.map(k => caches.delete(k)));
+            }
+          } catch (_) {}
+          window.location.reload();
+        });
+        el.querySelector('[data-toast-dismiss]').addEventListener('click', () => el.remove());
+        stack.prepend(el);
+      }
+
+      async function checkAppVersion() {
+        try {
+          const r = await fetch('/api/version', { cache: 'no-store' });
+          if (!r.ok) return;
+          const j = await r.json();
+          const v = j && j.version ? String(j.version) : '';
+          if (!v) return;
+          if (loadedAppVersion === null) {
+            loadedAppVersion = v;
+          } else if (v !== loadedAppVersion) {
+            showAppUpdateToast();
+          }
+        } catch (_) {}
+      }
+      checkAppVersion();
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) checkAppVersion();
+      });
+      setInterval(checkAppVersion, 5 * 60 * 1000);
+
+      // Foreground Push Toast: shown when a push arrives while the app is open & visible
+      function showForegroundPushToast(notice) {
+        const stack = document.getElementById('toast-stack');
+        if (!stack || !notice) return;
+        const evId = window.ItineraryViewerHelpers ? window.ItineraryViewerHelpers.extractEventIdFromUrl(notice.url || '') : null;
+        const imgHtml = (notice.image && typeof notice.image === 'string')
+          ? `<img src="${escapeHtml(notice.image)}" alt="Postcard" style="width:100%;max-height:140px;object-fit:cover;border-radius:8px;margin-top:0.45rem;" />`
+          : '';
+        const el = document.createElement('div');
+        el.className = 'app-toast';
+        el.innerHTML = `
+          <div class="app-toast-row">
+            <strong style="color:#48dce6;">${escapeHtml(notice.title || 'Live Update')}</strong>
+            <button class="btn btn-secondary btn-sm" type="button" data-toast-dismiss="1">✕</button>
+          </div>
+          <div style="margin-top:0.2rem;">${escapeHtml(notice.body || '')}</div>
+          ${imgHtml}
+          ${evId ? checkinReplyBarHtml(evId) : ''}
+        `;
+        el.querySelector('[data-toast-dismiss]').addEventListener('click', () => el.remove());
+        stack.prepend(el);
+        loadNotificationHistory();
+      }
+
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.addEventListener('message', (event) => {
+          if (event.data && event.data.type === 'ITINERARY_PUSH_TOAST' && event.data.notice) {
+            showForegroundPushToast(event.data.notice);
+          }
+        });
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (loadedAppVersion !== null) showAppUpdateToast();
+        });
+      }
 
       // Tap-to-expand lightbox for Live Postcard photos
       document.addEventListener('click', (e) => {

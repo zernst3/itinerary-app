@@ -360,26 +360,110 @@ pub mod server {
             tracing::warn!(error = %e, "Failed to record deploy version");
             return;
         }
-        // Only push if we had a previous version recorded (skip very first cold bootstrap).
-        if previous.is_some() {
-            let notice = PushNotice {
-                id: uuid::Uuid::new_v4().to_string(),
-                title: "Itinerary App Updated".to_owned(),
-                body: "A new version is live — tap to reload.".to_owned(),
-                url: "/".to_owned(),
-                tag: "app-updated".to_owned(),
-                image: None,
-                created_at: chrono::Utc::now(),
-            };
-            let _ = db.set_latest_push_notice(notice).await;
-            let all_subs = db.get_push_subscriptions().await.unwrap_or_default();
-            let (delivered, expired) =
-                dispatch_web_pushes(&all_subs, &format!("deploy:{current}")).await;
-            for dead in expired {
-                let _ = db.remove_push_subscription(&dead).await;
+        // App updates no longer send OS push notifications to family; clients
+        // detect the new version via /api/version and show an in-app Refresh toast.
+        tracing::info!(revision = %current, "Recorded deploy version (in-app update toast only)");
+    }
+
+    async fn version_handler() -> impl IntoResponse {
+        let version = std::env::var("CONTAINER_APP_REVISION")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("APP_BUILD_VERSION")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "version": version })),
+        )
+    }
+
+    async fn checkin_reply_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        Path(id): Path<String>,
+        Json(req): Json<crate::models::CheckInReplyRequest>,
+    ) -> axum::response::Response {
+        let events = db.get_events().await.unwrap_or_default();
+        let event_title = events
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.title.clone())
+            .unwrap_or_else(|| "Itinerary Update".to_owned());
+
+        let sender = {
+            let s: String = req.sender_name.trim().chars().take(40).collect();
+            if s.is_empty() {
+                "Family".to_owned()
+            } else {
+                s
             }
-            tracing::info!(revision = %current, delivered, "Sent app-updated push notification");
+        };
+        let reaction = {
+            let r: String = req.reaction.trim().chars().take(8).collect();
+            if r.is_empty() {
+                "👍".to_owned()
+            } else {
+                r
+            }
+        };
+        let message: String = req.message.trim().chars().take(280).collect();
+
+        let reply = crate::models::CheckInReplyRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            event_id: id.clone(),
+            event_title: event_title.clone(),
+            sender_name: sender.clone(),
+            reaction: reaction.clone(),
+            message: message.clone(),
+            created_at: chrono::Utc::now(),
+        };
+        if let Err(e) = db.add_checkin_reply(reply.clone()).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to save reply: {e}"),
+            )
+                .into_response();
         }
+
+        // Notify Admin (traveler) device(s) only — never broadcasts to other family members.
+        let body = if message.is_empty() {
+            format!("{reaction} {sender} acknowledged {event_title}")
+        } else {
+            format!("{reaction} {sender} on {event_title}: {message}")
+        };
+        let admin_subs: Vec<PushSubscriptionRecord> = db
+            .get_push_subscriptions()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.role == PushSubscriptionRole::Admin)
+            .collect();
+        let (admin_notified, expired) =
+            dispatch_web_pushes(&admin_subs, &format!("reply:{body}")).await;
+        for dead in expired {
+            let _ = db.remove_push_subscription(&dead).await;
+        }
+
+        Json(crate::models::CheckInReplyResponse {
+            ok: true,
+            reply,
+            admin_notified,
+        })
+        .into_response()
+    }
+
+    async fn admin_replies_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let replies = db.get_checkin_replies().await.unwrap_or_default();
+        ([(header::CACHE_CONTROL, "no-store")], Json(replies)).into_response()
     }
 
     async fn upsert_event_handler(
@@ -1974,8 +2058,10 @@ pub mod server {
             .route("/api/push/status", post(push_status_handler))
             .route("/api/push/latest", get(push_latest_handler))
             .route("/api/push/history", get(push_history_handler))
+            .route("/api/version", get(version_handler))
             .route("/api/viewer-config", get(viewer_config_handler))
             .route("/api/admin/android-apk", get(admin_android_apk_handler))
+            .route("/api/admin/replies", get(admin_replies_handler))
             .route(
                 "/api/admin/location-ping",
                 post(admin_location_ping_handler),
@@ -1987,6 +2073,7 @@ pub mod server {
             .route("/api/push/log-error", post(push_log_error_handler))
             .route("/api/client-error", post(push_log_error_handler))
             .route("/api/checkin/{id}", post(checkin_handler))
+            .route("/api/checkin/{id}/reply", post(checkin_reply_handler))
             .route("/api/cron/checkins", post(cron_checkins_handler))
             .route("/api/backup/status", get(backup_status_handler))
             .route("/api/backup/now", post(backup_now_handler))
@@ -2506,6 +2593,73 @@ pub mod server {
                 .unwrap();
             let _ = std::fs::remove_dir_all(tmp_dir);
             assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn version_and_checkin_reply_endpoints_work_cleanly() {
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_reply_test_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let router = build_api_router(Arc::clone(&db));
+
+            // 1. /api/version returns a non-empty version string with no-store
+            let ver = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/version")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ver.status(), StatusCode::OK);
+            let ver_body = axum::body::to_bytes(ver.into_body(), 4096).await.unwrap();
+            let ver_json: serde_json::Value = serde_json::from_slice(&ver_body).unwrap();
+            assert!(!ver_json["version"].as_str().unwrap_or("").is_empty());
+
+            // 2. Family posts a 👍 reply to a check-in event
+            let post_reply = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/checkin/ev-flight-1/reply")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"sender_name":"Mom","reaction":"👍","message":"Glad you landed safely!"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(post_reply.status(), StatusCode::OK);
+
+            // 3. Admin reads recent replies from /api/admin/replies
+            let list = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/admin/replies")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let _ = std::fs::remove_file(tmp);
+            assert_eq!(list.status(), StatusCode::OK);
+            let list_body = axum::body::to_bytes(list.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let replies: Vec<crate::models::CheckInReplyRecord> =
+                serde_json::from_slice(&list_body).unwrap();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].sender_name, "Mom");
+            assert_eq!(replies[0].reaction, "👍");
+            assert_eq!(replies[0].message, "Glad you landed safely!");
         }
     }
 }
