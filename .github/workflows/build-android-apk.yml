@@ -56,8 +56,9 @@ jobs:
               txt = txt.replace("<application", inject + "\n    <application", 1)
               p.write_text(txt, encoding="utf-8")
           PY
-          # Copy PWA icon into Android mipmap launcher icons so the installed app matches the PWA icon
+          # Copy PWA icon into density-specific mipmap launcher folders (skip mipmap-anydpi-v26 which holds adaptive XML!)
           for dir in capacitor-android/android/app/src/main/res/mipmap-*; do
+            case "$dir" in *anydpi*) continue ;; esac
             if [ -d "$dir" ]; then
               cp docs/icons/icon-512.png "$dir/ic_launcher.png" || true
               cp docs/icons/icon-512.png "$dir/ic_launcher_round.png" || true

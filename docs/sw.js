@@ -1,4 +1,4 @@
-const CACHE_NAME = 'itinerary-viewer-v17';
+const CACHE_NAME = 'itinerary-viewer-v18';
 const ASSETS = [
   '/',
   '/manifest.json',
@@ -91,7 +91,7 @@ self.addEventListener('push', event => {
         }
       } catch (_) {}
     }
-    await self.registration.showNotification(payload.title, {
+    const notifOpts = {
       body: payload.body,
       icon: '/icons/icon-192.png',
       badge: '/icons/badge-96.png',
@@ -100,7 +100,11 @@ self.addEventListener('push', event => {
       tag: payload.tag || 'itinerary-family-update',
       renotify: true,
       data: { url: payload.url || '/', tag: payload.tag || '' }
-    });
+    };
+    if (payload.image && typeof payload.image === 'string') {
+      notifOpts.image = payload.image;
+    }
+    await self.registration.showNotification(payload.title, notifOpts);
   })());
 });
 

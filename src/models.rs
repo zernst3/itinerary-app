@@ -199,8 +199,11 @@ pub struct ItineraryEvent {
     /// Number of admin check-in reminders sent for the current phase.
     #[serde(default)]
     pub reminder_count: u32,
-    /// Optional client-compressed Live Postcard JPEG data URL (`data:image/jpeg;base64,...`).
-    /// Encrypted inside `itinerary.enc.json` with AES-256-GCM; never exposed unencrypted.
+    /// Optional unguessable 256-bit hex token for the 4K Live Postcard JPEG stored on
+    /// `/data/postcards/{token}.jpg` and served at `/api/postcard/{token}.jpg`.
+    #[serde(default)]
+    pub postcard_token: String,
+    /// Legacy inline JPEG data URL (kept for backwards compatibility; new 4K uploads use `postcard_token`).
     #[serde(default)]
     pub postcard_image: String,
     /// Optional short caption displayed alongside the Live Postcard.
@@ -219,6 +222,9 @@ pub struct PostcardUpdateRequest {
     pub image_data_url: String,
     #[serde(default)]
     pub caption: String,
+    /// When true, sends a rich family push notification carrying the postcard image banner.
+    #[serde(default)]
+    pub notify_family: bool,
 }
 
 /// Response payload for `POST /api/events/{id}/postcard`.
@@ -226,6 +232,10 @@ pub struct PostcardUpdateRequest {
 pub struct PostcardUpdateResponse {
     pub ok: bool,
     pub removed: bool,
+    #[serde(default)]
+    pub postcard_token: String,
+    #[serde(default)]
+    pub family_notified: usize,
 }
 
 fn default_source() -> String {
@@ -603,6 +613,9 @@ pub struct PushNotice {
     pub url: String,
     #[serde(default = "default_push_tag")]
     pub tag: String,
+    /// Optional rich banner image URL (e.g. `/api/postcard/<token>.jpg`) shown inside Android notifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -724,6 +737,7 @@ mod tests {
             check_in_eta: None,
             last_reminded_at: None,
             reminder_count: 0,
+            postcard_token: String::new(),
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
