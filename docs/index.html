@@ -302,6 +302,61 @@
       flex-direction: column;
       gap: 0.5rem;
     }
+    .postcard-frame {
+      margin-top: 0.75rem;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid rgba(175, 221, 229, 0.34);
+      background: rgba(0, 22, 26, 0.72);
+      box-shadow: 0 6px 20px rgba(0, 12, 16, 0.35);
+    }
+    .postcard-img {
+      width: 100%;
+      max-height: 280px;
+      object-fit: cover;
+      display: block;
+      cursor: zoom-in;
+    }
+    .postcard-meta {
+      padding: 0.55rem 0.75rem;
+      font-size: 0.84rem;
+      color: var(--text-primary);
+      display: flex;
+      flex-direction: column;
+      gap: 0.2rem;
+    }
+    .postcard-label {
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--accent-teal-bright);
+    }
+    .postcard-lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: rgba(2, 14, 18, 0.92);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 1.25rem;
+      cursor: zoom-out;
+    }
+    .postcard-lightbox img {
+      max-width: 96vw;
+      max-height: 82vh;
+      border-radius: 12px;
+      box-shadow: 0 18px 60px rgba(0, 0, 0, 0.75);
+    }
+    .postcard-lightbox .lb-caption {
+      margin-top: 0.75rem;
+      max-width: 640px;
+      text-align: center;
+      color: #f4fbfc;
+      font-size: 0.95rem;
+    }
     .ongoing-card {
       background: var(--bg-secondary);
       border: 1px solid var(--border-strong);
@@ -810,6 +865,24 @@
       return label ? `<span class="trip-chip">${escapeHtml(label)}</span>` : '';
     }
 
+    function postcardHtml(ev) {
+      const img = ev && typeof ev.postcard_image === 'string' ? ev.postcard_image.trim() : '';
+      if (!img || (!img.startsWith('data:image/jpeg;base64,') && !img.startsWith('data:image/webp;base64,'))) {
+        return '';
+      }
+      const cap = ev.postcard_caption ? escapeHtml(ev.postcard_caption) : '';
+      const when = ev.postcard_taken_at ? formatTimeHtml(ev.postcard_taken_at, arrivalTimezone(ev)) : '';
+      return `
+        <div class="postcard-frame">
+          <img class="postcard-img" src="${img}" alt="Live Postcard" data-postcard-event="${escapeHtml(ev.id)}" />
+          <div class="postcard-meta">
+            <div class="postcard-label">📷 Live Postcard${when ? ` · ${when}` : ''}</div>
+            ${cap ? `<div>${cap}</div>` : ''}
+          </div>
+        </div>
+      `;
+    }
+
     function renderEventCard(ev, isLive, isPast, tripLabel, isOngoing) {
       const b = badgeInfo(ev.event_type);
       const url = mapsUrl(ev);
@@ -836,6 +909,7 @@
             ${tracker ? `<div><a class="maps-link" href="${tracker.url}" target="_blank" rel="noopener noreferrer">${escapeHtml(tracker.label)}</a></div>` : ''}
           </div>
           ${ev.details ? `<div class="notes">${escapeHtml(ev.details)}</div>` : ''}
+          ${postcardHtml(ev)}
           ${calendarActionsHtml(ev)}
         </div>
       `;
@@ -981,6 +1055,7 @@
               ${active.end_time ? `<div><span class="meta-label">Until:</span>${formatTimeHtml(active.end_time, arrivalTimezone(active))}</div>` : ''}
               ${active.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(active.address)}</div>` : ''}
             </div>
+            ${postcardHtml(active)}
             ${(embedMapUrl && showHeroMap) ? `
               <div style="margin-top:0.75rem; border-radius:10px; overflow:hidden; border:1px solid rgba(255,255,255,0.14);">
                 <iframe
@@ -1658,6 +1733,31 @@
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) tryUnlock(saved);
       setInterval(() => { if (decryptedPayload) renderAll(); }, 60000);
+
+      // Tap-to-expand lightbox for Live Postcard photos
+      document.addEventListener('click', (e) => {
+        const img = e.target && e.target.closest ? e.target.closest('img[data-postcard-event]') : null;
+        if (!img || !decryptedPayload || !Array.isArray(decryptedPayload.events)) return;
+        const ev = decryptedPayload.events.find(x => x.id === img.dataset.postcardEvent);
+        if (!ev || !ev.postcard_image) return;
+        const lb = document.createElement('div');
+        lb.className = 'postcard-lightbox';
+        const full = document.createElement('img');
+        full.src = ev.postcard_image;
+        full.alt = ev.postcard_caption || 'Live Postcard';
+        lb.appendChild(full);
+        if (ev.postcard_caption) {
+          const cap = document.createElement('div');
+          cap.className = 'lb-caption';
+          cap.textContent = ev.postcard_caption;
+          lb.appendChild(cap);
+        }
+        const close = () => lb.remove();
+        lb.addEventListener('click', close);
+        const onKey = (ke) => { if (ke.key === 'Escape') { close(); document.removeEventListener('keydown', onKey); } };
+        document.addEventListener('keydown', onKey);
+        document.body.appendChild(lb);
+      });
     })();
   </script>
   <script src="https://cdn.jsdelivr.net/npm/topojson-client@3/dist/topojson-client.min.js" defer></script>

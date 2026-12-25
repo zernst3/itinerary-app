@@ -623,6 +623,9 @@ pub mod ai_client {
                 check_in_eta: None,
                 last_reminded_at: None,
                 reminder_count: 0,
+                postcard_image: String::new(),
+                postcard_caption: String::new(),
+                postcard_taken_at: None,
             };
 
             parsed.push(IncomingEvent {
@@ -1007,6 +1010,9 @@ pub mod ai_client {
                         check_in_eta: None,
                         last_reminded_at: None,
                         reminder_count: 0,
+                        postcard_image: String::new(),
+                        postcard_caption: String::new(),
+                        postcard_taken_at: None,
                     },
                 }],
             };
@@ -1054,6 +1060,9 @@ pub mod ai_client {
                     check_in_eta: None,
                     last_reminded_at: None,
                     reminder_count: 0,
+                    postcard_image: String::new(),
+                    postcard_caption: String::new(),
+                    postcard_taken_at: None,
                 },
             }],
         }
@@ -1259,6 +1268,9 @@ pub mod ai_client {
                 check_in_eta: None,
                 last_reminded_at: None,
                 reminder_count: 0,
+                postcard_image: String::new(),
+                postcard_caption: String::new(),
+                postcard_taken_at: None,
             };
 
             let events = vec![

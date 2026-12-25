@@ -1,4 +1,4 @@
-const CACHE_NAME = 'itinerary-viewer-v16';
+const CACHE_NAME = 'itinerary-viewer-v17';
 const ASSETS = [
   '/',
   '/manifest.json',

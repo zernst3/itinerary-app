@@ -199,6 +199,33 @@ pub struct ItineraryEvent {
     /// Number of admin check-in reminders sent for the current phase.
     #[serde(default)]
     pub reminder_count: u32,
+    /// Optional client-compressed Live Postcard JPEG data URL (`data:image/jpeg;base64,...`).
+    /// Encrypted inside `itinerary.enc.json` with AES-256-GCM; never exposed unencrypted.
+    #[serde(default)]
+    pub postcard_image: String,
+    /// Optional short caption displayed alongside the Live Postcard.
+    #[serde(default)]
+    pub postcard_caption: String,
+    /// Timestamp when the Live Postcard was attached.
+    #[serde(default)]
+    pub postcard_taken_at: Option<DateTime<Utc>>,
+}
+
+/// Request payload for `POST /api/events/{id}/postcard`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostcardUpdateRequest {
+    /// Compressed JPEG/WebP data URL (`data:image/jpeg;base64,...`), or empty string to remove.
+    #[serde(default)]
+    pub image_data_url: String,
+    #[serde(default)]
+    pub caption: String,
+}
+
+/// Response payload for `POST /api/events/{id}/postcard`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostcardUpdateResponse {
+    pub ok: bool,
+    pub removed: bool,
 }
 
 fn default_source() -> String {
@@ -697,6 +724,9 @@ mod tests {
             check_in_eta: None,
             last_reminded_at: None,
             reminder_count: 0,
+            postcard_image: String::new(),
+            postcard_caption: String::new(),
+            postcard_taken_at: None,
         }
     }
 

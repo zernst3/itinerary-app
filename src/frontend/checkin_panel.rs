@@ -5,8 +5,67 @@ use crate::frontend::api;
 use crate::frontend::login::get_token;
 use crate::models::{
     CheckInAction, CheckInRequest, CheckInResponse, CheckInStatus, EventStatus, EventType,
-    ItineraryEvent,
+    ItineraryEvent, PostcardUpdateRequest, PostcardUpdateResponse,
 };
+
+fn pick_and_upload_postcard_js(event_id: &str, caption: &str, token: &str) -> String {
+    let id_esc = event_id.replace('\\', "\\\\").replace('\'', "\\'");
+    let cap_esc = caption
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace('\n', " ");
+    let tok_esc = token.replace('\\', "\\\\").replace('\'', "\\'");
+    format!(
+        r#"return await (async () => {{
+    try {{
+        const file = await new Promise((resolve) => {{
+            const inp = document.createElement('input');
+            inp.type = 'file';
+            inp.accept = 'image/*';
+            inp.onchange = () => resolve(inp.files && inp.files[0] ? inp.files[0] : null);
+            inp.oncancel = () => resolve(null);
+            inp.click();
+        }});
+        if (!file) return 'CANCEL';
+
+        const bitmap = await createImageBitmap(file);
+        const maxSide = 1080;
+        const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+        const w = Math.max(1, Math.round(bitmap.width * scale));
+        const h = Math.max(1, Math.round(bitmap.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(bitmap, 0, 0, w, h);
+        bitmap.close();
+
+        // Compress to JPEG (~80-150 KB; step down quality if still > 400 KB)
+        let dataUrl = canvas.toDataURL('image/jpeg', 0.76);
+        if (dataUrl.length > 400000) dataUrl = canvas.toDataURL('image/jpeg', 0.60);
+        if (dataUrl.length > 440000) dataUrl = canvas.toDataURL('image/jpeg', 0.45);
+
+        const headers = {{ 'Content-Type': 'application/json' }};
+        const tok = '{tok_esc}';
+        if (tok) headers['Authorization'] = 'Bearer ' + tok;
+
+        const resp = await fetch('/api/events/' + encodeURIComponent('{id_esc}') + '/postcard', {{
+            method: 'POST',
+            headers,
+            body: JSON.stringify({{ image_data_url: dataUrl, caption: '{cap_esc}' }})
+        }});
+        if (!resp.ok) {{
+            const txt = await resp.text().catch(() => '');
+            return 'ERR:Postcard upload failed (HTTP ' + resp.status + '): ' + txt;
+        }}
+        const kb = Math.round((dataUrl.length * 0.75) / 1024);
+        return 'OK:Live Postcard published (' + kb + ' KB, encrypted for family).';
+    }} catch (e) {{
+        return 'ERR:' + (e && e.message ? e.message : String(e));
+    }}
+}})();"#
+    )
+}
 
 fn parse_eta_input(raw: &str) -> Option<DateTime<Utc>> {
     let trimmed = raw.trim();
@@ -60,6 +119,8 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
     let mut eta_input = use_signal(String::new);
     let mut note_input = use_signal(String::new);
     let mut send_to_ai = use_signal(|| false);
+    let mut postcard_caption = use_signal(String::new);
+    let mut postcard_busy = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut local_err = use_signal(|| Option::<String>::None);
 
@@ -343,6 +404,118 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                             class: "btn btn-secondary btn-sm",
                             onclick: move |_| open_action.set(None),
                             "Close"
+                        }
+                    }
+                }
+            }
+
+            // Live Postcard attachment strip (1 optional candid photo per event, encrypted in snapshot)
+            div { style: "margin-top: 0.9rem; padding-top: 0.85rem; border-top: 1px solid rgba(175, 221, 229, 0.2);",
+                div { style: "display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.45rem;",
+                    span { class: "muted-line", style: "margin: 0;",
+                        strong { "📷 Live Postcard " }
+                        "(optional 1-photo moment for family — compressed & encrypted)"
+                    }
+                    div { style: "display: flex; gap: 0.4rem; flex-wrap: wrap;",
+                        {
+                            let id_attach = ev.id.clone();
+                            let has_pc = !ev.postcard_image.is_empty();
+                            rsx! {
+                                button {
+                                    class: "btn btn-secondary btn-sm",
+                                    disabled: *postcard_busy.read(),
+                                    onclick: move |_| {
+                                        let eid = id_attach.clone();
+                                        let cap = postcard_caption.read().trim().to_owned();
+                                        spawn(async move {
+                                            postcard_busy.set(true);
+                                            local_err.set(None);
+                                            let tok = get_token().unwrap_or_default();
+                                            let js = pick_and_upload_postcard_js(&eid, &cap, &tok);
+                                            match document::eval(&js).await {
+                                                Ok(val) => {
+                                                    let s = val.as_str().unwrap_or("");
+                                                    if let Some(msg) = s.strip_prefix("OK:") {
+                                                        on_updated.call(msg.to_owned());
+                                                    } else if let Some(err) = s.strip_prefix("ERR:") {
+                                                        local_err.set(Some(err.to_owned()));
+                                                    }
+                                                }
+                                                Err(e) => local_err.set(Some(format!("Postcard failed: {e}"))),
+                                            }
+                                            postcard_busy.set(false);
+                                        });
+                                    },
+                                    if *postcard_busy.read() {
+                                        "Uploading..."
+                                    } else if has_pc {
+                                        "Replace Postcard"
+                                    } else {
+                                        "📷 Attach Postcard"
+                                    }
+                                }
+                            }
+                        }
+                        if !ev.postcard_image.is_empty() {
+                            {
+                                let id_rm = ev.id.clone();
+                                rsx! {
+                                    button {
+                                        class: "btn btn-secondary btn-sm",
+                                        disabled: *postcard_busy.read(),
+                                        onclick: move |_| {
+                                            let eid = id_rm.clone();
+                                            spawn(async move {
+                                                postcard_busy.set(true);
+                                                local_err.set(None);
+                                                let tok = get_token();
+                                                let req = PostcardUpdateRequest {
+                                                    image_data_url: String::new(),
+                                                    caption: String::new(),
+                                                };
+                                                match api::post_json::<_, PostcardUpdateResponse>(
+                                                    &format!("/api/events/{eid}/postcard"),
+                                                    tok.as_deref(),
+                                                    &req,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(_) => {
+                                                        postcard_caption.set(String::new());
+                                                        on_updated.call("Live Postcard removed.".to_owned());
+                                                    }
+                                                    Err(e) => local_err.set(Some(format!("Remove failed: {e}"))),
+                                                }
+                                                postcard_busy.set(false);
+                                            });
+                                        },
+                                        "Remove"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                input {
+                    class: "input-field",
+                    style: "margin-bottom: 0.5rem;",
+                    placeholder: "Optional caption (e.g. Made it to Riga! View from the balcony)",
+                    value: "{postcard_caption}",
+                    oninput: move |e| postcard_caption.set(e.value()),
+                }
+                if !ev.postcard_image.is_empty() {
+                    div { style: "display: flex; align-items: center; gap: 0.65rem; margin-top: 0.25rem;",
+                        img {
+                            src: "{ev.postcard_image}",
+                            alt: "Attached Live Postcard",
+                            style: "width: 72px; height: 54px; object-fit: cover; border-radius: 8px; border: 1px solid rgba(175,221,229,0.35);",
+                        }
+                        div { class: "muted-line", style: "margin: 0;",
+                            if !ev.postcard_caption.is_empty() {
+                                "“{ev.postcard_caption}”"
+                            } else {
+                                "Postcard attached & live on family viewer."
+                            }
                         }
                     }
                 }

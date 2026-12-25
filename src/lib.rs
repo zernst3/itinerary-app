@@ -388,13 +388,22 @@ pub mod server {
         if let Err(status) = authorize_admin(&headers) {
             return status.into_response();
         }
+        let existing = db.get_events().await.unwrap_or_default();
+        let prev = existing.iter().find(|e| e.id == event.id).cloned();
         let is_new = if event.id.trim().is_empty() {
             event.id = uuid::Uuid::new_v4().to_string();
             true
         } else {
-            let existing = db.get_events().await.unwrap_or_default();
-            !existing.iter().any(|e| e.id == event.id)
+            prev.is_none()
         };
+        // Preserve any attached Live Postcard when editing other fields in /admin
+        if let Some(old) = prev {
+            if event.postcard_image.is_empty() && !old.postcard_image.is_empty() {
+                event.postcard_image = old.postcard_image;
+                event.postcard_caption = old.postcard_caption;
+                event.postcard_taken_at = old.postcard_taken_at;
+            }
+        }
         if event.source.trim().is_empty() {
             event.source = "manual".to_owned();
         }
@@ -1174,6 +1183,72 @@ pub mod server {
         }
     }
 
+    const MAX_POSTCARD_DATA_URL_BYTES: usize = 450_000;
+
+    async fn update_event_postcard_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Path(id): Path<String>,
+        Json(req): Json<crate::models::PostcardUpdateRequest>,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let all_events = match db.get_events().await {
+            Ok(ev) => ev,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Database error: {e}"),
+                )
+                    .into_response();
+            }
+        };
+        let Some(mut ev) = all_events.iter().find(|e| e.id == id).cloned() else {
+            return (StatusCode::NOT_FOUND, "Event not found").into_response();
+        };
+
+        let trimmed_img = req.image_data_url.trim();
+        let removed = trimmed_img.is_empty();
+        if removed {
+            ev.postcard_image.clear();
+            ev.postcard_caption.clear();
+            ev.postcard_taken_at = None;
+        } else {
+            let valid_prefix = trimmed_img.starts_with("data:image/jpeg;base64,")
+                || trimmed_img.starts_with("data:image/webp;base64,");
+            if !valid_prefix {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Postcard image must be a compressed JPEG or WebP data URL",
+                )
+                    .into_response();
+            }
+            if trimmed_img.len() > MAX_POSTCARD_DATA_URL_BYTES {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Postcard image exceeds 450 KB limit after compression",
+                )
+                    .into_response();
+            }
+            ev.postcard_image = trimmed_img.to_owned();
+            ev.postcard_caption = req.caption.trim().chars().take(180).collect();
+            ev.postcard_taken_at = Some(chrono::Utc::now());
+        }
+
+        match db.save_event(ev.clone()).await {
+            Ok(()) => {
+                republish_snapshot(&db).await;
+                Json(crate::models::PostcardUpdateResponse { ok: true, removed }).into_response()
+            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to save postcard: {e}"),
+            )
+                .into_response(),
+        }
+    }
+
     async fn checkin_handler(
         State(db): State<Arc<dyn ItineraryDb>>,
         headers: axum::http::HeaderMap,
@@ -1734,6 +1809,10 @@ pub mod server {
             .route("/api/events/{id}", delete(delete_event_handler))
             .route("/api/events/{id}/status", post(set_event_status_handler))
             .route(
+                "/api/events/{id}/postcard",
+                post(update_event_postcard_handler),
+            )
+            .route(
                 "/api/auth/login",
                 post(crate::backend::handlers::login_handler),
             )
@@ -2119,6 +2198,108 @@ pub mod server {
             let live_json: serde_json::Value = serde_json::from_slice(&live_body).unwrap();
             assert_eq!(live_json["available"], serde_json::json!(true));
             assert_eq!(live_json["event_id"], serde_json::json!("ev-train-1"));
+        }
+
+        #[tokio::test]
+        async fn postcard_endpoint_validates_saves_and_removes() {
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_postcard_test_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let ev = ItineraryEvent {
+                id: "ev-pc-1".to_owned(),
+                trip_id: "t-1".to_owned(),
+                title: "Stay in Riga".to_owned(),
+                start_time: Some(chrono::Utc::now()),
+                end_time: None,
+                timezone: "Europe/Riga".to_owned(),
+                end_timezone: String::new(),
+                location_name: "Old Town Hotel".to_owned(),
+                address: String::new(),
+                city: "Riga".to_owned(),
+                provider: String::new(),
+                who: String::new(),
+                booking_ref: String::new(),
+                tracking_number: String::new(),
+                tracking_url: String::new(),
+                details: String::new(),
+                event_type: crate::models::EventType::Accommodation,
+                source: "manual".to_owned(),
+                status: EventStatus::Scheduled,
+                status_note: String::new(),
+                check_in_status: CheckInStatus::Pending,
+                check_in_eta: None,
+                last_reminded_at: None,
+                reminder_count: 0,
+                postcard_image: String::new(),
+                postcard_caption: String::new(),
+                postcard_taken_at: None,
+            };
+            db.save_event(ev).await.unwrap();
+            let router = build_api_router(Arc::clone(&db));
+
+            // 1. Rejects non-JPEG/WebP data URLs
+            let bad = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/events/ev-pc-1/postcard")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"image_data_url":"data:text/html;base64,PHNjcmlwdD4=","caption":"bad"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+            // 2. Accepts valid compressed JPEG data URL and saves caption
+            let ok = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/events/ev-pc-1/postcard")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"image_data_url":"data:image/jpeg;base64,/9j/4AAQSkZJRg==","caption":"Made it to Riga!"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok.status(), StatusCode::OK);
+            let stored = db.get_events().await.unwrap();
+            assert_eq!(stored[0].postcard_caption, "Made it to Riga!");
+            assert!(stored[0]
+                .postcard_image
+                .starts_with("data:image/jpeg;base64,"));
+            assert!(stored[0].postcard_taken_at.is_some());
+
+            // 3. Empty image_data_url removes the postcard cleanly
+            let rm = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/events/ev-pc-1/postcard")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"image_data_url":"","caption":""}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let _ = std::fs::remove_file(tmp);
+            assert_eq!(rm.status(), StatusCode::OK);
+            let after = db.get_events().await.unwrap();
+            assert!(after[0].postcard_image.is_empty());
+            assert!(after[0].postcard_taken_at.is_none());
         }
     }
 }
