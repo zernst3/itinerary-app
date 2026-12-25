@@ -149,4 +149,28 @@ test('resolveBackgroundModeForEvent maps flight, transit, accommodation, experie
   const idle = H.resolveBackgroundModeForEvent(null);
   assert.equal(idle.mode, 'idle');
   assert.equal(idle.label, 'NYC');
+
+  const trainRoute = H.resolveBackgroundModeForEvent({
+    event_type: 'train',
+    title: 'Amtrak: New York Penn → Washington Union',
+    start_time: '2026-12-25T10:00:00Z',
+    end_time: '2026-12-25T14:00:00Z',
+  }, Date.parse('2026-12-25T12:00:00Z'));
+  assert.equal(trainRoute.mode, 'transit');
+  assert.equal(trainRoute.vehicle, 'train');
+  assert.equal(trainRoute.fromQuery, 'New York Penn');
+  assert.equal(trainRoute.toQuery, 'Washington Union');
+  assert.ok(Math.abs(trainRoute.progress - 0.5) < 0.01);
+
+  const driveRoute = H.resolveBackgroundModeForEvent({
+    event_type: 'drive',
+    title: 'Drive: Charleston Airport -> Summerville, SC',
+    start_time: '2026-12-25T10:00:00Z',
+    end_time: '2026-12-25T11:00:00Z',
+  }, Date.parse('2026-12-25T10:15:00Z'));
+  assert.equal(driveRoute.mode, 'transit');
+  assert.equal(driveRoute.vehicle, 'road');
+  assert.equal(driveRoute.fromQuery, 'Charleston Airport');
+  assert.equal(driveRoute.toQuery, 'Summerville, SC');
+  assert.ok(Math.abs(driveRoute.progress - 0.25) < 0.01);
 });
