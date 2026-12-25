@@ -1696,6 +1696,25 @@ pub mod server {
         .into_response()
     }
 
+    const DEFAULT_ANDROID_APK_URL: &str =
+        "https://github.com/zernst3/itinerary-app/releases/download/android-latest/itinerary-android.apk";
+
+    async fn admin_android_apk_handler(headers: axum::http::HeaderMap) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let download_url = std::env::var("ANDROID_APK_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_ANDROID_APK_URL.to_owned());
+        Json(serde_json::json!({
+            "available": true,
+            "download_url": download_url,
+        }))
+        .into_response()
+    }
+
     async fn live_location_handler(
         axum::Extension(store): axum::Extension<LiveLocationStore>,
     ) -> impl IntoResponse {
@@ -1831,6 +1850,7 @@ pub mod server {
             .route("/api/push/latest", get(push_latest_handler))
             .route("/api/push/history", get(push_history_handler))
             .route("/api/viewer-config", get(viewer_config_handler))
+            .route("/api/admin/android-apk", get(admin_android_apk_handler))
             .route(
                 "/api/admin/location-ping",
                 post(admin_location_ping_handler),
@@ -2198,6 +2218,28 @@ pub mod server {
             let live_json: serde_json::Value = serde_json::from_slice(&live_body).unwrap();
             assert_eq!(live_json["available"], serde_json::json!(true));
             assert_eq!(live_json["event_id"], serde_json::json!("ev-train-1"));
+
+            // 6. /api/admin/android-apk returns the Capacitor APK download URL
+            let apk_router = build_api_router(Arc::new(LocalJsonDb::new(
+                std::env::temp_dir()
+                    .join(format!("itinerary_apk_test_{}.json", uuid::Uuid::new_v4())),
+            )));
+            let apk_resp = apk_router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/admin/android-apk")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(apk_resp.status(), StatusCode::OK);
+            let apk_body = axum::body::to_bytes(apk_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let apk_json: serde_json::Value = serde_json::from_slice(&apk_body).unwrap();
+            assert_eq!(apk_json["available"], serde_json::json!(true));
+            assert!(apk_json["download_url"].as_str().unwrap().ends_with(".apk"));
         }
 
         #[tokio::test]

@@ -1,0 +1,21 @@
+{
+  "appId": "dev.zacharyernst.itinerary",
+  "appName": "Zach's Itinerary",
+  "webDir": "www",
+  "server": {
+    "url": "https://itinerary.zachary-ernst.dev",
+    "cleartext": false,
+    "allowNavigation": [
+      "itinerary.zachary-ernst.dev",
+      "*.googleapis.com",
+      "*.openstreetmap.org",
+      "*.open-meteo.com",
+      "*.project-osrm.org",
+      "*.bigdatacloud.net"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#003135"
+  }
+}
