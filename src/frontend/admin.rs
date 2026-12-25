@@ -7,6 +7,7 @@ use serde::Deserialize;
 use crate::frontend::api;
 use crate::frontend::backup_panel::BackupPanel;
 use crate::frontend::checkin_panel::CheckInPanel;
+use crate::frontend::location_panel::SilentLocationPanel;
 use crate::frontend::login::{clear_auth, get_token};
 use crate::frontend::push_settings::AdminPushSettings;
 use crate::frontend::timeline_rows::effective_window;
@@ -1060,6 +1061,7 @@ pub fn Admin() -> Element {
             }
 
             // Section 3: Device & data settings
+            SilentLocationPanel {}
             AdminPushSettings {}
             BackupPanel {}
         }
