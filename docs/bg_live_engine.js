@@ -493,6 +493,8 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
   let transitTo = { lat: 38.8971, lon: -77.0064, label: 'Destination' };
   let transitZoom = 10;
   let transitArrowProgress = 0.42;
+  let transitAnchor = null; // { pingProgress, pingMs, endMs } for ping-anchored forward drift
+  let transitLastTownProgress = -1;
   let transitTown = 'Resolving…';
   let transitTownTimer = null;
   let transitPhase = 'pan'; // 'pan' | 'rest' | 'whip'
@@ -662,9 +664,12 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
     transitTotalLen = Math.max(1e-6, acc);
     buildSmoothedTransitTrack();
 
-    // If live phone/carrier coordinates were provided, snap arrowProgress to nearest route point!
+    // If live phone/carrier coordinates were provided, anchor interpolation to that real ping
+    // so the arrow starts at the exact pinged location and continues smoothly drifting toward arrival!
+    transitAnchor = null;
+    transitLastTownProgress = transitArrowProgress;
     if (Number.isFinite(cfg.liveLat) && Number.isFinite(cfg.liveLon)) {
-      snapTransitArrowToCoords(cfg.liveLat, cfg.liveLon);
+      snapTransitArrowToCoords(cfg.liveLat, cfg.liveLon, cfg.liveUpdatedAtMs, cfg.endMs);
     }
 
     transitPhase = 'rest_origin';
@@ -680,7 +685,7 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
     emitStatus(`${provider} · Traced route (${transitRoutePts.length} pts) · ${transitFrom.label} → ${transitTo.label}`);
   }
 
-  function snapTransitArrowToCoords(lat, lon) {
+  function snapTransitArrowToCoords(lat, lon, updatedAtMs, endMs) {
     if (!transitRoutePts.length) return;
     let bestIdx = 0;
     let bestD = Infinity;
@@ -688,8 +693,25 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
       const d = Math.hypot(transitRoutePts[i].lat - lat, transitRoutePts[i].lon - lon);
       if (d < bestD) { bestD = d; bestIdx = i; }
     }
-    transitArrowProgress = Math.max(0.02, Math.min(0.98, transitRoutePts[bestIdx].cumDist / transitTotalLen));
+    const pingProgress = Math.max(0.02, Math.min(0.98, transitRoutePts[bestIdx].cumDist / transitTotalLen));
+    const pingMs = Number.isFinite(updatedAtMs) ? updatedAtMs : Date.now();
+    const effectiveEndMs = Number.isFinite(endMs) ? endMs : (transitAnchor ? transitAnchor.endMs : null);
+    transitAnchor = { pingProgress, pingMs, endMs: effectiveEndMs };
+    transitArrowProgress = computeAnchoredProgress(pingProgress, pingMs, Date.now(), effectiveEndMs);
+    transitLastTownProgress = transitArrowProgress;
     scheduleTransitTownLookup();
+  }
+
+  function computeAnchoredProgress(pingProgress, pingMs, nowMs, endMs) {
+    if (window.ItineraryViewerHelpers && typeof window.ItineraryViewerHelpers.computeAnchoredTransitProgress === 'function') {
+      return window.ItineraryViewerHelpers.computeAnchoredTransitProgress(pingProgress, pingMs, nowMs, endMs, transitArrowProgress);
+    }
+    const base = Math.max(0.02, Math.min(0.98, pingProgress));
+    if (Number.isFinite(pingMs) && Number.isFinite(endMs) && endMs > pingMs) {
+      const frac = Math.max(0, Math.min(1, (nowMs - pingMs) / (endMs - pingMs)));
+      return Math.max(0.02, Math.min(0.98, base + (1 - base) * frac));
+    }
+    return base;
   }
 
   function tickTransit(dt, now) {
@@ -701,6 +723,18 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
     }
     const ctx = transitCanvas.getContext('2d');
     const z = transitZoom;
+    if (transitAnchor && Number.isFinite(transitAnchor.endMs)) {
+      transitArrowProgress = computeAnchoredProgress(
+        transitAnchor.pingProgress,
+        transitAnchor.pingMs,
+        Date.now(),
+        transitAnchor.endMs
+      );
+      if (Math.abs(transitArrowProgress - transitLastTownProgress) >= 0.025) {
+        transitLastTownProgress = transitArrowProgress;
+        scheduleTransitTownLookup();
+      }
+    }
     const arrowGeo = samplePoly(transitRoutePts, transitTotalLen, transitArrowProgress);
     const arrowWorld = latLonToWorldPx(arrowGeo.lat, arrowGeo.lon, z);
 
@@ -924,9 +958,9 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
       transitArrowProgress = Math.max(0.02, Math.min(0.98, p));
       if (activeMode === 'transit') scheduleTransitTownLookup();
     },
-    setTransitLiveCoords(lat, lon) {
+    setTransitLiveCoords(lat, lon, updatedAtMs, endMs) {
       if (Number.isFinite(lat) && Number.isFinite(lon)) {
-        snapTransitArrowToCoords(lat, lon);
+        snapTransitArrowToCoords(lat, lon, updatedAtMs, endMs);
       }
     },
     resize: handleResize,

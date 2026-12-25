@@ -263,6 +263,7 @@
         fromQuery,
         toQuery,
         progress,
+        endMs: Number.isFinite(eMs) ? eMs : null,
         locationQuery: activeEvent.city || activeEvent.location_name || activeEvent.location || toQuery || '',
       };
     }
@@ -299,6 +300,21 @@
     return { mode: 'experience', locationQuery: locQuery, locationQueries, label };
   }
 
+  // Anchors route interpolation to the most recent GPS ping (p_ping at t_ping)
+  // and continues smoothly drifting forward toward the scheduled arrival (t_end).
+  function computeAnchoredTransitProgress(pingProgress, pingMs, nowMs, endMs, fallbackProgress) {
+    if (!Number.isFinite(pingProgress)) {
+      return Number.isFinite(fallbackProgress) ? Math.max(0.02, Math.min(0.98, fallbackProgress)) : 0.42;
+    }
+    const base = Math.max(0.02, Math.min(0.98, pingProgress));
+    if (Number.isFinite(pingMs) && Number.isFinite(endMs) && endMs > pingMs) {
+      const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+      const frac = Math.max(0, Math.min(1, (now - pingMs) / (endMs - pingMs)));
+      return Math.max(0.02, Math.min(0.98, base + (1 - base) * frac));
+    }
+    return base;
+  }
+
   return {
     localDateParts,
     buildDateScopedFlightLink,
@@ -309,6 +325,7 @@
     buildEmbeddedMapUrl,
     formatStatusNoteForViewer,
     lookupAirportCoords,
-    resolveBackgroundModeForEvent
+    resolveBackgroundModeForEvent,
+    computeAnchoredTransitProgress
   };
 });

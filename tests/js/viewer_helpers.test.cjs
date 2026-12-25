@@ -174,3 +174,18 @@ test('resolveBackgroundModeForEvent maps flight, transit, accommodation, experie
   assert.equal(driveRoute.toQuery, 'Summerville, SC');
   assert.ok(Math.abs(driveRoute.progress - 0.25) < 0.01);
 });
+
+test('computeAnchoredTransitProgress drifts smoothly forward from a GPS ping toward arrival', () => {
+  const tPing = Date.parse('2026-12-25T12:00:00Z');
+  const tEnd = Date.parse('2026-12-25T14:00:00Z');
+  // At ping time -> exact pinged progress (0.60)
+  assert.ok(Math.abs(H.computeAnchoredTransitProgress(0.60, tPing, tPing, tEnd, 0.42) - 0.60) < 0.001);
+  // Halfway between ping and arrival -> 0.60 + 0.40 * 0.5 = 0.80
+  const tMid = Date.parse('2026-12-25T13:00:00Z');
+  assert.ok(Math.abs(H.computeAnchoredTransitProgress(0.60, tPing, tMid, tEnd, 0.42) - 0.80) < 0.001);
+  // Past arrival -> clamped cleanly to 0.98
+  const tLate = Date.parse('2026-12-25T15:00:00Z');
+  assert.equal(H.computeAnchoredTransitProgress(0.60, tPing, tLate, tEnd, 0.42), 0.98);
+  // No ping -> falls back to schedule progress
+  assert.equal(H.computeAnchoredTransitProgress(NaN, NaN, tMid, tEnd, 0.42), 0.42);
+});

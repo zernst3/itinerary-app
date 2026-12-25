@@ -1737,16 +1737,20 @@
           const to = toGeo
             ? { lat: toGeo.lat, lon: toGeo.lon, label: spec.toQuery || spec.locationQuery || 'Destination' }
             : { lat: from.lat + 0.35, lon: from.lon + 0.35, label: 'Destination' };
+          const liveUpdatedAtMs = liveLoc && liveLoc.updated_at_utc ? Date.parse(liveLoc.updated_at_utc) : undefined;
           await bgCtrl.setMode('transit', {
             vehicle: spec.vehicle,
             from,
             to,
             progress: spec.progress,
+            endMs: spec.endMs,
             liveLat: liveLoc ? liveLoc.lat : undefined,
             liveLon: liveLoc ? liveLoc.lon : undefined,
+            liveUpdatedAtMs,
           });
         } else if (liveLoc) {
-          bgCtrl.setTransitLiveCoords(liveLoc.lat, liveLoc.lon);
+          const liveUpdatedAtMs = liveLoc.updated_at_utc ? Date.parse(liveLoc.updated_at_utc) : undefined;
+          bgCtrl.setTransitLiveCoords(liveLoc.lat, liveLoc.lon, liveUpdatedAtMs, spec.endMs);
         } else {
           bgCtrl.setTransitProgress(spec.progress);
         }
