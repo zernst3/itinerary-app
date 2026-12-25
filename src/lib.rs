@@ -1536,6 +1536,110 @@ pub mod server {
         }
     }
 
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    struct LocationPingRequest {
+        lat: f64,
+        lon: f64,
+        #[serde(default)]
+        event_id: Option<String>,
+    }
+
+    #[derive(Clone, Debug, serde::Serialize)]
+    struct StoredLiveLocation {
+        lat: f64,
+        lon: f64,
+        event_id: Option<String>,
+        updated_at_utc: String,
+        #[serde(skip)]
+        recorded_at: chrono::DateTime<chrono::Utc>,
+    }
+
+    #[derive(Clone, Default)]
+    struct LiveLocationStore {
+        latest: Arc<tokio::sync::RwLock<Option<StoredLiveLocation>>>,
+    }
+
+    const LIVE_LOCATION_TTL_SECS: i64 = 20 * 60;
+
+    async fn viewer_config_handler() -> impl IntoResponse {
+        let google_maps_api_key = std::env::var("GOOGLE_MAPS_API_KEY")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let home_lat = std::env::var("HOME_CITY_LAT")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(40.7128);
+        let home_lon = std::env::var("HOME_CITY_LON")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(-74.006);
+        let home_label = std::env::var("HOME_CITY_LABEL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "NYC".to_owned());
+        Json(serde_json::json!({
+            "google_maps_api_key": google_maps_api_key,
+            "home_city": {
+                "lat": home_lat,
+                "lon": home_lon,
+                "label": home_label,
+            }
+        }))
+    }
+
+    async fn admin_location_ping_handler(
+        headers: axum::http::HeaderMap,
+        axum::Extension(store): axum::Extension<LiveLocationStore>,
+        Json(req): Json<LocationPingRequest>,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        if !req.lat.is_finite()
+            || !req.lon.is_finite()
+            || !(-90.0..=90.0).contains(&req.lat)
+            || !(-180.0..=180.0).contains(&req.lon)
+        {
+            return (StatusCode::BAD_REQUEST, "Invalid lat/lon coordinates").into_response();
+        }
+        let now = chrono::Utc::now();
+        let entry = StoredLiveLocation {
+            lat: req.lat,
+            lon: req.lon,
+            event_id: req.event_id,
+            updated_at_utc: now.to_rfc3339(),
+            recorded_at: now,
+        };
+        let mut guard = store.latest.write().await;
+        *guard = Some(entry.clone());
+        // Silent update: intentionally never sends push notifications to end users.
+        Json(serde_json::json!({
+            "ok": true,
+            "updated_at_utc": entry.updated_at_utc,
+        }))
+        .into_response()
+    }
+
+    async fn live_location_handler(
+        axum::Extension(store): axum::Extension<LiveLocationStore>,
+    ) -> impl IntoResponse {
+        let guard = store.latest.read().await;
+        if let Some(loc) = guard.as_ref() {
+            let age_secs = (chrono::Utc::now() - loc.recorded_at).num_seconds();
+            if age_secs <= LIVE_LOCATION_TTL_SECS {
+                return Json(serde_json::json!({
+                    "available": true,
+                    "lat": loc.lat,
+                    "lon": loc.lon,
+                    "event_id": loc.event_id,
+                    "updated_at_utc": loc.updated_at_utc,
+                }));
+            }
+        }
+        Json(serde_json::json!({ "available": false }))
+    }
+
     async fn family_doc_asset_handler(
         path: &'static str,
         content_type: &'static str,
@@ -1597,6 +1701,12 @@ pub mod server {
                 get(|| family_doc_asset_handler("docs/bg_scene.js", "application/javascript")),
             )
             .route(
+                "/bg_live_engine.js",
+                get(|| {
+                    family_doc_asset_handler("docs/bg_live_engine.js", "application/javascript")
+                }),
+            )
+            .route(
                 "/robots.txt",
                 get(|| family_doc_asset_handler("docs/robots.txt", "text/plain; charset=utf-8")),
             )
@@ -1641,6 +1751,12 @@ pub mod server {
             .route("/api/push/status", post(push_status_handler))
             .route("/api/push/latest", get(push_latest_handler))
             .route("/api/push/history", get(push_history_handler))
+            .route("/api/viewer-config", get(viewer_config_handler))
+            .route(
+                "/api/admin/location-ping",
+                post(admin_location_ping_handler),
+            )
+            .route("/api/live-location", get(live_location_handler))
             .route("/api/flight-status/{id}", get(flight_status_handler))
             .route("/api/calendar/{token}", get(calendar_feed_handler))
             .route("/api/admin/broadcast", post(admin_broadcast_handler))
@@ -1660,6 +1776,7 @@ pub mod server {
             )
             .layer(axum::Extension(backup))
             .layer(axum::Extension(FlightStatusCache::new()))
+            .layer(axum::Extension(LiveLocationStore::default()))
             .with_state(db)
     }
 
@@ -1886,6 +2003,122 @@ pub mod server {
                 .unwrap();
             let _ = std::fs::remove_file(tmp);
             assert_eq!(bad_resp.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn serves_viewer_config_live_engine_and_default_live_location() {
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_viewer_cfg_test_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let router = build_api_router(db);
+
+            // 1. /api/viewer-config returns JSON with google_maps_api_key and home_city
+            let cfg_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/viewer-config")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cfg_resp.status(), StatusCode::OK);
+            let cfg_body = axum::body::to_bytes(cfg_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let cfg_json: serde_json::Value = serde_json::from_slice(&cfg_body).unwrap();
+            assert!(cfg_json.get("google_maps_api_key").is_some());
+            assert!(cfg_json["home_city"]["lat"].as_f64().is_some());
+
+            // 2. /bg_live_engine.js is served publicly as JavaScript
+            let engine_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/bg_live_engine.js")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(engine_resp.status(), StatusCode::OK);
+            assert_eq!(
+                engine_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "application/javascript"
+            );
+
+            // 3. /api/live-location defaults to available: false when no ping has been recorded
+            let loc_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/live-location")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(loc_resp.status(), StatusCode::OK);
+            let loc_body = axum::body::to_bytes(loc_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let loc_json: serde_json::Value = serde_json::from_slice(&loc_body).unwrap();
+            assert_eq!(loc_json["available"], serde_json::json!(false));
+
+            // 4. /api/admin/location-ping rejects out-of-range coordinates with 400
+            let bad_ping = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/location-ping")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(r#"{"lat":999.0,"lon":-74.006}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_ping.status(), StatusCode::BAD_REQUEST);
+
+            // 5. Valid ping stores silent live coordinates and exposes them via /api/live-location
+            let ok_ping = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/location-ping")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"lat":40.7128,"lon":-74.006,"event_id":"ev-train-1"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok_ping.status(), StatusCode::OK);
+
+            let live_after = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/live-location")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let _ = std::fs::remove_file(tmp);
+            assert_eq!(live_after.status(), StatusCode::OK);
+            let live_body = axum::body::to_bytes(live_after.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let live_json: serde_json::Value = serde_json::from_slice(&live_body).unwrap();
+            assert_eq!(live_json["available"], serde_json::json!(true));
+            assert_eq!(live_json["event_id"], serde_json::json!("ev-train-1"));
         }
     }
 }

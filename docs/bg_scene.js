@@ -428,11 +428,26 @@
       if (this.worldCountriesCache) return this.worldCountriesCache;
       if (typeof topojson === 'undefined') return null;
       try {
-        const resp = await fetch('https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json');
+        // High-detail 50m world-atlas coastlines & country borders (5x sharper than 110m!)
+        const resp = await fetch('https://cdn.jsdelivr.net/npm/world-atlas@2/countries-50m.json');
         if (!resp.ok) return null;
         const topo = await resp.json();
         const geo = topojson.feature(topo, topo.objects.countries);
         this.worldCountriesCache = geo;
+        return geo;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async loadAdmin1Borders() {
+      if (this.admin1Cache) return this.admin1Cache;
+      try {
+        // Worldwide 50m Natural Earth state / province / region internal borders (US states, Canada, etc.)
+        const resp = await fetch('https://cdn.jsdelivr.net/gh/nvkelso/natural-earth-vector@v5.1.2/geojson/ne_50m_admin_1_states_provinces_lines.geojson');
+        if (!resp.ok) return null;
+        const geo = await resp.json();
+        this.admin1Cache = geo;
         return geo;
       } catch (_) {
         return null;
@@ -468,54 +483,122 @@
       );
       globeGroup.add(haloMesh);
 
-      this.onStatus('Loading world country borders over NASA Blue/Black Marble…');
-      const geo = await this.loadWorldCountries();
+      this.onStatus('Loading world country & state/province borders over NASA Blue/Black Marble…');
+      const [geo, admin1] = await Promise.all([this.loadWorldCountries(), this.loadAdmin1Borders()]);
+      if (admin1 && Array.isArray(admin1.features)) {
+        // Thinner, subtler internal state/province borders (US states, Canadian provinces, etc.)
+        const statePts = [];
+        const addLine = (coords) => {
+          for (let i = 0; i < coords.length - 1; i++) {
+            const a = latLonToVec3(coords[i][1], coords[i][0], R + 0.018);
+            const b = latLonToVec3(coords[i + 1][1], coords[i + 1][0], R + 0.018);
+            statePts.push(a.x, a.y, a.z, b.x, b.y, b.z);
+          }
+        };
+        for (const feat of admin1.features) {
+          const g = feat.geometry;
+          if (!g) continue;
+          if (g.type === 'LineString') addLine(g.coordinates);
+          else if (g.type === 'MultiLineString') g.coordinates.forEach(addLine);
+        }
+        if (statePts.length) {
+          const sg = new THREE.BufferGeometry();
+          sg.setAttribute('position', new THREE.Float32BufferAttribute(statePts, 3));
+          globeGroup.add(new THREE.LineSegments(sg, new THREE.LineBasicMaterial({ color: 0x9ce9f5, transparent: true, opacity: 0.52 })));
+        }
+      }
       if (geo && Array.isArray(geo.features)) {
         const visitedSet = new Set((this.flightConfig.visitedIso || []).map(id => String(id).padStart(3, '0')));
 
         const normalPts = [];
         const visitedPts = [];
-        const addRing = (coords, target) => {
+        const visitedBoldPts = [];
+        const addRing = (coords, target, rad) => {
           for (let i = 0; i < coords.length - 1; i++) {
-            const a = latLonToVec3(coords[i][1], coords[i][0], R + 0.025);
-            const b = latLonToVec3(coords[i + 1][1], coords[i + 1][0], R + 0.025);
+            const a = latLonToVec3(coords[i][1], coords[i][0], rad);
+            const b = latLonToVec3(coords[i + 1][1], coords[i + 1][0], rad);
             target.push(a.x, a.y, a.z, b.x, b.y, b.z);
           }
         };
         for (const feat of geo.features) {
           const isVisited = visitedSet.has(String(feat.id).padStart(3, '0'));
-          const target = isVisited ? visitedPts : normalPts;
           const g = feat.geometry;
           if (!g) continue;
-          if (g.type === 'Polygon') g.coordinates.forEach(ring => addRing(ring, target));
-          else if (g.type === 'MultiPolygon') g.coordinates.forEach(poly => poly.forEach(ring => addRing(ring, target)));
+          const rings = g.type === 'Polygon' ? g.coordinates : g.type === 'MultiPolygon' ? g.coordinates.flat() : [];
+          for (const ring of rings) {
+            if (isVisited) {
+              addRing(ring, visitedPts, R + 0.026);
+              addRing(ring, visitedBoldPts, R + 0.031);
+            } else {
+              addRing(ring, normalPts, R + 0.025);
+            }
+          }
         }
         if (normalPts.length) {
           const g1 = new THREE.BufferGeometry();
           g1.setAttribute('position', new THREE.Float32BufferAttribute(normalPts, 3));
-          globeGroup.add(new THREE.LineSegments(g1, new THREE.LineBasicMaterial({ color: 0x9bd3e0, transparent: true, opacity: 0.35 })));
+          globeGroup.add(new THREE.LineSegments(g1, new THREE.LineBasicMaterial({ color: 0x9bd3e0, transparent: true, opacity: 0.52 })));
         }
         if (visitedPts.length) {
+          // Stacked double-pass border gives country outlines visibly bolder weight than 1px WebGL state lines
           const g2 = new THREE.BufferGeometry();
           g2.setAttribute('position', new THREE.Float32BufferAttribute(visitedPts, 3));
           globeGroup.add(new THREE.LineSegments(g2, new THREE.LineBasicMaterial({ color: 0xf2a93b, transparent: true, opacity: 0.95 })));
+          const g2b = new THREE.BufferGeometry();
+          g2b.setAttribute('position', new THREE.Float32BufferAttribute(visitedBoldPts, 3));
+          globeGroup.add(new THREE.LineSegments(g2b, new THREE.LineBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.65 })));
         }
       }
 
-      // Great-circle flight arc
+      // Great-circle flight arc + distance-adaptive camera altitude & orbit pacing
       const { from, to, progress } = this.flightConfig;
       const vStart = latLonToVec3(from.lat, from.lon, R + 0.05);
       const vEnd = latLonToVec3(to.lat, to.lon, R + 0.05);
-      const mid = vStart.clone().add(vEnd).multiplyScalar(0.5);
-      const dist = vStart.distanceTo(vEnd);
-      mid.normalize().multiplyScalar(R + Math.max(0.75, dist * 0.28));
+      const fromUnit = vStart.clone().normalize();
+      const toUnit = vEnd.clone().normalize();
 
-      const curve = new THREE.QuadraticBezierCurve3(vStart, mid, vEnd);
-      const arcPts = curve.getPoints(72);
+      // Distance-adaptive camera altitude: compute surface distance directly from flight chord length
+      // so short flights (LGA->CHS) zoom right down close to the East Coast while long-haul flights pull back!
+      const dist = vStart.distanceTo(vEnd);
+      const surfaceDist = Math.max(1.35, Math.min(9.8, dist * 1.45));
+      const zoomFrac = (surfaceDist - 1.35) / (9.8 - 1.35); // 0 = closest regional, 1 = ultra-long-haul
+      const camZ = R + surfaceDist;
+      const camY = zoomFrac * 0.9;
+      this.camera.near = 0.1;
+      this.camera.position.set(0, camY, camZ);
+      this.camera.lookAt(0, 0, 0);
+      this.camera.updateProjectionMatrix();
+
+      // True spherical great-circle flight arc (SLERP + smooth sine altitude arch)
+      // Guarantees the flight path NEVER dips underground inside the globe, even on 80-170° ultra-long-haul routes!
+      const arcAngle = Math.acos(Math.max(-1, Math.min(1, fromUnit.dot(toUnit))));
+      const arcLift = Math.max(0.14, dist * 0.14);
+      const sampleFlightArc = (f) => {
+        const clamped = Math.max(0, Math.min(1, f));
+        let dir;
+        if (arcAngle < 1e-4) {
+          dir = fromUnit.clone();
+        } else {
+          const sinA = Math.sin(arcAngle);
+          const w1 = Math.sin((1 - clamped) * arcAngle) / sinA;
+          const w2 = Math.sin(clamped * arcAngle) / sinA;
+          dir = fromUnit.clone().multiplyScalar(w1).add(toUnit.clone().multiplyScalar(w2)).normalize();
+        }
+        const alt = R + 0.055 + Math.sin(Math.PI * clamped) * arcLift;
+        return dir.multiplyScalar(alt);
+      };
+
+      const mid = sampleFlightArc(0.5);
+      const arcPts = [];
+      for (let i = 0; i <= 96; i++) arcPts.push(sampleFlightArc(i / 96));
       const arcGeo = new THREE.BufferGeometry().setFromPoints(arcPts);
       globeGroup.add(new THREE.Line(arcGeo, new THREE.LineBasicMaterial({ color: 0xf2a93b, transparent: true, opacity: 0.95 })));
 
-      const pinGeo = new THREE.SphereGeometry(0.11, 14, 14);
+      // Scale origin/destination pins and airplane directly with camera altitude
+      // so close-up regional flights (LGA->CHS) show crisp small pinpoints instead of giant spheres!
+      const pinRadius = 0.014 + zoomFrac * 0.085;
+      const planeScale = 0.24 + zoomFrac * 0.72;
+      const pinGeo = new THREE.SphereGeometry(pinRadius, 14, 14);
       const pinMat = new THREE.MeshBasicMaterial({ color: 0x5eead4 });
       const p1 = new THREE.Mesh(pinGeo, pinMat);
       p1.position.copy(vStart);
@@ -523,16 +606,72 @@
       p2.position.copy(vEnd);
       globeGroup.add(p1, p2);
 
+      // Crisp city/country labels hovering just above the origin & destination circles
+      const makePinLabel = (text, anchorVec, accentHex) => {
+        if (!text) return null;
+        const c = document.createElement('canvas');
+        const ctx = c.getContext('2d');
+        const font = '600 32px "Space Grotesk", -apple-system, sans-serif';
+        ctx.font = font;
+        const tw = Math.ceil(ctx.measureText(text).width);
+        c.width = Math.max(128, tw + 40);
+        c.height = 58;
+        ctx.font = font;
+        ctx.fillStyle = 'rgba(4, 24, 30, 0.82)';
+        const r = 16;
+        ctx.beginPath();
+        ctx.roundRect(2, 4, c.width - 4, c.height - 8, r);
+        ctx.fill();
+        ctx.strokeStyle = accentHex;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        ctx.fillStyle = '#f4fbfc';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, c.width / 2, c.height / 2 + 1);
+
+        const tex = new THREE.CanvasTexture(c);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: true, depthWrite: false });
+        const sprite = new THREE.Sprite(mat);
+        const labelH = 0.072 + zoomFrac * 0.30;
+        const labelW = labelH * (c.width / c.height);
+        sprite.scale.set(labelW, labelH, 1);
+        const lift = pinRadius * 2.1 + labelH * 0.55;
+        sprite.position.copy(anchorVec).normalize().multiplyScalar(R + 0.05 + lift);
+        return sprite;
+      };
+      const lbl1 = makePinLabel(from.label, vStart, '#5eead4');
+      const lbl2 = makePinLabel(to.label, vEnd, '#f2a890');
+      if (lbl1) globeGroup.add(lbl1);
+      if (lbl2) globeGroup.add(lbl2);
+
       // 3D airplane silhouette moving along the arc
       const planeMesh = createAirplaneMesh();
+      planeMesh.scale.setScalar(planeScale);
       globeGroup.add(planeMesh);
 
       this.addStars(500, 42, 0);
 
       const midUnit = mid.clone().normalize();
-      const baseRotY = -Math.atan2(midUnit.x, midUnit.z);
-      const baseRotX = Math.asin(Math.max(-1, Math.min(1, midUnit.y))) * 0.55;
-      globeGroup.rotation.set(baseRotX, baseRotY, 0);
+
+      // Orient the globe so the flight midpoint faces the camera (+Z) with North upright
+      const refUp = Math.abs(midUnit.y) > 0.98 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+      const localX = new THREE.Vector3().crossVectors(refUp, midUnit).normalize();
+      const localY = new THREE.Vector3().crossVectors(midUnit, localX).normalize();
+      const basisMat = new THREE.Matrix4().makeBasis(localX, localY, midUnit);
+      const baseQuat = new THREE.Quaternion().setFromRotationMatrix(basisMat).invert();
+
+      // Spin the globe along the flight's own great-circle orbital plane:
+      // East-West flights spin horizontally, North-South flights spin vertically, diagonals follow the flight path!
+      const localSpinAxis = new THREE.Vector3().crossVectors(fromUnit, toUnit);
+      if (localSpinAxis.lengthSq() < 1e-6) localSpinAxis.set(0, 1, 0);
+      else localSpinAxis.normalize();
+      const worldSpinAxis = localSpinAxis.clone().applyQuaternion(baseQuat).normalize();
+
+      const spinQuat = new THREE.Quaternion();
+      let spinAngle = 0;
+      globeGroup.quaternion.copy(baseQuat);
 
       this.onStatus(`Flight: ${from.label} → ${to.label} · Textured Earth, clouds & real solar lighting`);
 
@@ -540,15 +679,20 @@
       const arrowDir = new THREE.Vector3();
       const camDir = new THREE.Vector3();
       const arrowNdc = new THREE.Vector3();
-      const slowSpeed = 0.09;
-      const fastSpeed = 1.75;
+      // Scale on-screen drift slower & off-screen whip faster for shorter/closer flights
+      // and use a quartic (edgeDist^4) curve so the plane stays genuinely slow across the whole screen
+      // before accelerating steeply at the edges and off-screen!
+      const slowSpeed = 0.011 + zoomFrac * 0.078;
+      const fastSpeed = 3.1 - zoomFrac * 1.35;
 
       let t = typeof progress === 'number' ? progress : 0.4;
+      const checkPts = [vStart, null, vEnd];
       this.animFn = (dt) => {
         const useT = this.flightConfig.lockProgress ? this.flightConfig.progress : t;
-        const pos = curve.getPoint(Math.max(0.01, Math.min(0.99, useT)));
-        const ahead = curve.getPoint(Math.min(1, useT + 0.02));
+        const pos = sampleFlightArc(Math.max(0.01, Math.min(0.99, useT)));
+        const ahead = sampleFlightArc(Math.min(1, useT + 0.02));
         planeMesh.position.copy(pos);
+        checkPts[1] = pos;
 
         globeGroup.updateMatrixWorld(true);
         planeMesh.lookAt(globeGroup.localToWorld(ahead.clone()));
@@ -557,16 +701,25 @@
           if (sphereMat.uniforms && sphereMat.uniforms.uCloudShift) {
             sphereMat.uniforms.uCloudShift.value = (sphereMat.uniforms.uCloudShift.value + dt * 0.004) % 1;
           }
-          arrowWorld.copy(pos).applyMatrix4(globeGroup.matrixWorld);
-          arrowDir.copy(arrowWorld).normalize();
           camDir.copy(this.camera.position).normalize();
-          const onFrontSide = arrowDir.dot(camDir) > 0.15;
+          // Slow down whenever the origin city, airplane, OR destination city is on the front-facing screen
+          // so both city/country labels stay clearly readable before speeding up around the back!
+          let minEdgeDist = 1;
+          for (let i = 0; i < checkPts.length; i++) {
+            arrowWorld.copy(checkPts[i]).applyMatrix4(globeGroup.matrixWorld);
+            arrowDir.copy(arrowWorld).normalize();
+            if (arrowDir.dot(camDir) > 0.15) {
+              arrowNdc.copy(arrowWorld).project(this.camera);
+              const d = Math.min(1, Math.hypot(arrowNdc.x, arrowNdc.y));
+              if (d < minEdgeDist) minEdgeDist = d;
+            }
+          }
+          const ramp = minEdgeDist * minEdgeDist * minEdgeDist * minEdgeDist;
+          const rotSpeed = slowSpeed + (fastSpeed - slowSpeed) * ramp;
 
-          arrowNdc.copy(arrowWorld).project(this.camera);
-          const edgeDist = onFrontSide ? Math.min(1, Math.abs(arrowNdc.x)) : 1;
-          const rotSpeed = slowSpeed + (fastSpeed - slowSpeed) * (edgeDist * edgeDist);
-
-          globeGroup.rotation.y += dt * rotSpeed;
+          spinAngle = (spinAngle + dt * rotSpeed) % (Math.PI * 2);
+          spinQuat.setFromAxisAngle(worldSpinAxis, spinAngle);
+          globeGroup.quaternion.copy(spinQuat).multiply(baseQuat);
           t = (t + dt * 0.035) % 1;
         }
       };

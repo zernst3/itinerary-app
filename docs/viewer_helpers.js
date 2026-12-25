@@ -245,11 +245,26 @@
       return { mode: 'flight', from, to, progress, lockProgress: true };
     }
 
-    if (kind === 'train' || kind === 'rail' || kind === 'transit') {
-      return { mode: 'transit', vehicle: 'train', locationQuery: activeEvent.city || activeEvent.location_name || activeEvent.location || '' };
-    }
-    if (kind === 'bus' || kind === 'car' || kind === 'drive' || kind === 'ferry') {
-      return { mode: 'transit', vehicle: 'road', locationQuery: activeEvent.city || activeEvent.location_name || activeEvent.location || '' };
+    if (kind === 'train' || kind === 'rail' || kind === 'transit' || kind === 'bus' || kind === 'car' || kind === 'drive' || kind === 'ferry') {
+      const vehicle = (kind === 'train' || kind === 'rail' || kind === 'transit') ? 'train' : 'road';
+      const routeMatch = title.match(/([^→>-]+?)\s*(?:->|→|\bto\b)\s*([^(\n]+?)(?:\s*\(|$)/i);
+      const rawFrom = routeMatch ? routeMatch[1].replace(/^[^:·]+[:·]\s*/, '') : '';
+      const fromQuery = String(activeEvent.origin || rawFrom || '').trim();
+      const toQuery = String(activeEvent.destination || (routeMatch ? routeMatch[2] : '') || activeEvent.city || activeEvent.location_name || activeEvent.location || '').trim();
+      const sMs = activeEvent.start_time ? Date.parse(activeEvent.start_time) : NaN;
+      const eMs = activeEvent.end_time ? Date.parse(activeEvent.end_time) : NaN;
+      let progress = 0.42;
+      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs > sMs) {
+        progress = Math.max(0.02, Math.min(0.98, ((nowMs || Date.now()) - sMs) / (eMs - sMs)));
+      }
+      return {
+        mode: 'transit',
+        vehicle,
+        fromQuery,
+        toQuery,
+        progress,
+        locationQuery: activeEvent.city || activeEvent.location_name || activeEvent.location || toQuery || '',
+      };
     }
 
     const addr = String(activeEvent.address || '').trim();
