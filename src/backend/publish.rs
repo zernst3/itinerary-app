@@ -155,6 +155,7 @@ pub fn sanitize_event_for_publish(event: &ItineraryEvent) -> ItineraryEvent {
     clean.who = strip_sensitive_travel_pii(&clean.who);
     clean.provider = strip_sensitive_travel_pii(&clean.provider);
     clean.status_note = strip_sensitive_travel_pii(&clean.status_note);
+    clean.postcard_caption = strip_sensitive_travel_pii(&clean.postcard_caption);
     clean.tracking_url = sanitize_tracking_url(&clean.tracking_url);
     clean
 }
@@ -297,6 +298,9 @@ mod tests {
             check_in_eta: None,
             last_reminded_at: None,
             reminder_count: 0,
+            postcard_image: String::new(),
+            postcard_caption: String::new(),
+            postcard_taken_at: None,
         };
         let mut canceled_ev = ev.clone();
         canceled_ev.id = "2".to_owned();

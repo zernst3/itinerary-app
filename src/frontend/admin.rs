@@ -427,6 +427,9 @@ pub fn Admin() -> Element {
             check_in_eta: None,
             last_reminded_at: None,
             reminder_count: 0,
+            postcard_image: String::new(),
+            postcard_caption: String::new(),
+            postcard_taken_at: None,
         };
 
         let tok = get_token();
@@ -1267,6 +1270,9 @@ mod tests {
             check_in_eta: None,
             last_reminded_at: None,
             reminder_count: 0,
+            postcard_image: String::new(),
+            postcard_caption: String::new(),
+            postcard_taken_at: None,
         };
         let flight = ItineraryEvent {
             id: "flt-home".to_owned(),
