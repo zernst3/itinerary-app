@@ -189,3 +189,69 @@ test('computeAnchoredTransitProgress drifts smoothly forward from a GPS ping tow
   // No ping -> falls back to schedule progress
   assert.equal(H.computeAnchoredTransitProgress(NaN, NaN, tMid, tEnd, 0.42), 0.42);
 });
+
+test('paginateNotifications filters unread/all and paginates in chunks of 10', () => {
+  const items = Array.from({ length: 24 }, (_, i) => ({ id: `n-${i + 1}`, title: `Update ${i + 1}` }));
+  const read = new Set(['n-1', 'n-2', 'n-3', 'n-4']);
+
+  const page1 = H.paginateNotifications(items, read, 'all', 10);
+  assert.equal(page1.visible.length, 10);
+  assert.equal(page1.total, 24);
+  assert.equal(page1.unreadCount, 20);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.remaining, 14);
+
+  const page2 = H.paginateNotifications(items, read, 'all', 20);
+  assert.equal(page2.visible.length, 20);
+  assert.equal(page2.remaining, 4);
+
+  const unreadOnly = H.paginateNotifications(items, read, 'unread', 10);
+  assert.equal(unreadOnly.visible.length, 10);
+  assert.equal(unreadOnly.visible[0].id, 'n-5');
+  assert.equal(unreadOnly.total, 20);
+  assert.equal(unreadOnly.hasMore, true);
+
+  // Exact page boundary -> hasMore is false, remaining is 0
+  const exact = H.paginateNotifications(items.slice(0, 20), read, 'all', 20);
+  assert.equal(exact.visible.length, 20);
+  assert.equal(exact.hasMore, false);
+  assert.equal(exact.remaining, 0);
+
+  // All read -> unread filter returns empty cleanly
+  const allRead = new Set(items.map(x => x.id));
+  const emptyUnread = H.paginateNotifications(items, allRead, 'unread', 10);
+  assert.equal(emptyUnread.visible.length, 0);
+  assert.equal(emptyUnread.unreadCount, 0);
+  assert.equal(emptyUnread.hasMore, false);
+});
+
+test('computeAnchoredTransitProgress handles pre-ping, missing endMs, and clamping edge cases', () => {
+  const tPing = Date.parse('2026-12-25T12:00:00Z');
+  const tEnd = Date.parse('2026-12-25T14:00:00Z');
+  // Clock slightly before ping timestamp -> does not move backwards
+  assert.ok(Math.abs(H.computeAnchoredTransitProgress(0.55, tPing, tPing - 60000, tEnd, 0.30) - 0.55) < 0.001);
+  // Missing endMs -> holds pinged progress cleanly
+  assert.ok(Math.abs(H.computeAnchoredTransitProgress(0.55, tPing, tPing + 600000, null, 0.30) - 0.55) < 0.001);
+  // Very low ping progress clamps to >= 0.02
+  assert.equal(H.computeAnchoredTransitProgress(0.0, tPing, tPing, tEnd, 0.30), 0.02);
+});
+
+test('resolveBackgroundModeForEvent handles bus/train/drive variants and custom homeConfig', () => {
+  const bus = H.resolveBackgroundModeForEvent({
+    event_type: 'bus',
+    title: 'FlixBus · Amsterdam to Brussels',
+    start_time: '2026-12-25T08:00:00Z',
+    end_time: '2026-12-25T12:00:00Z',
+  }, Date.parse('2026-12-25T11:00:00Z'));
+  assert.equal(bus.mode, 'transit');
+  assert.equal(bus.vehicle, 'road');
+  assert.equal(bus.fromQuery, 'Amsterdam');
+  assert.equal(bus.toQuery, 'Brussels');
+  assert.ok(Math.abs(bus.progress - 0.75) < 0.01);
+  assert.equal(bus.endMs, Date.parse('2026-12-25T12:00:00Z'));
+
+  const customHome = H.resolveBackgroundModeForEvent(null, Date.now(), { lat: 56.9496, lon: 24.1052, label: 'Riga' });
+  assert.equal(customHome.mode, 'idle');
+  assert.equal(customHome.label, 'Riga');
+  assert.equal(customHome.lat, 56.9496);
+});

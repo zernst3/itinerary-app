@@ -634,6 +634,41 @@ pub struct AdminBroadcastRequest {
     pub message: String,
 }
 
+/// Family reaction / optional short reply to a traveler check-in update.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckInReplyRecord {
+    pub id: String,
+    pub event_id: String,
+    #[serde(default)]
+    pub event_title: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub reaction: String,
+    #[serde(default)]
+    pub message: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Request payload for `POST /api/checkin/{id}/reply`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckInReplyRequest {
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub reaction: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Response payload for `POST /api/checkin/{id}/reply`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckInReplyResponse {
+    pub ok: bool,
+    pub reply: CheckInReplyRecord,
+    pub admin_notified: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdminBroadcastResponse {
     pub notified: usize,

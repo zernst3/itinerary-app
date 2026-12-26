@@ -4,6 +4,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use dioxus::prelude::*;
 use serde::Deserialize;
 
+use crate::frontend::admin_notifications::AdminNotificationCenter;
 use crate::frontend::api;
 use crate::frontend::backup_panel::BackupPanel;
 use crate::frontend::checkin_panel::CheckInPanel;
@@ -530,13 +531,16 @@ pub fn Admin() -> Element {
         div { class: "container container-wide",
             div { class: "nav-header",
                 a { href: "/", class: "nav-link", "← View Timeline" }
-                button {
-                    class: "btn btn-secondary btn-sm",
-                    onclick: move |_| {
-                        clear_auth();
-                        let _ = dioxus::document::eval("window.location.assign('/');");
-                    },
-                    "Exit Admin"
+                div { style: "display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;",
+                    AdminNotificationCenter {}
+                    button {
+                        class: "btn btn-secondary btn-sm",
+                        onclick: move |_| {
+                            clear_auth();
+                            let _ = dioxus::document::eval("window.location.assign('/');");
+                        },
+                        "Exit Admin"
+                    }
                 }
             }
 

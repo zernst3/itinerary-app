@@ -1,4 +1,4 @@
-const CACHE_NAME = 'itinerary-viewer-v18';
+const CACHE_NAME = 'itinerary-viewer-v19';
 const ASSETS = [
   '/',
   '/manifest.json',
@@ -80,9 +80,18 @@ self.addEventListener('push', event => {
         if (text) payload.body = text;
       }
     } else {
-      // Payloadless VAPID wake push: fetch the latest non-sensitive notice.
+      // Payloadless VAPID wake push: pass this device's push endpoint so admin devices
+      // receive admin-only notifications (like family 👍 check-in replies) while family
+      // devices only ever see family notices.
       try {
-        const resp = await fetch('/api/push/latest', { cache: 'no-store' });
+        let epQuery = '';
+        try {
+          const sub = await self.registration.pushManager.getSubscription();
+          if (sub && sub.endpoint) {
+            epQuery = '?endpoint=' + encodeURIComponent(sub.endpoint);
+          }
+        } catch (_) {}
+        const resp = await fetch('/api/push/latest' + epQuery, { cache: 'no-store' });
         if (resp.ok) {
           const latest = await resp.json();
           if (latest && latest.title && latest.body) {
@@ -91,6 +100,19 @@ self.addEventListener('push', event => {
         }
       } catch (_) {}
     }
+    // If the app is currently open & visible on screen, deliver an in-app toast
+    // instead of firing an OS notification banner on top of the open app.
+    try {
+      const openClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const visibleClients = openClients.filter(c => c.visibilityState === 'visible');
+      if (visibleClients.length > 0) {
+        for (const client of visibleClients) {
+          client.postMessage({ type: 'ITINERARY_PUSH_TOAST', notice: payload });
+        }
+        return;
+      }
+    } catch (_) {}
+
     const notifOpts = {
       body: payload.body,
       icon: '/icons/icon-192.png',

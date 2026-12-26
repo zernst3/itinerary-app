@@ -3,9 +3,10 @@ use dioxus::prelude::*;
 
 use crate::frontend::api;
 use crate::frontend::login::get_token;
+use crate::frontend::timeline_rows::effective_window;
 use crate::models::{
-    CheckInAction, CheckInRequest, CheckInResponse, CheckInStatus, EventStatus, EventType,
-    ItineraryEvent, PostcardUpdateRequest, PostcardUpdateResponse,
+    CheckInAction, CheckInReplyRecord, CheckInRequest, CheckInResponse, CheckInStatus, EventStatus,
+    EventType, ItineraryEvent, PostcardUpdateRequest, PostcardUpdateResponse,
 };
 
 fn pick_and_upload_postcard_js(
@@ -94,16 +95,19 @@ fn parse_eta_input(raw: &str) -> Option<DateTime<Utc>> {
 
 /// Select the most relevant scheduled event for 1-tap check-in:
 /// 1. Currently active or recently ended (within 6h) and not yet Arrived.
-/// 2. Otherwise the next upcoming scheduled event.
+/// 2. Otherwise the next upcoming scheduled event (using `effective_window` so
+///    flights come before overlapping stays whose nominal check-in is earlier).
 /// 3. Fallback to the last dated scheduled event.
 fn pick_default_checkin_event(events: &[ItineraryEvent], now: DateTime<Utc>) -> Option<String> {
-    let scheduled: Vec<&ItineraryEvent> = events
+    let mut scheduled: Vec<&ItineraryEvent> = events
         .iter()
         .filter(|e| e.status != EventStatus::Canceled && e.start_time.is_some())
         .collect();
     if scheduled.is_empty() {
         return None;
     }
+    scheduled.sort_by_key(|e| (effective_window(e, events).map(|w| w.0), e.start_time));
+
     if let Some(ev) = scheduled.iter().find(|e| {
         e.check_in_status != CheckInStatus::Arrived
             && (e.is_active_at(now)
@@ -115,7 +119,7 @@ fn pick_default_checkin_event(events: &[ItineraryEvent], now: DateTime<Utc>) -> 
     }
     if let Some(ev) = scheduled
         .iter()
-        .find(|e| e.start_time.is_some_and(|s| s > now))
+        .find(|e| effective_window(e, events).is_some_and(|w| w.0 > now))
     {
         return Some(ev.id.clone());
     }
@@ -135,12 +139,24 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
     let mut postcard_busy = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut local_err = use_signal(|| Option::<String>::None);
+    let mut recent_replies = use_signal(Vec::<CheckInReplyRecord>::new);
 
-    let scheduled: Vec<ItineraryEvent> = events
+    let _load_replies = use_resource(move || async move {
+        let tok = get_token();
+        if let Ok(list) =
+            api::get_json_authed::<Vec<CheckInReplyRecord>>("/api/admin/replies", tok.as_deref())
+                .await
+        {
+            recent_replies.set(list);
+        }
+    });
+
+    let mut scheduled: Vec<ItineraryEvent> = events
         .iter()
         .filter(|e| e.status != EventStatus::Canceled && e.start_time.is_some())
         .cloned()
         .collect();
+    scheduled.sort_by_key(|e| (effective_window(e, &events).map(|w| w.0), e.start_time));
 
     if scheduled.is_empty() {
         return rsx! {};
@@ -551,6 +567,123 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                     }
                 }
             }
+
+            if !recent_replies.read().is_empty() {
+                div { style: "margin-top: 0.9rem; padding-top: 0.85rem; border-top: 1px solid rgba(175, 221, 229, 0.2);",
+                    div { class: "muted-line", style: "margin-bottom: 0.45rem;",
+                        strong { "💬 Recent Family Replies" }
+                    }
+                    for r in recent_replies.read().iter().take(5) {
+                        div {
+                            key: "{r.id}",
+                            class: "muted-line",
+                            style: "margin-bottom: 0.3rem; font-size: 0.86rem;",
+                            "{r.reaction} "
+                            strong { "{r.sender_name}" }
+                            " on {r.event_title}"
+                            if !r.message.is_empty() {
+                                ": “{r.message}”"
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn make_ev(
+        id: &str,
+        kind: EventType,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> ItineraryEvent {
+        ItineraryEvent {
+            id: id.to_owned(),
+            trip_id: "t-1".to_owned(),
+            title: id.to_owned(),
+            start_time: Some(start),
+            end_time: Some(end),
+            timezone: "America/New_York".to_owned(),
+            end_timezone: String::new(),
+            location_name: String::new(),
+            address: String::new(),
+            city: String::new(),
+            provider: String::new(),
+            who: String::new(),
+            booking_ref: String::new(),
+            tracking_number: String::new(),
+            tracking_url: String::new(),
+            details: String::new(),
+            event_type: kind,
+            source: "manual".to_owned(),
+            status: EventStatus::Scheduled,
+            status_note: String::new(),
+            check_in_status: CheckInStatus::Pending,
+            check_in_eta: None,
+            last_reminded_at: None,
+            reminder_count: 0,
+            postcard_token: String::new(),
+            postcard_image: String::new(),
+            postcard_caption: String::new(),
+            postcard_taken_at: None,
+        }
+    }
+
+    /// Regression test: when a stay's nominal check-in (3:00 PM) is earlier than
+    /// the arriving flight (5:24 PM), Quick Check-In must select the flight first.
+    #[test]
+    fn picks_upcoming_flight_before_overlapping_stay_with_earlier_checkin() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 25, 18, 0, 0).unwrap();
+        let stay = make_ev(
+            "stay-brooklyn",
+            EventType::Accommodation,
+            Utc.with_ymd_and_hms(2026, 12, 28, 20, 0, 0).unwrap(), // 3:00 PM ET
+            Utc.with_ymd_and_hms(2026, 12, 30, 16, 0, 0).unwrap(),
+        );
+        let flight = make_ev(
+            "flight-chs-lga",
+            EventType::Flight,
+            Utc.with_ymd_and_hms(2026, 12, 28, 22, 24, 0).unwrap(), // 5:24 PM ET
+            Utc.with_ymd_and_hms(2026, 12, 29, 0, 15, 0).unwrap(),
+        );
+        // Stay appears before flight in raw start_time order
+        let picked = pick_default_checkin_event(&[stay, flight], now);
+        assert_eq!(picked.as_deref(), Some("flight-chs-lga"));
+    }
+
+    #[test]
+    fn skips_canceled_and_arrived_events_to_pick_next_upcoming() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 25, 18, 0, 0).unwrap();
+        let mut arrived_stay = make_ev(
+            "stay-now",
+            EventType::Accommodation,
+            Utc.with_ymd_and_hms(2026, 12, 24, 15, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 28, 15, 0, 0).unwrap(),
+        );
+        arrived_stay.check_in_status = CheckInStatus::Arrived;
+
+        let mut canceled_flight = make_ev(
+            "flight-canceled",
+            EventType::Flight,
+            Utc.with_ymd_and_hms(2026, 12, 26, 12, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 26, 14, 0, 0).unwrap(),
+        );
+        canceled_flight.status = EventStatus::Canceled;
+
+        let next_flight = make_ev(
+            "flight-next",
+            EventType::Flight,
+            Utc.with_ymd_and_hms(2026, 12, 27, 12, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 27, 14, 0, 0).unwrap(),
+        );
+
+        let picked = pick_default_checkin_event(&[arrived_stay, canceled_flight, next_flight], now);
+        assert_eq!(picked.as_deref(), Some("flight-next"));
     }
 }

@@ -7,8 +7,8 @@
 pub mod server_db {
     use crate::backend::config::AppConfig;
     use crate::models::{
-        EmailDraftThread, EventStatus, ItineraryEvent, PushNotice, PushSubscriptionRecord,
-        PushSubscriptionRole, Trip, WhitelistEmail,
+        CheckInReplyRecord, EmailDraftThread, EventStatus, ItineraryEvent, PushNotice,
+        PushSubscriptionRecord, PushSubscriptionRole, Trip, WhitelistEmail,
     };
     use std::fs::File;
     use std::io::{Read, Write};
@@ -42,8 +42,13 @@ pub mod server_db {
             role: PushSubscriptionRole,
         ) -> anyhow::Result<()>;
         async fn get_latest_push_notice(&self) -> anyhow::Result<Option<PushNotice>>;
+        async fn get_latest_admin_notice(&self) -> anyhow::Result<Option<PushNotice>>;
         async fn get_push_history(&self) -> anyhow::Result<Vec<PushNotice>>;
+        async fn get_admin_push_history(&self) -> anyhow::Result<Vec<PushNotice>>;
         async fn set_latest_push_notice(&self, notice: PushNotice) -> anyhow::Result<()>;
+        async fn set_latest_admin_notice(&self, notice: PushNotice) -> anyhow::Result<()>;
+        async fn get_checkin_replies(&self) -> anyhow::Result<Vec<CheckInReplyRecord>>;
+        async fn add_checkin_reply(&self, reply: CheckInReplyRecord) -> anyhow::Result<()>;
         async fn get_last_notified_version(&self) -> anyhow::Result<Option<String>>;
         async fn set_last_notified_version(&self, version: String) -> anyhow::Result<()>;
         async fn get_or_create_calendar_feed_token(&self) -> anyhow::Result<String>;
@@ -83,7 +88,13 @@ pub mod server_db {
         #[serde(default)]
         latest_push_notice: Option<PushNotice>,
         #[serde(default)]
+        latest_admin_notice: Option<PushNotice>,
+        #[serde(default)]
         push_history: Vec<PushNotice>,
+        #[serde(default)]
+        admin_push_history: Vec<PushNotice>,
+        #[serde(default)]
+        checkin_replies: Vec<CheckInReplyRecord>,
         #[serde(default)]
         last_notified_version: Option<String>,
         #[serde(default)]
@@ -107,7 +118,10 @@ pub mod server_db {
                 email_threads: Vec::new(),
                 processed_email_ids: Vec::new(),
                 latest_push_notice: None,
+                latest_admin_notice: None,
                 push_history: Vec::new(),
+                admin_push_history: Vec::new(),
+                checkin_replies: Vec::new(),
                 last_notified_version: None,
                 calendar_feed_token: None,
             };
@@ -333,6 +347,36 @@ pub mod server_db {
                 .or_else(|| data.latest_push_notice.clone()))
         }
 
+        async fn get_latest_admin_notice(&self) -> anyhow::Result<Option<PushNotice>> {
+            let data = self.state.read().await;
+            Ok(data
+                .admin_push_history
+                .first()
+                .cloned()
+                .or_else(|| data.latest_admin_notice.clone()))
+        }
+
+        async fn get_admin_push_history(&self) -> anyhow::Result<Vec<PushNotice>> {
+            let data = self.state.read().await;
+            if !data.admin_push_history.is_empty() {
+                return Ok(data.admin_push_history.clone());
+            }
+            Ok(data.latest_admin_notice.iter().cloned().collect())
+        }
+
+        async fn set_latest_admin_notice(&self, mut notice: PushNotice) -> anyhow::Result<()> {
+            if notice.id.trim().is_empty() {
+                notice.id = uuid::Uuid::new_v4().to_string();
+            }
+            let mut data = self.state.write().await;
+            data.latest_admin_notice = Some(notice.clone());
+            data.admin_push_history.insert(0, notice);
+            data.admin_push_history.truncate(50);
+            drop(data);
+            self.save().await?;
+            Ok(())
+        }
+
         async fn get_push_history(&self) -> anyhow::Result<Vec<PushNotice>> {
             let data = self.state.read().await;
             if !data.push_history.is_empty() {
@@ -434,6 +478,20 @@ pub mod server_db {
         async fn get_notes(&self) -> anyhow::Result<String> {
             let data = self.state.read().await;
             Ok(data.notes.clone())
+        }
+
+        async fn get_checkin_replies(&self) -> anyhow::Result<Vec<CheckInReplyRecord>> {
+            let data = self.state.read().await;
+            Ok(data.checkin_replies.clone())
+        }
+
+        async fn add_checkin_reply(&self, reply: CheckInReplyRecord) -> anyhow::Result<()> {
+            let mut data = self.state.write().await;
+            data.checkin_replies.insert(0, reply);
+            data.checkin_replies.truncate(50);
+            drop(data);
+            self.save().await?;
+            Ok(())
         }
 
         async fn save_notes(&self, notes: String) -> anyhow::Result<()> {
