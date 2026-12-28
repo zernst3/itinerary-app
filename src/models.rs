@@ -135,10 +135,76 @@ pub struct Trip {
     /// (confirmation codes, lockbox PINs, host phone numbers) from shared events.
     #[serde(default = "default_true")]
     pub share_hide_private_notes: bool,
+    /// Optional parent trip ID (e.g. a weekend side-trip inside a longer Europe
+    /// trip). Sharing the parent trip automatically includes its sub-trips and
+    /// routes sub-trip notifications to parent-trip subscribers too, while
+    /// sharing a sub-trip stays strictly scoped to that sub-trip.
+    #[serde(default)]
+    pub parent_trip_id: String,
 }
 
 const fn default_true() -> bool {
     true
+}
+
+/// Whether two trips have overlapping date ranges (`YYYY-MM-DD`). If either
+/// trip does not yet have a `start_date`, returns `true` so draft trips can be
+/// linked before dates are finalized.
+#[must_use]
+pub fn trips_dates_overlap(a: &Trip, b: &Trip) -> bool {
+    let a_start = a.start_date.trim();
+    let b_start = b.start_date.trim();
+    if a_start.is_empty() || b_start.is_empty() {
+        return true;
+    }
+    let a_end = if a.end_date.trim().is_empty() {
+        a_start
+    } else {
+        a.end_date.trim()
+    };
+    let b_end = if b.end_date.trim().is_empty() {
+        b_start
+    } else {
+        b.end_date.trim()
+    };
+    a_start <= b_end && b_start <= a_end
+}
+
+/// Returns `root_trip_id` plus every descendant trip linked via
+/// `parent_trip_id` (cycle-safe BFS).
+#[must_use]
+pub fn scoped_trip_ids(root_trip_id: &str, trips: &[Trip]) -> std::collections::HashSet<String> {
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    if !root_trip_id.trim().is_empty() {
+        visited.insert(root_trip_id.to_owned());
+        queue.push_back(root_trip_id.to_owned());
+    }
+    while let Some(cur) = queue.pop_front() {
+        for t in trips {
+            if t.parent_trip_id == cur && visited.insert(t.id.clone()) {
+                queue.push_back(t.id.clone());
+            }
+        }
+    }
+    visited
+}
+
+/// Whether `candidate_parent` is a valid parent trip for `child`:
+/// - cannot be the same trip (no self-parenting),
+/// - cannot create a cycle (`candidate_parent` must not already be a descendant of `child`),
+/// - must overlap `child`'s dates (when both trips have dates).
+#[must_use]
+pub fn can_be_parent_trip(candidate_parent: &Trip, child: &Trip, all_trips: &[Trip]) -> bool {
+    if candidate_parent.id.trim().is_empty() || candidate_parent.id == child.id {
+        return false;
+    }
+    if !child.id.trim().is_empty()
+        && scoped_trip_ids(&child.id, all_trips).contains(&candidate_parent.id)
+    {
+        return false;
+    }
+    trips_dates_overlap(candidate_parent, child)
 }
 
 /// Request body for `POST /api/admin/trips/{id}/share`.
@@ -577,6 +643,10 @@ pub struct PushSubscriptionRecord {
     #[serde(default)]
     pub label: String,
     pub created_at: String,
+    /// `None` for full-itinerary family/admin subscribers; `Some(trip_id)` for
+    /// guests who subscribed from a single-trip `/trip/{token}` share link.
+    #[serde(default)]
+    pub trip_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -590,6 +660,9 @@ pub struct PushSubscribeRequest {
     pub auth: String,
     #[serde(default)]
     pub label: String,
+    /// Optional 64-hex-char trip share token when subscribing from `/trip/{token}`.
+    #[serde(default)]
+    pub share_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -743,6 +816,11 @@ pub struct TripDecision {
     /// for future AI calls (never published to family).
     #[serde(default)]
     pub ai_context_update: String,
+    /// Optional parent trip name or ID when the traveler states this trip is a
+    /// sub-trip of another overlapping trip (e.g. "Europe Winter 2026 is the
+    /// parent trip for this trip"). Empty string otherwise.
+    #[serde(default)]
+    pub parent_trip_name: String,
     #[serde(default)]
     pub reason: String,
     #[serde(default)]

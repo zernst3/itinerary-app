@@ -237,18 +237,47 @@ pub mod server {
         }
     }
 
+    /// Whether a `Family` push subscription should receive a notification for
+    /// `event_trip_id`:
+    /// - Full-itinerary family subscribers (`sub.trip_id == None`) receive all
+    ///   trip notifications and global broadcasts.
+    /// - Shared-trip subscribers (`sub.trip_id == Some(root)`) receive ONLY
+    ///   notifications whose `event_trip_id` falls within `root` or any of
+    ///   `root`'s sub-trips (`parent_trip_id` descendants).
+    #[must_use]
+    pub fn should_deliver_push(
+        sub: &PushSubscriptionRecord,
+        event_trip_id: Option<&str>,
+        trips: &[Trip],
+    ) -> bool {
+        if sub.role != PushSubscriptionRole::Family {
+            return false;
+        }
+        match sub.trip_id.as_deref() {
+            None => true,
+            Some(sub_root_trip) => match event_trip_id {
+                Some(ev_tid) if !ev_tid.trim().is_empty() => {
+                    crate::models::scoped_trip_ids(sub_root_trip, trips).contains(ev_tid)
+                }
+                _ => false,
+            },
+        }
+    }
+
     async fn notify_family_subscribers(
         db: &Arc<dyn ItineraryDb>,
         notice: PushNotice,
         reason: &str,
+        event_trip_id: Option<&str>,
     ) -> (usize, usize) {
         let _ = db.set_latest_push_notice(notice).await;
+        let trips = db.get_trips().await.unwrap_or_default();
         let family_subs: Vec<PushSubscriptionRecord> = db
             .get_push_subscriptions()
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|s| s.role == PushSubscriptionRole::Family)
+            .filter(|s| should_deliver_push(s, event_trip_id, &trips))
             .collect();
         let (notified, expired) = dispatch_web_pushes(&family_subs, reason).await;
         let pruned = expired.len();
@@ -366,7 +395,8 @@ pub mod server {
             image: None,
             created_at: chrono::Utc::now(),
         };
-        let (notified, pruned) = notify_family_subscribers(&db, notice, "admin:broadcast").await;
+        let (notified, pruned) =
+            notify_family_subscribers(&db, notice, "admin:broadcast", None).await;
         (
             StatusCode::OK,
             Json(AdminBroadcastResponse { notified, pruned }),
@@ -575,7 +605,13 @@ pub mod server {
                         image: None,
                         created_at: chrono::Utc::now(),
                     };
-                    let _ = notify_family_subscribers(&db, notice, "event:added").await;
+                    let _ = notify_family_subscribers(
+                        &db,
+                        notice,
+                        "event:added",
+                        Some(event.trip_id.as_str()),
+                    )
+                    .await;
                 }
                 (StatusCode::OK, Json(event)).into_response()
             }
@@ -614,14 +650,30 @@ pub mod server {
             return (StatusCode::BAD_REQUEST, "Trip name is required").into_response();
         }
         trip.name = trip.name.trim().to_owned();
+        trip.parent_trip_id = trip.parent_trip_id.trim().to_owned();
+        let existing_trips = db.get_trips().await.unwrap_or_default();
         if trip.id.trim().is_empty() {
             trip.id = format!("trip-{}", uuid::Uuid::new_v4());
-        } else if let Ok(existing_trips) = db.get_trips().await {
-            if let Some(prev) = existing_trips.into_iter().find(|t| t.id == trip.id) {
-                if trip.share_token.is_empty() && !prev.share_token.is_empty() {
-                    trip.share_token = prev.share_token;
-                    trip.share_hide_private_notes = prev.share_hide_private_notes;
-                }
+        } else if let Some(prev) = existing_trips.iter().find(|t| t.id == trip.id) {
+            if trip.share_token.is_empty() && !prev.share_token.is_empty() {
+                trip.share_token = prev.share_token.clone();
+                trip.share_hide_private_notes = prev.share_hide_private_notes;
+            }
+        }
+        if !trip.parent_trip_id.is_empty() {
+            let Some(parent) = existing_trips.iter().find(|t| t.id == trip.parent_trip_id) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Selected parent trip was not found",
+                )
+                    .into_response();
+            };
+            if !crate::models::can_be_parent_trip(parent, &trip, &existing_trips) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Parent trip must overlap this trip's dates and cannot form a cycle",
+                )
+                    .into_response();
             }
         }
         match db.save_trip(trip.clone()).await {
@@ -909,7 +961,8 @@ pub mod server {
                 image: None,
                 created_at: chrono::Utc::now(),
             };
-            let _ = notify_family_subscribers(&db, notice, "event:added_ai").await;
+            let first_tid = report.saved_events.first().map(|e| e.trip_id.as_str());
+            let _ = notify_family_subscribers(&db, notice, "event:added_ai", first_tid).await;
         }
 
         let mut reply = if !saved_ok {
@@ -1232,14 +1285,39 @@ pub mod server {
         if !endpoint.starts_with("https://") {
             return (StatusCode::BAD_REQUEST, "Push endpoint must be https://").into_response();
         }
+        let scoped_trip_id = if let Some(raw_tok) = req
+            .share_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !is_valid_share_token(raw_tok) {
+                return (StatusCode::NOT_FOUND, "Invalid share token").into_response();
+            }
+            let trips = db.get_trips().await.unwrap_or_default();
+            let Some(found) = trips
+                .into_iter()
+                .find(|t| !t.share_token.is_empty() && ct_eq(&t.share_token, raw_tok))
+            else {
+                return (StatusCode::NOT_FOUND, "Share link not found or revoked").into_response();
+            };
+            Some(found.id)
+        } else {
+            None
+        };
         let record = PushSubscriptionRecord {
             id: uuid::Uuid::new_v4().to_string(),
-            role: req.role,
+            role: if scoped_trip_id.is_some() {
+                PushSubscriptionRole::Family
+            } else {
+                req.role
+            },
             endpoint: endpoint.to_owned(),
             p256dh: req.p256dh.trim().to_owned(),
             auth: req.auth.trim().to_owned(),
             label: req.label.trim().to_owned(),
             created_at: chrono::Utc::now().to_rfc3339(),
+            trip_id: scoped_trip_id,
         };
         match db.save_push_subscription(record.clone()).await {
             Ok(()) => (StatusCode::OK, Json(record)).into_response(),
@@ -1494,7 +1572,13 @@ pub mod server {
                         image: Some(format!("/api/postcard/{new_token}.jpg")),
                         created_at: chrono::Utc::now(),
                     };
-                    let (n, _) = notify_family_subscribers(&db, notice, "postcard:attached").await;
+                    let (n, _) = notify_family_subscribers(
+                        &db,
+                        notice,
+                        "postcard:attached",
+                        Some(ev.trip_id.as_str()),
+                    )
+                    .await;
                     family_notified = n;
                 }
                 Json(crate::models::PostcardUpdateResponse {
@@ -1711,8 +1795,13 @@ pub mod server {
             },
             created_at: chrono::Utc::now(),
         };
-        let (family_notified, _) =
-            notify_family_subscribers(&db, notice, &format!("checkin:{:?}", req.action)).await;
+        let (family_notified, _) = notify_family_subscribers(
+            &db,
+            notice,
+            &format!("checkin:{:?}", req.action),
+            Some(ev.trip_id.as_str()),
+        )
+        .await;
 
         (
             StatusCode::OK,
@@ -1962,21 +2051,26 @@ pub mod server {
                 .into_response();
         };
         let Some(trip) = trips
-            .into_iter()
+            .iter()
             .find(|t| !t.share_token.is_empty() && ct_eq(&t.share_token, &token))
+            .cloned()
         else {
             return (StatusCode::NOT_FOUND, no_index, "Shared trip not found").into_response();
         };
+        let allowed_trip_ids = crate::models::scoped_trip_ids(&trip.id, &trips);
         let all_events = db.get_events().await.unwrap_or_default();
         let mut scoped_events: Vec<ItineraryEvent> = all_events
             .into_iter()
             .filter(|e| {
-                e.trip_id == trip.id
+                allowed_trip_ids.contains(&e.trip_id)
                     && e.status != crate::models::EventStatus::Canceled
                     && e.start_time.is_some()
             })
             .map(|e| {
                 let mut clean = crate::backend::publish::sanitize_event_for_publish(&e);
+                // Normalize sub-trip event trip_id onto the shared root trip so the
+                // single-trip viewer renders parent + sub-trip events seamlessly together.
+                clean.trip_id = trip.id.clone();
                 if trip.share_hide_private_notes {
                     clean.booking_ref.clear();
                     clean.details.clear();
@@ -1999,6 +2093,7 @@ pub mod server {
             ai_context: String::new(),
             share_token: String::new(),
             share_hide_private_notes: trip.share_hide_private_notes,
+            parent_trip_id: String::new(),
         };
         let traveler_name = std::env::var("TRAVELER_NAME")
             .ok()
@@ -3060,6 +3155,7 @@ pub mod server {
                 auth: "a1".to_owned(),
                 label: "Admin Pixel".to_owned(),
                 created_at: chrono::Utc::now().to_rfc3339(),
+                trip_id: None,
             })
             .await
             .unwrap();
@@ -3071,6 +3167,7 @@ pub mod server {
                 auth: "a2".to_owned(),
                 label: "Mom Phone".to_owned(),
                 created_at: chrono::Utc::now().to_rfc3339(),
+                trip_id: None,
             })
             .await
             .unwrap();
@@ -3429,6 +3526,7 @@ pub mod server {
                 ai_context: "Secret AI context".to_owned(),
                 share_token: String::new(),
                 share_hide_private_notes: true,
+                parent_trip_id: String::new(),
             })
             .await
             .unwrap();
@@ -3441,6 +3539,7 @@ pub mod server {
                 ai_context: String::new(),
                 share_token: String::new(),
                 share_hide_private_notes: true,
+                parent_trip_id: String::new(),
             })
             .await
             .unwrap();
@@ -3603,6 +3702,276 @@ pub mod server {
                 .await
                 .unwrap();
             assert_eq!(after_rev.status(), StatusCode::NOT_FOUND);
+            let _ = std::fs::remove_file(tmp);
+        }
+
+        #[tokio::test]
+        async fn parent_trip_overlap_subtrip_sharing_and_scoped_push_delivery() {
+            use crate::models::{CheckInStatus, EventStatus, EventType};
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir()
+                .join(format!("itinerary_subtrip_{}.json", uuid::Uuid::new_v4()));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let now = chrono::Utc::now();
+
+            let europe = Trip {
+                id: "trip-europe".to_owned(),
+                name: "Europe Winter 2026".to_owned(),
+                start_date: "2026-12-20".to_owned(),
+                end_date: "2027-03-01".to_owned(),
+                notes: String::new(),
+                ai_context: String::new(),
+                share_token: String::new(),
+                share_hide_private_notes: true,
+                parent_trip_id: String::new(),
+            };
+            db.save_trip(europe.clone()).await.unwrap();
+            let router = build_api_router(Arc::clone(&db));
+
+            // 1. Non-overlapping trip is rejected as a sub-trip of Europe (400)
+            let bad_sub = serde_json::json!({
+                "id": "trip-summer",
+                "name": "Summer 2027",
+                "start_date": "2027-07-01",
+                "end_date": "2027-07-10",
+                "parent_trip_id": "trip-europe"
+            });
+            let bad_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/trips")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(bad_sub.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+            // 2. Overlapping sub-trip succeeds (200)
+            let good_sub = serde_json::json!({
+                "id": "trip-riga",
+                "name": "Riga Weekend",
+                "start_date": "2027-01-15",
+                "end_date": "2027-01-18",
+                "parent_trip_id": "trip-europe"
+            });
+            let good_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/trips")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(good_sub.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(good_resp.status(), StatusCode::OK);
+
+            // Seed one event in parent and one in sub-trip
+            let mk_ev = |id: &str, trip_id: &str, title: &str| ItineraryEvent {
+                id: id.to_owned(),
+                trip_id: trip_id.to_owned(),
+                title: title.to_owned(),
+                start_time: Some(now + chrono::Duration::hours(2)),
+                end_time: Some(now + chrono::Duration::hours(4)),
+                timezone: "Europe/Riga".to_owned(),
+                end_timezone: String::new(),
+                location_name: "Riga".to_owned(),
+                address: String::new(),
+                city: "Riga".to_owned(),
+                provider: String::new(),
+                who: String::new(),
+                booking_ref: String::new(),
+                tracking_number: String::new(),
+                tracking_url: String::new(),
+                details: String::new(),
+                event_type: EventType::Accommodation,
+                source: "manual".to_owned(),
+                status: EventStatus::Scheduled,
+                status_note: String::new(),
+                check_in_status: CheckInStatus::Pending,
+                check_in_eta: None,
+                last_reminded_at: None,
+                reminder_count: 0,
+                postcard_token: String::new(),
+                postcard_image: String::new(),
+                postcard_caption: String::new(),
+                postcard_taken_at: None,
+            };
+            db.save_event(mk_ev("ev-eu", "trip-europe", "Rome Stay"))
+                .await
+                .unwrap();
+            db.save_event(mk_ev("ev-riga", "trip-riga", "Riga Hotel"))
+                .await
+                .unwrap();
+
+            // Enable share links on both parent and sub-trip
+            let en_eu = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/trips/trip-europe/share")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(r#"{"action":"enable"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let eu_tok = serde_json::from_slice::<serde_json::Value>(
+                &axum::body::to_bytes(en_eu.into_body(), 8192).await.unwrap(),
+            )
+            .unwrap()["share_token"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let en_riga = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/trips/trip-riga/share")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(r#"{"action":"enable"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let riga_tok = serde_json::from_slice::<serde_json::Value>(
+                &axum::body::to_bytes(en_riga.into_body(), 8192)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()["share_token"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // 3. Parent share link includes BOTH parent + sub-trip events
+            let eu_shared = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/shared/{eu_tok}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let eu_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(eu_shared.into_body(), 16384)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(eu_json["events"].as_array().unwrap().len(), 2);
+
+            // 4. Sub-trip share link includes ONLY sub-trip event
+            let riga_shared = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/shared/{riga_tok}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let riga_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(riga_shared.into_body(), 16384)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(riga_json["events"].as_array().unwrap().len(), 1);
+            assert_eq!(riga_json["events"][0]["id"], "ev-riga");
+
+            // 5. Subscribing to push with riga_tok scopes subscription to trip-riga
+            let sub_resp = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/push/subscribe")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({
+                                "role": "family",
+                                "endpoint": "https://fcm.googleapis.com/fcm/send/guest-riga",
+                                "p256dh": "k",
+                                "auth": "a",
+                                "share_token": riga_tok
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sub_resp.status(), StatusCode::OK);
+            let saved_sub: PushSubscriptionRecord = serde_json::from_slice(
+                &axum::body::to_bytes(sub_resp.into_body(), 8192)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(saved_sub.trip_id.as_deref(), Some("trip-riga"));
+
+            // 6. Verify should_deliver_push routing rules
+            let all_trips = db.get_trips().await.unwrap();
+            let family_sub = PushSubscriptionRecord {
+                trip_id: None,
+                ..saved_sub.clone()
+            };
+            let parent_sub = PushSubscriptionRecord {
+                trip_id: Some("trip-europe".to_owned()),
+                ..saved_sub.clone()
+            };
+            // Sub-trip event -> delivered to family, parent subscriber, AND sub-trip subscriber
+            assert!(should_deliver_push(
+                &family_sub,
+                Some("trip-riga"),
+                &all_trips
+            ));
+            assert!(should_deliver_push(
+                &parent_sub,
+                Some("trip-riga"),
+                &all_trips
+            ));
+            assert!(should_deliver_push(
+                &saved_sub,
+                Some("trip-riga"),
+                &all_trips
+            ));
+            // Parent-only event -> delivered to family & parent subscriber, NOT sub-trip subscriber
+            assert!(should_deliver_push(
+                &family_sub,
+                Some("trip-europe"),
+                &all_trips
+            ));
+            assert!(should_deliver_push(
+                &parent_sub,
+                Some("trip-europe"),
+                &all_trips
+            ));
+            assert!(!should_deliver_push(
+                &saved_sub,
+                Some("trip-europe"),
+                &all_trips
+            ));
+            // Global broadcast -> family ONLY
+            assert!(should_deliver_push(&family_sub, None, &all_trips));
+            assert!(!should_deliver_push(&parent_sub, None, &all_trips));
+            assert!(!should_deliver_push(&saved_sub, None, &all_trips));
+
             let _ = std::fs::remove_file(tmp);
         }
     }

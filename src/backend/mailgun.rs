@@ -491,6 +491,7 @@ pub mod mailgun_webhook {
                         ai_context: String::new(),
                         share_token: String::new(),
                         share_hide_private_notes: true,
+                        parent_trip_id: String::new(),
                     });
                     renamed.name = desired_name.clone();
                     if !td.start_date.trim().is_empty() {
@@ -513,6 +514,22 @@ pub mod mailgun_webhook {
                         ai_context: td.ai_context_update.trim().to_owned(),
                         share_token: String::new(),
                         share_hide_private_notes: true,
+                        parent_trip_id: resolve_parent_trip_id(
+                            &td.parent_trip_name,
+                            &Trip {
+                                id: slugify_trip_id(&desired_name),
+                                name: desired_name.clone(),
+                                start_date: td.start_date.trim().to_owned(),
+                                end_date: td.end_date.trim().to_owned(),
+                                notes: String::new(),
+                                ai_context: String::new(),
+                                share_token: String::new(),
+                                share_hide_private_notes: true,
+                                parent_trip_id: String::new(),
+                            },
+                            trips,
+                        )
+                        .unwrap_or_default(),
                     }
                 };
 
@@ -573,6 +590,25 @@ pub mod mailgun_webhook {
         }
     }
 
+    /// Match a traveler-stated parent trip name or ID against existing trips,
+    /// enforcing date-overlap and cycle checks (`can_be_parent_trip`).
+    fn resolve_parent_trip_id(parent_ref: &str, child: &Trip, trips: &[Trip]) -> Option<String> {
+        let needle = parent_ref.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let found = trips
+            .iter()
+            .find(|t| t.id == needle || t.name.trim().eq_ignore_ascii_case(needle))
+            .or_else(|| {
+                let lower = needle.to_ascii_lowercase();
+                trips
+                    .iter()
+                    .find(|t| t.name.to_ascii_lowercase().contains(&lower))
+            })?;
+        crate::models::can_be_parent_trip(found, child, trips).then(|| found.id.clone())
+    }
+
     async fn apply_trip_metadata_updates(
         db: &Arc<dyn ItineraryDb>,
         trips: &[Trip],
@@ -583,6 +619,7 @@ pub mod mailgun_webhook {
         let mut renamed_from = None;
         let mut context_saved = false;
         let mut dates_updated = false;
+        let mut parent_updated = false;
 
         let new_name = td.rename_to.trim();
         if !new_name.is_empty() && !new_name.eq_ignore_ascii_case(updated.name.trim()) {
@@ -604,9 +641,15 @@ pub mod mailgun_webhook {
             updated.ai_context = new_ctx.to_owned();
             context_saved = true;
         }
+        if let Some(pid) = resolve_parent_trip_id(&td.parent_trip_name, &updated, trips) {
+            if pid != updated.parent_trip_id {
+                updated.parent_trip_id = pid;
+                parent_updated = true;
+            }
+        }
 
         let mut next_trips = trips.to_vec();
-        if (renamed_from.is_some() || context_saved || dates_updated)
+        if (renamed_from.is_some() || context_saved || dates_updated || parent_updated)
             && db.save_trip(updated.clone()).await.is_ok()
         {
             next_trips = db.get_trips().await.unwrap_or_else(|_| {
@@ -1104,6 +1147,7 @@ pub mod mailgun_webhook {
                     end_date: String::new(),
                     rename_to: String::new(),
                     ai_context_update: String::new(),
+                    parent_trip_name: String::new(),
                     reason: "Requested explicitly by traveler".to_owned(),
                     alternatives: Vec::new(),
                 });
@@ -1666,6 +1710,7 @@ pub mod mailgun_webhook {
                 end_date: "2027-02-28".to_owned(),
                 rename_to: String::new(),
                 ai_context_update: String::new(),
+                parent_trip_name: String::new(),
                 reason: "First real trip".to_owned(),
                 alternatives: Vec::new(),
             };
@@ -1685,6 +1730,7 @@ pub mod mailgun_webhook {
                 end_date: "2027-03-01".to_owned(),
                 rename_to: "Europe Winter 2026-2027".to_owned(),
                 ai_context_update: "In Europe until March 1, visiting Italy & Poland".to_owned(),
+                parent_trip_name: String::new(),
                 reason: "User requested rename and shared planning context".to_owned(),
                 alternatives: Vec::new(),
             };
@@ -1708,6 +1754,7 @@ pub mod mailgun_webhook {
                 end_date: "2027-03-20".to_owned(),
                 rename_to: String::new(),
                 ai_context_update: String::new(),
+                parent_trip_name: String::new(),
                 reason: "Separate trip".to_owned(),
                 alternatives: vec!["Add to existing trip: Europe Winter 2026-2027".to_owned()],
             };
