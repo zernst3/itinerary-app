@@ -2,10 +2,10 @@ use dioxus::prelude::*;
 
 use crate::frontend::api;
 use crate::frontend::login::get_token;
-use crate::models::{ShareTripRequest, ShareTripResponse, Trip};
+use crate::models::{can_be_parent_trip, ShareTripRequest, ShareTripResponse, Trip};
 
 /// Compact Trip selector bar + `+ New Trip` inline form + single-trip Share Link
-/// controls for `/admin`.
+/// and parent-trip relationship controls for `/admin`.
 #[component]
 pub fn TripBar(
     trips: Vec<Trip>,
@@ -18,6 +18,7 @@ pub fn TripBar(
     let mut name = use_signal(String::new);
     let mut start_date = use_signal(String::new);
     let mut end_date = use_signal(String::new);
+    let mut new_parent_id = use_signal(String::new);
     let mut saving = use_signal(|| false);
     let mut err_msg = use_signal(|| Option::<String>::None);
     let mut share_busy = use_signal(|| false);
@@ -44,6 +45,7 @@ pub fn TripBar(
             ai_context: String::new(),
             share_token: String::new(),
             share_hide_private_notes: true,
+            parent_trip_id: new_parent_id.read().trim().to_owned(),
         };
         let tok = get_token();
         match api::post_json::<_, Trip>("/api/trips", tok.as_deref(), &payload).await {
@@ -51,6 +53,7 @@ pub fn TripBar(
                 name.set(String::new());
                 start_date.set(String::new());
                 end_date.set(String::new());
+                new_parent_id.set(String::new());
                 show_new.set(false);
                 on_created.call(created);
             }
@@ -105,6 +108,13 @@ pub fn TripBar(
                     let has_link = !cur_token.is_empty();
                     let hide_priv = cur.share_hide_private_notes;
                     let token_for_copy = cur_token.clone();
+                    let cur_parent_id = cur.parent_trip_id.clone();
+                    let cur_for_parent = cur.clone();
+                    let eligible_parents: Vec<Trip> = trips
+                        .iter()
+                        .filter(|cand| can_be_parent_trip(cand, &cur, &trips))
+                        .cloned()
+                        .collect();
                     let run_share = move |tid: String, action: &'static str, hide: Option<bool>| async move {
                         share_busy.set(true);
                         share_feedback.set(None);
@@ -137,6 +147,44 @@ pub fn TripBar(
 
                     rsx! {
                         div { style: "margin-top: 0.7rem; padding-top: 0.65rem; border-top: 1px solid rgba(15,164,175,0.22);",
+                            div { style: "display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-bottom: 0.55rem;",
+                                label { class: "muted-line", style: "font-size: 0.84rem;",
+                                    strong { "Parent trip (overlapping dates):" }
+                                }
+                                select {
+                                    class: "input-field",
+                                    style: "width: auto; min-width: 190px; padding: 0.3rem 0.55rem; font-size: 0.84rem;",
+                                    value: "{cur_parent_id}",
+                                    disabled: share_busy(),
+                                    onchange: move |e| {
+                                        let next_pid = e.value();
+                                        let mut updated = cur_for_parent.clone();
+                                        updated.parent_trip_id = next_pid;
+                                        async move {
+                                            share_busy.set(true);
+                                            share_feedback.set(None);
+                                            let tok = get_token();
+                                            match api::post_json::<_, Trip>("/api/trips", tok.as_deref(), &updated).await {
+                                                Ok(_) => {
+                                                    let msg = if updated.parent_trip_id.is_empty() {
+                                                        "Cleared parent trip (now top-level).".to_owned()
+                                                    } else {
+                                                        "Linked parent trip — parent share links & notifications now include this sub-trip.".to_owned()
+                                                    };
+                                                    share_feedback.set(Some((false, msg.clone())));
+                                                    on_share_updated.call(msg);
+                                                }
+                                                Err(err) => share_feedback.set(Some((true, format!("Could not update parent trip: {err}")))),
+                                            }
+                                            share_busy.set(false);
+                                        }
+                                    },
+                                    option { value: "", "None (top-level trip)" }
+                                    for p in eligible_parents.iter() {
+                                        option { key: "{p.id}", value: "{p.id}", "{p.name}" }
+                                    }
+                                }
+                            }
                             div { style: "display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem;",
                                 span { class: "muted-line", style: "font-size: 0.84rem;",
                                     strong { "Direct Share Link (this trip only, no access key):" }
@@ -261,6 +309,38 @@ pub fn TripBar(
                                 r#type: "date",
                                 value: "{end_date}",
                                 oninput: move |e| end_date.set(e.value()),
+                            }
+                        }
+                        div { class: "input-group", style: "margin-bottom: 0;",
+                            label { class: "input-label", "Parent Trip (optional, overlapping)" }
+                            {
+                                let draft_child = Trip {
+                                    id: String::new(),
+                                    name: name.read().clone(),
+                                    start_date: start_date.read().clone(),
+                                    end_date: end_date.read().clone(),
+                                    notes: String::new(),
+                                    ai_context: String::new(),
+                                    share_token: String::new(),
+                                    share_hide_private_notes: true,
+                                    parent_trip_id: String::new(),
+                                };
+                                let new_eligible: Vec<Trip> = trips
+                                    .iter()
+                                    .filter(|cand| can_be_parent_trip(cand, &draft_child, &trips))
+                                    .cloned()
+                                    .collect();
+                                rsx! {
+                                    select {
+                                        class: "input-field",
+                                        value: "{new_parent_id}",
+                                        onchange: move |e| new_parent_id.set(e.value()),
+                                        option { value: "", "None (top-level trip)" }
+                                        for p in new_eligible.iter() {
+                                            option { key: "{p.id}", value: "{p.id}", "{p.name}" }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

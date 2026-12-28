@@ -222,6 +222,7 @@ pub fn publish_encrypted_snapshot_with_calendar(
             ai_context: String::new(),
             share_token: String::new(),
             share_hide_private_notes: true,
+            parent_trip_id: t.parent_trip_id.clone(),
         })
         .collect();
 
@@ -334,6 +335,7 @@ mod tests {
             ai_context: "Private AI planning context".to_owned(),
             share_token: String::new(),
             share_hide_private_notes: true,
+            parent_trip_id: String::new(),
         }];
 
         let out_path = std::env::temp_dir().join(format!(

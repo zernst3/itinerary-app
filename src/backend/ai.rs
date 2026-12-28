@@ -230,6 +230,10 @@ pub mod ai_client {
                             "type": "STRING",
                             "description": "Optional concise private trip-planning summary amalgamating any existing trip context with new high-level plans the traveler shared (e.g. 'In Europe until 2027-03-01, bouncing between Italy, Austria, and Poland'). Empty string if no new planning context was shared."
                         },
+                        "parent_trip_name": {
+                            "type": "STRING",
+                            "description": "Optional name or ID of an existing parent trip if the traveler explicitly states this trip is a sub-trip inside it (e.g. 'Europe Winter 2026 is the parent trip for this trip'). Empty string otherwise."
+                        },
                         "reason": {
                             "type": "STRING",
                             "description": "Brief 1-sentence reason explaining why this is your #1 recommendation."
@@ -1230,6 +1234,7 @@ pub mod ai_client {
                 ai_context: String::new(),
                 share_token: String::new(),
                 share_hide_private_notes: true,
+                parent_trip_id: String::new(),
             };
             let recent_trip = Trip {
                 id: "recent-2026".to_owned(),
@@ -1240,6 +1245,7 @@ pub mod ai_client {
                 ai_context: String::new(),
                 share_token: String::new(),
                 share_hide_private_notes: true,
+                parent_trip_id: String::new(),
             };
             let undated_trip = Trip {
                 id: "new-trip".to_owned(),
@@ -1250,6 +1256,7 @@ pub mod ai_client {
                 ai_context: String::new(),
                 share_token: String::new(),
                 share_hide_private_notes: true,
+                parent_trip_id: String::new(),
             };
 
             let mk_event = |id: &str, trip_id: &str, start: Option<DateTime<Utc>>| ItineraryEvent {

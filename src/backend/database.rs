@@ -167,6 +167,7 @@ pub mod server_db {
                     ai_context: String::new(),
                     share_token: String::new(),
                     share_hide_private_notes: true,
+                    parent_trip_id: String::new(),
                 });
             }
             let fallback_trip_id = initial_data
@@ -697,6 +698,7 @@ pub mod server_db {
                 auth: "a1".to_owned(),
                 label: "Pixel Admin".to_owned(),
                 created_at: chrono::Utc::now().to_rfc3339(),
+                trip_id: None,
             })
             .await
             .unwrap();
@@ -709,6 +711,7 @@ pub mod server_db {
                 auth: "a1".to_owned(),
                 label: "Pixel Family".to_owned(),
                 created_at: chrono::Utc::now().to_rfc3339(),
+                trip_id: None,
             })
             .await
             .unwrap();
@@ -722,6 +725,7 @@ pub mod server_db {
                 auth: "a2".to_owned(),
                 label: "Pixel Admin Refreshed".to_owned(),
                 created_at: chrono::Utc::now().to_rfc3339(),
+                trip_id: None,
             })
             .await
             .unwrap();
