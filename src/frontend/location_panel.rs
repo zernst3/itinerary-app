@@ -56,17 +56,47 @@ fn configure_pinger_js(enabled: bool, interval_min: u32, token: &str, send_now: 
         localStorage.setItem('itin_loc_ping_interval_min', String({interval_min}));
     }} catch (_) {{}}
 
+    const tok = '{tok_escaped}';
+    const bgGeo = window.Capacitor && window.Capacitor.Plugins ? window.Capacitor.Plugins.BackgroundGeolocation : null;
+
+    const authHeaders = (json) => {{
+        const h = {{}};
+        if (json) h['Content-Type'] = 'application/json';
+        if (tok) h['Authorization'] = 'Bearer ' + tok;
+        return h;
+    }};
+
+    const fetchTransitWindow = async () => {{
+        try {{
+            const resp = await fetch('/api/admin/transit-window', {{ headers: authHeaders(false) }});
+            if (!resp.ok) return {{ active: false, event_title: null }};
+            return await resp.json();
+        }} catch (_) {{
+            return {{ active: false, event_title: null }};
+        }}
+    }};
+
+    const stopNativeWatcher = async () => {{
+        if (window.__itinLocPing && window.__itinLocPing.watcherId && bgGeo && typeof bgGeo.removeWatcher === 'function') {{
+            try {{ await bgGeo.removeWatcher({{ id: window.__itinLocPing.watcherId }}); }} catch (_) {{}}
+            window.__itinLocPing.watcherId = null;
+        }}
+    }};
+
     const postCoords = async (lat, lon) => {{
-        const headers = {{ 'Content-Type': 'application/json' }};
-        const tok = '{tok_escaped}';
-        if (tok) headers['Authorization'] = 'Bearer ' + tok;
         const resp = await fetch('/api/admin/location-ping', {{
             method: 'POST',
-            headers,
+            headers: authHeaders(true),
             body: JSON.stringify({{ lat, lon }})
         }});
         if (!resp.ok) {{
             return 'ERR:Location ping failed (HTTP ' + resp.status + ').';
+        }}
+        let data = null;
+        try {{ data = await resp.json(); }} catch (_) {{}}
+        // Auto-shutdown Android GPS foreground service as soon as the Drive/Train/Bus window ends
+        if (data && data.transit_active === false) {{
+            await stopNativeWatcher();
         }}
         const stamp = new Date().toLocaleTimeString([], {{ hour: 'numeric', minute: '2-digit' }});
         const summary = stamp + ' (' + lat.toFixed(3) + ', ' + lon.toFixed(3) + ')';
@@ -92,55 +122,82 @@ fn configure_pinger_js(enabled: bool, interval_min: u32, token: &str, send_now: 
     }};
 
     // Clear any previous timer/listener/native watcher before re-registering
-    const bgGeo = window.Capacitor && window.Capacitor.Plugins ? window.Capacitor.Plugins.BackgroundGeolocation : null;
     if (window.__itinLocPing) {{
         if (window.__itinLocPing.timer) clearInterval(window.__itinLocPing.timer);
+        if (window.__itinLocPing.standbyTimer) clearInterval(window.__itinLocPing.standbyTimer);
         if (window.__itinLocPing.visHandler) {{
             document.removeEventListener('visibilitychange', window.__itinLocPing.visHandler);
         }}
-        if (window.__itinLocPing.watcherId && bgGeo && typeof bgGeo.removeWatcher === 'function') {{
-            try {{ await bgGeo.removeWatcher({{ id: window.__itinLocPing.watcherId }}); }} catch (_) {{}}
-        }}
+        await stopNativeWatcher();
         window.__itinLocPing = null;
     }}
 
+    let windowStatus = {{ active: false, event_title: null }};
     if ({en}) {{
         const intervalMs = {interval_min} * 60 * 1000;
-        let watcherId = null;
-        if (bgGeo && typeof bgGeo.addWatcher === 'function') {{
-            try {{
-                watcherId = await bgGeo.addWatcher(
-                    {{
-                        backgroundMessage: 'Silently updating your transit route location',
-                        backgroundTitle: "Zach's Itinerary · Transit",
-                        requestPermissions: true,
-                        stale: false,
-                        distanceFilter: 150
-                    }},
-                    (location, error) => {{
-                        if (error || !location) return;
-                        let lastMs = 0;
-                        try {{ lastMs = parseInt(localStorage.getItem('itin_loc_ping_last_ms') || '0', 10) || 0; }} catch (_) {{}}
-                        if (Date.now() - lastMs >= intervalMs) {{
-                            postCoords(location.latitude, location.longitude).catch(() => {{}});
+        const state = {{ timer: null, standbyTimer: null, visHandler: null, watcherId: null }};
+        window.__itinLocPing = state;
+
+        const syncGpsToTransitWindow = async () => {{
+            const win = await fetchTransitWindow();
+            windowStatus = win;
+            if (!win || !win.active) {{
+                // Outside Drive/Train/Bus: physically stop Android GPS watcher (0% GPS battery)
+                await stopNativeWatcher();
+                return false;
+            }}
+            if (!state.watcherId && bgGeo && typeof bgGeo.addWatcher === 'function') {{
+                try {{
+                    state.watcherId = await bgGeo.addWatcher(
+                        {{
+                            backgroundMessage: 'Silently updating your transit route location',
+                            backgroundTitle: "Zach's Itinerary · Transit",
+                            requestPermissions: true,
+                            stale: false,
+                            distanceFilter: 150
+                        }},
+                        (location, error) => {{
+                            if (error || !location) return;
+                            let lastMs = 0;
+                            try {{ lastMs = parseInt(localStorage.getItem('itin_loc_ping_last_ms') || '0', 10) || 0; }} catch (_) {{}}
+                            if (Date.now() - lastMs >= intervalMs) {{
+                                postCoords(location.latitude, location.longitude).catch(() => {{}});
+                            }}
                         }}
-                    }}
-                );
-            }} catch (_) {{}}
-        }}
-        const timer = setInterval(() => {{
-            if (!document.hidden) sendPing().catch(() => {{}});
-        }}, intervalMs);
-        const visHandler = () => {{
+                    );
+                }} catch (_) {{}}
+            }}
+            return true;
+        }};
+
+        await syncGpsToTransitWindow();
+
+        state.timer = setInterval(async () => {{
             if (document.hidden) return;
+            const active = await syncGpsToTransitWindow();
+            if (active) {{
+                sendPing().catch(() => {{}});
+            }}
+        }}, intervalMs);
+
+        // Lightweight non-GPS standby check every 5 min while app is open so GPS wakes when transit starts
+        state.standbyTimer = setInterval(() => {{
+            if (!document.hidden) {{
+                syncGpsToTransitWindow().catch(() => {{}});
+            }}
+        }}, 5 * 60 * 1000);
+
+        state.visHandler = async () => {{
+            if (document.hidden) return;
+            const active = await syncGpsToTransitWindow();
+            if (!active) return;
             let lastMs = 0;
             try {{ lastMs = parseInt(localStorage.getItem('itin_loc_ping_last_ms') || '0', 10) || 0; }} catch (_) {{}}
             if (Date.now() - lastMs >= intervalMs) {{
                 sendPing().catch(() => {{}});
             }}
         }};
-        document.addEventListener('visibilitychange', visHandler);
-        window.__itinLocPing = {{ timer, visHandler, watcherId }};
+        document.addEventListener('visibilitychange', state.visHandler);
     }}
 
     if ({now}) {{
@@ -150,6 +207,12 @@ fn configure_pinger_js(enabled: bool, interval_min: u32, token: &str, send_now: 
             const msg = e && e.message ? e.message : 'Location permission denied or unavailable.';
             return 'ERR:' + msg;
         }}
+    }}
+    if ({en}) {{
+        if (windowStatus && windowStatus.active) {{
+            return 'ACTIVE:' + (windowStatus.event_title || 'Active transit');
+        }}
+        return 'STANDBY';
     }}
     return 'SAVED';
 }})();"#
@@ -212,6 +275,15 @@ pub fn SilentLocationPanel() -> Element {
                     banner.set(Some(Ok(format!(
                         "Silent location updated at {summary} (no family notification sent)."
                     ))));
+                } else if let Some(title) = s.strip_prefix("ACTIVE:") {
+                    banner.set(Some(Ok(format!(
+                        "GPS active for \"{title}\" — will auto-stop when you arrive."
+                    ))));
+                } else if s == "STANDBY" {
+                    banner.set(Some(Ok(
+                        "GPS standby (0% GPS battery) — will auto-start only during Drive / Train / Bus events."
+                            .to_owned(),
+                    )));
                 } else if let Some(err) = s.strip_prefix("ERR:") {
                     banner.set(Some(Err(err.to_owned())));
                 } else if !next_enabled {
@@ -227,7 +299,8 @@ pub fn SilentLocationPanel() -> Element {
         let next = !*enabled.read();
         let iv = *interval_min.read();
         enabled.set(next);
-        run_pinger(next, iv, next).await;
+        // Never force an immediate GPS fix on toggle — let the transit window gate it.
+        run_pinger(next, iv, false).await;
     };
 
     let on_interval_change = move |evt: FormEvent| async move {
@@ -286,9 +359,9 @@ pub fn SilentLocationPanel() -> Element {
             }
             p { class: "muted-line", style: "margin-bottom: 0.6rem;",
                 if native_mode {
-                    "Running inside your personal Android app — native background GPS stays active while Google Maps is open or the screen is locked. Strictly silent (zero family notifications)."
+                    "Running inside your personal Android app — native background GPS automatically activates ONLY during Drive / Train / Bus events and shuts off completely outside them (0% GPS battery). Strictly silent (zero family notifications)."
                 } else {
-                    "Silently updates your position on the family viewer's Drive / Train / Bus route map without sending push notifications. For screen-off / Google Maps background updates, install your personal Android app below."
+                    "Silently updates your position on the family viewer's Drive / Train / Bus route map only during active ground-transit events, without sending push notifications. For screen-off / Google Maps background updates, install your personal Android app below."
                 }
             }
             div { style: "display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap; margin-bottom: 0.6rem;",
