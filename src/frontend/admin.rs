@@ -558,6 +558,14 @@ pub fn Admin() -> Element {
                     status_msg.set(Some(format!("Created trip '{}'.", created.name)));
                     spawn(fetch_admin_events());
                 },
+                on_share_updated: move |_msg: String| {
+                    spawn(async move {
+                        let tok = get_token();
+                        if let Ok(list) = api::get_json_authed::<Vec<Trip>>("/api/trips", tok.as_deref()).await {
+                            trips.set(list);
+                        }
+                    });
+                },
             }
 
             CheckInPanel {

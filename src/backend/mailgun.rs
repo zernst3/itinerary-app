@@ -489,6 +489,8 @@ pub mod mailgun_webhook {
                         end_date: String::new(),
                         notes: String::new(),
                         ai_context: String::new(),
+                        share_token: String::new(),
+                        share_hide_private_notes: true,
                     });
                     renamed.name = desired_name.clone();
                     if !td.start_date.trim().is_empty() {
@@ -509,6 +511,8 @@ pub mod mailgun_webhook {
                         end_date: td.end_date.trim().to_owned(),
                         notes: String::new(),
                         ai_context: td.ai_context_update.trim().to_owned(),
+                        share_token: String::new(),
+                        share_hide_private_notes: true,
                     }
                 };
 

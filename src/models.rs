@@ -126,6 +126,38 @@ pub struct Trip {
     /// prompts to judge trip continuity and NEVER published to the family page.
     #[serde(default)]
     pub ai_context: String,
+    /// Optional 256-bit hex capability token for sharing ONLY this trip via
+    /// `/trip/{share_token}` without requiring the master family access key.
+    /// Empty string means link sharing is disabled. NEVER published in snapshots.
+    #[serde(default)]
+    pub share_token: String,
+    /// When `true`, `/api/shared/{token}` strips `booking_ref` and `details`
+    /// (confirmation codes, lockbox PINs, host phone numbers) from shared events.
+    #[serde(default = "default_true")]
+    pub share_hide_private_notes: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Request body for `POST /api/admin/trips/{id}/share`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShareTripRequest {
+    /// `"enable"` | `"regenerate"` | `"revoke"`
+    pub action: String,
+    /// Optional override for whether booking refs & private notes are hidden.
+    #[serde(default)]
+    pub hide_private_notes: Option<bool>,
+}
+
+/// Response body for `POST /api/admin/trips/{id}/share`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShareTripResponse {
+    pub trip_id: String,
+    pub share_token: String,
+    pub share_path: String,
+    pub hide_private_notes: bool,
 }
 
 /// A single travel itinerary event carrying full Who / What / Where / When
