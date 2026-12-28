@@ -1926,8 +1926,97 @@ pub mod server {
         }))
     }
 
+    /// Ground-transit window status returned to the admin device so Android's
+    /// native `BackgroundGeolocation` watcher only runs during active
+    /// Drive / Train / Bus events and shuts down completely (0% GPS battery)
+    /// outside them.
+    #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+    pub struct GroundTransitWindowStatus {
+        pub active: bool,
+        pub event_id: Option<String>,
+        pub event_title: Option<String>,
+        pub event_type: Option<String>,
+        pub next_start_utc: Option<String>,
+    }
+
+    /// Evaluate whether the traveler is currently inside a ground-transit
+    /// (Drive / Train / Bus) event window, with a 15-minute pre-departure and
+    /// post-arrival grace buffer. Immediately becomes inactive once the event
+    /// is marked `Arrived` or `Canceled`.
+    #[must_use]
+    pub fn evaluate_ground_transit_window(
+        events: &[ItineraryEvent],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> GroundTransitWindowStatus {
+        use crate::models::{CheckInStatus, EventStatus, EventType};
+        let grace = chrono::Duration::minutes(15);
+        let default_dur = chrono::Duration::hours(2);
+
+        let mut active_match: Option<(chrono::DateTime<chrono::Utc>, &ItineraryEvent)> = None;
+        let mut next_start: Option<chrono::DateTime<chrono::Utc>> = None;
+
+        for ev in events {
+            if !matches!(
+                ev.event_type,
+                EventType::Car | EventType::Train | EventType::Transit
+            ) {
+                continue;
+            }
+            if ev.status == EventStatus::Canceled || ev.check_in_status == CheckInStatus::Arrived {
+                continue;
+            }
+            let Some(start) = ev.start_time else {
+                continue;
+            };
+            let end = ev
+                .check_in_eta
+                .or(ev.end_time)
+                .unwrap_or_else(|| start + default_dur);
+            let win_start = start - grace;
+            let win_end = end + grace;
+            if now >= win_start && now <= win_end {
+                if active_match.is_none_or(|(prev_start, _)| start < prev_start) {
+                    active_match = Some((start, ev));
+                }
+            } else if win_start > now && next_start.is_none_or(|prev| win_start < prev) {
+                next_start = Some(win_start);
+            }
+        }
+
+        if let Some((_, ev)) = active_match {
+            GroundTransitWindowStatus {
+                active: true,
+                event_id: Some(ev.id.clone()),
+                event_title: Some(ev.title.clone()),
+                event_type: Some(format!("{:?}", ev.event_type)),
+                next_start_utc: next_start.map(|t| t.to_rfc3339()),
+            }
+        } else {
+            GroundTransitWindowStatus {
+                active: false,
+                event_id: None,
+                event_title: None,
+                event_type: None,
+                next_start_utc: next_start.map(|t| t.to_rfc3339()),
+            }
+        }
+    }
+
+    async fn admin_transit_window_handler(
+        headers: axum::http::HeaderMap,
+        State(db): State<Arc<dyn ItineraryDb>>,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let events = db.get_events().await.unwrap_or_default();
+        let status = evaluate_ground_transit_window(&events, chrono::Utc::now());
+        Json(status).into_response()
+    }
+
     async fn admin_location_ping_handler(
         headers: axum::http::HeaderMap,
+        State(db): State<Arc<dyn ItineraryDb>>,
         axum::Extension(store): axum::Extension<LiveLocationStore>,
         Json(req): Json<LocationPingRequest>,
     ) -> axum::response::Response {
@@ -1942,10 +2031,12 @@ pub mod server {
             return (StatusCode::BAD_REQUEST, "Invalid lat/lon coordinates").into_response();
         }
         let now = chrono::Utc::now();
+        let events = db.get_events().await.unwrap_or_default();
+        let window = evaluate_ground_transit_window(&events, now);
         let entry = StoredLiveLocation {
             lat: req.lat,
             lon: req.lon,
-            event_id: req.event_id,
+            event_id: req.event_id.or(window.event_id.clone()),
             updated_at_utc: now.to_rfc3339(),
             recorded_at: now,
         };
@@ -1955,6 +2046,8 @@ pub mod server {
         Json(serde_json::json!({
             "ok": true,
             "updated_at_utc": entry.updated_at_utc,
+            "transit_active": window.active,
+            "event_title": window.event_title,
         }))
         .into_response()
     }
@@ -2119,6 +2212,10 @@ pub mod server {
             .route("/api/admin/android-apk", get(admin_android_apk_handler))
             .route("/api/admin/replies", get(admin_replies_handler))
             .route("/api/admin/notifications", get(admin_notifications_handler))
+            .route(
+                "/api/admin/transit-window",
+                get(admin_transit_window_handler),
+            )
             .route(
                 "/api/admin/location-ping",
                 post(admin_location_ping_handler),
@@ -2959,6 +3056,140 @@ pub mod server {
                 Some(format!("/api/postcard/{tok2}.jpg").as_str())
             );
             let _ = std::fs::remove_dir_all(tmp_dir);
+        }
+
+        #[tokio::test]
+        async fn ground_transit_window_activates_only_during_drive_train_bus_events() {
+            use crate::models::{CheckInStatus, EventStatus, EventType};
+            use tower::ServiceExt;
+
+            let now = chrono::Utc::now();
+            let make_ev = |id: &str,
+                           title: &str,
+                           ty: EventType,
+                           start_off_min: i64,
+                           end_off_min: i64,
+                           ci: CheckInStatus| ItineraryEvent {
+                id: id.to_owned(),
+                trip_id: "t-1".to_owned(),
+                title: title.to_owned(),
+                start_time: Some(now + chrono::Duration::minutes(start_off_min)),
+                end_time: Some(now + chrono::Duration::minutes(end_off_min)),
+                timezone: "America/New_York".to_owned(),
+                end_timezone: String::new(),
+                location_name: String::new(),
+                address: String::new(),
+                city: String::new(),
+                provider: String::new(),
+                who: String::new(),
+                booking_ref: String::new(),
+                tracking_number: String::new(),
+                tracking_url: String::new(),
+                details: String::new(),
+                event_type: ty,
+                source: "manual".to_owned(),
+                status: EventStatus::Scheduled,
+                status_note: String::new(),
+                check_in_status: ci,
+                check_in_eta: None,
+                last_reminded_at: None,
+                reminder_count: 0,
+                postcard_token: String::new(),
+                postcard_image: String::new(),
+                postcard_caption: String::new(),
+                postcard_taken_at: None,
+            };
+
+            // 1. Flight or Accommodation active right now -> GPS stays OFF (active = false)
+            let non_ground = vec![
+                make_ev(
+                    "f1",
+                    "Flight JFK->FCO",
+                    EventType::Flight,
+                    -30,
+                    120,
+                    CheckInStatus::Pending,
+                ),
+                make_ev(
+                    "s1",
+                    "Stay in Rome",
+                    EventType::Accommodation,
+                    -60,
+                    1440,
+                    CheckInStatus::Pending,
+                ),
+            ];
+            let st = evaluate_ground_transit_window(&non_ground, now);
+            assert!(!st.active, "flights and stays must not wake ground GPS");
+
+            // 2. Active Car / Train / Transit within window -> GPS active
+            let active_drive = vec![make_ev(
+                "c1",
+                "Drive Charleston -> Savannah",
+                EventType::Car,
+                -10,
+                90,
+                CheckInStatus::Pending,
+            )];
+            let st2 = evaluate_ground_transit_window(&active_drive, now);
+            assert!(st2.active);
+            assert_eq!(st2.event_id.as_deref(), Some("c1"));
+
+            // 3. Once traveler marks Arrived -> GPS shuts off immediately even if scheduled end is future
+            let arrived_drive = vec![make_ev(
+                "c1",
+                "Drive Charleston -> Savannah",
+                EventType::Car,
+                -10,
+                90,
+                CheckInStatus::Arrived,
+            )];
+            assert!(!evaluate_ground_transit_window(&arrived_drive, now).active);
+
+            // 4. HTTP /api/admin/transit-window + /api/admin/location-ping return transit_active
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_transit_win_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            db.save_event(active_drive[0].clone()).await.unwrap();
+            let router = build_api_router(db);
+
+            let resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/admin/transit-window")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["active"], true);
+            assert_eq!(json["event_id"], "c1");
+
+            let ping_resp = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/location-ping")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(r#"{"lat":32.78,"lon":-79.93}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ping_resp.status(), StatusCode::OK);
+            let ping_body = axum::body::to_bytes(ping_resp.into_body(), 8192)
+                .await
+                .unwrap();
+            let ping_json: serde_json::Value = serde_json::from_slice(&ping_body).unwrap();
+            assert_eq!(ping_json["transit_active"], true);
+            let _ = std::fs::remove_file(tmp);
         }
     }
 }
