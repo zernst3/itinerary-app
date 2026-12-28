@@ -552,14 +552,14 @@
 
       // Great-circle flight arc + distance-adaptive camera altitude & orbit pacing
       const { from, to, progress } = this.flightConfig;
-      const vStart = latLonToVec3(from.lat, from.lon, R + 0.05);
-      const vEnd = latLonToVec3(to.lat, to.lon, R + 0.05);
-      const fromUnit = vStart.clone().normalize();
-      const toUnit = vEnd.clone().normalize();
+      const rawStart = latLonToVec3(from.lat, from.lon, R);
+      const rawEnd = latLonToVec3(to.lat, to.lon, R);
+      const fromUnit = rawStart.clone().normalize();
+      const toUnit = rawEnd.clone().normalize();
 
       // Distance-adaptive camera altitude: compute surface distance directly from flight chord length
       // so short flights (LGA->CHS) zoom right down close to the East Coast while long-haul flights pull back!
-      const dist = vStart.distanceTo(vEnd);
+      const dist = rawStart.distanceTo(rawEnd);
       const surfaceDist = Math.max(1.35, Math.min(9.8, dist * 1.45));
       const zoomFrac = (surfaceDist - 1.35) / (9.8 - 1.35); // 0 = closest regional, 1 = ultra-long-haul
       const camZ = R + surfaceDist;
@@ -569,10 +569,17 @@
       this.camera.lookAt(0, 0, 0);
       this.camera.updateProjectionMatrix();
 
-      // True spherical great-circle flight arc (SLERP + smooth sine altitude arch)
-      // Guarantees the flight path NEVER dips underground inside the globe, even on 80-170° ultra-long-haul routes!
+      // Keep pins, flight arc, and airplane tightly hugged to the globe surface
+      // (scaled by zoomFrac) so 3D oblique viewing parallax does NOT shift the
+      // airplane over the wrong state as the globe rotates!
+      const baseAlt = 0.015 + zoomFrac * 0.025;
+      const vStart = fromUnit.clone().multiplyScalar(R + baseAlt);
+      const vEnd = toUnit.clone().multiplyScalar(R + baseAlt);
+
+      // True spherical great-circle flight arc (SLERP + low surface-hugging sine arch)
+      // Guarantees the flight path NEVER dips underground while keeping parallax minimal.
       const arcAngle = Math.acos(Math.max(-1, Math.min(1, fromUnit.dot(toUnit))));
-      const arcLift = Math.max(0.14, dist * 0.14);
+      const arcLift = 0.008 + zoomFrac * 0.055;
       const sampleFlightArc = (f) => {
         const clamped = Math.max(0, Math.min(1, f));
         let dir;
@@ -584,7 +591,7 @@
           const w2 = Math.sin(clamped * arcAngle) / sinA;
           dir = fromUnit.clone().multiplyScalar(w1).add(toUnit.clone().multiplyScalar(w2)).normalize();
         }
-        const alt = R + 0.055 + Math.sin(Math.PI * clamped) * arcLift;
+        const alt = R + baseAlt + Math.sin(Math.PI * clamped) * arcLift;
         return dir.multiplyScalar(alt);
       };
 
@@ -594,10 +601,10 @@
       const arcGeo = new THREE.BufferGeometry().setFromPoints(arcPts);
       globeGroup.add(new THREE.Line(arcGeo, new THREE.LineBasicMaterial({ color: 0xf2a93b, transparent: true, opacity: 0.95 })));
 
-      // Scale origin/destination pins and airplane directly with camera altitude
-      // so close-up regional flights (LGA->CHS) show crisp small pinpoints instead of giant spheres!
-      const pinRadius = 0.014 + zoomFrac * 0.085;
-      const planeScale = 0.24 + zoomFrac * 0.72;
+      // Scale origin/destination pins and airplane tightly with camera altitude
+      // so the plane icon is crisp and accurately pinpoints the state/city underneath.
+      const pinRadius = 0.011 + zoomFrac * 0.065;
+      const planeScale = 0.14 + zoomFrac * 0.44;
       const pinGeo = new THREE.SphereGeometry(pinRadius, 14, 14);
       const pinMat = new THREE.MeshBasicMaterial({ color: 0x5eead4 });
       const p1 = new THREE.Mesh(pinGeo, pinMat);
@@ -606,7 +613,7 @@
       p2.position.copy(vEnd);
       globeGroup.add(p1, p2);
 
-      // Crisp city/country labels hovering just above the origin & destination circles
+      // Compact city/country labels hugged close to the origin & destination circles
       const makePinLabel = (text, anchorVec, accentHex) => {
         if (!text) return null;
         const c = document.createElement('canvas');
@@ -634,11 +641,11 @@
         tex.colorSpace = THREE.SRGBColorSpace;
         const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: true, depthWrite: false });
         const sprite = new THREE.Sprite(mat);
-        const labelH = 0.072 + zoomFrac * 0.30;
+        const labelH = 0.048 + zoomFrac * 0.20;
         const labelW = labelH * (c.width / c.height);
         sprite.scale.set(labelW, labelH, 1);
-        const lift = pinRadius * 2.1 + labelH * 0.55;
-        sprite.position.copy(anchorVec).normalize().multiplyScalar(R + 0.05 + lift);
+        const lift = pinRadius * 1.4 + labelH * 0.42;
+        sprite.position.copy(anchorVec).normalize().multiplyScalar(R + baseAlt + lift);
         return sprite;
       };
       const lbl1 = makePinLabel(from.label, vStart, '#5eead4');
