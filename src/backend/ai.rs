@@ -1228,6 +1228,8 @@ pub mod ai_client {
                 end_date: "2025-04-15".to_owned(),
                 notes: String::new(),
                 ai_context: String::new(),
+                share_token: String::new(),
+                share_hide_private_notes: true,
             };
             let recent_trip = Trip {
                 id: "recent-2026".to_owned(),
@@ -1236,6 +1238,8 @@ pub mod ai_client {
                 end_date: "2026-08-10".to_owned(),
                 notes: String::new(),
                 ai_context: String::new(),
+                share_token: String::new(),
+                share_hide_private_notes: true,
             };
             let undated_trip = Trip {
                 id: "new-trip".to_owned(),
@@ -1244,6 +1248,8 @@ pub mod ai_client {
                 end_date: String::new(),
                 notes: String::new(),
                 ai_context: String::new(),
+                share_token: String::new(),
+                share_hide_private_notes: true,
             };
 
             let mk_event = |id: &str, trip_id: &str, start: Option<DateTime<Utc>>| ItineraryEvent {

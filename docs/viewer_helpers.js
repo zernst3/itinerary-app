@@ -336,12 +336,23 @@
     };
   }
 
+  /**
+   * Extract a 64-hex-char capability share token from a `/trip/<token>` path.
+   * Returns `null` for `/` or any malformed path.
+   */
+  function extractShareTokenFromPath(pathname) {
+    if (!pathname || typeof pathname !== 'string') return null;
+    const m = pathname.match(/^\/trip\/([0-9a-fA-F]{64})\/?$/);
+    return m ? m[1] : null;
+  }
+
   return {
     localDateParts,
     buildDateScopedFlightLink,
     tzOffsetMinutesAt,
     formatRelativeOffset,
     extractEventIdFromUrl,
+    extractShareTokenFromPath,
     countUnreadNotices,
     paginateNotifications,
     buildEmbeddedMapUrl,

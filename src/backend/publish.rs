@@ -220,6 +220,8 @@ pub fn publish_encrypted_snapshot_with_calendar(
             end_date: t.end_date.clone(),
             notes: strip_sensitive_travel_pii(t.notes.trim()),
             ai_context: String::new(),
+            share_token: String::new(),
+            share_hide_private_notes: true,
         })
         .collect();
 
@@ -330,6 +332,8 @@ mod tests {
             end_date: "2026-10-05".to_owned(),
             notes: "Reach me on WhatsApp".to_owned(),
             ai_context: "Private AI planning context".to_owned(),
+            share_token: String::new(),
+            share_hide_private_notes: true,
         }];
 
         let out_path = std::env::temp_dir().join(format!(

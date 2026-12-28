@@ -6,8 +6,8 @@
   <meta name="robots" content="noindex, nofollow" />
   <title>Live Travel Itinerary</title>
   <meta name="theme-color" content="#003135" />
-  <link rel="manifest" href="./manifest.json" />
-  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
@@ -537,6 +537,16 @@
     }
     .hidden { display: none; }
     .gate-card { max-width: 420px; margin: 4rem auto; }
+    body.shared-trip-mode #cal-sub-btn,
+    body.shared-trip-mode #notif-bell-btn,
+    body.shared-trip-mode #family-name-btn,
+    body.shared-trip-mode #notify-btn,
+    body.shared-trip-mode #header-admin-link,
+    body.shared-trip-mode #lock-btn,
+    body.shared-trip-mode #trip-filter,
+    body.shared-trip-mode .checkin-reply-bar {
+      display: none !important;
+    }
   </style>
 </head>
 <body>
@@ -642,8 +652,8 @@
     </div>
   </div>
 
-  <script src="calendar.js"></script>
-  <script src="viewer_helpers.js"></script>
+  <script src="/calendar.js"></script>
+  <script src="/viewer_helpers.js"></script>
   <script>
     const STORAGE_KEY = 'itinerary_viewer_passphrase';
     let decryptedPayload = null;
@@ -1941,7 +1951,45 @@
       }
     });
 
+    async function tryLoadSharedTrip(shareToken) {
+      document.body.classList.add('shared-trip-mode');
+      const errEl = document.getElementById('gate-error');
+      const formEl = document.getElementById('unlock-form');
+      const adminLink = document.getElementById('gate-admin-link');
+      if (formEl) formEl.classList.add('hidden');
+      if (adminLink) adminLink.classList.add('hidden');
+      try {
+        const res = await fetch('/api/shared/' + encodeURIComponent(shareToken) + '?t=' + Date.now(), {
+          cache: 'no-store'
+        });
+        if (!res.ok) {
+          throw new Error('This shared trip link is invalid or has been revoked.');
+        }
+        const data = await res.json();
+        decryptedPayload = data;
+        if (Array.isArray(data.trips) && data.trips.length > 0 && data.trips[0].id) {
+          currentTrip = data.trips[0].id;
+        }
+        document.getElementById('gate').classList.add('hidden');
+        document.getElementById('app').classList.remove('hidden');
+        renderAll();
+      } catch (e) {
+        if (errEl) {
+          errEl.textContent = (e && e.message) ? e.message : 'This shared trip link is invalid or has been revoked.';
+          errEl.classList.remove('hidden');
+        }
+      }
+    }
+
     (function init() {
+      const shareToken = window.ViewerHelpers && typeof window.ViewerHelpers.extractShareTokenFromPath === 'function'
+        ? window.ViewerHelpers.extractShareTokenFromPath(window.location.pathname)
+        : null;
+      if (shareToken) {
+        tryLoadSharedTrip(shareToken);
+        setInterval(() => { if (decryptedPayload) renderAll(); }, 60000);
+        return;
+      }
       const gateAdminLink = document.getElementById('gate-admin-link');
       if (gateAdminLink && localStorage.getItem('itinerary_jwt')) {
         gateAdminLink.href = '/admin';

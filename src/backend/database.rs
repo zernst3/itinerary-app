@@ -165,6 +165,8 @@ pub mod server_db {
                     end_date: String::new(),
                     notes: initial_data.notes.clone(),
                     ai_context: String::new(),
+                    share_token: String::new(),
+                    share_hide_private_notes: true,
                 });
             }
             let fallback_trip_id = initial_data

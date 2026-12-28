@@ -616,6 +616,13 @@ pub mod server {
         trip.name = trip.name.trim().to_owned();
         if trip.id.trim().is_empty() {
             trip.id = format!("trip-{}", uuid::Uuid::new_v4());
+        } else if let Ok(existing_trips) = db.get_trips().await {
+            if let Some(prev) = existing_trips.into_iter().find(|t| t.id == trip.id) {
+                if trip.share_token.is_empty() && !prev.share_token.is_empty() {
+                    trip.share_token = prev.share_token;
+                    trip.share_hide_private_notes = prev.share_hide_private_notes;
+                }
+            }
         }
         match db.save_trip(trip.clone()).await {
             Ok(()) => {
@@ -1838,6 +1845,209 @@ pub mod server {
         (StatusCode::OK, "ok")
     }
 
+    fn generate_share_token() -> String {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0u8; 32];
+        let _ = SystemRandom::new().fill(&mut bytes);
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn is_valid_share_token(token: &str) -> bool {
+        token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    /// Constant-time string equality for capability tokens so timing cannot
+    /// leak prefix matches.
+    fn ct_eq(a: &str, b: &str) -> bool {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        if ab.len() != bb.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in ab.iter().zip(bb.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    /// Admin endpoint: enable, regenerate, or revoke the single-trip capability
+    /// URL for trip `{id}` (`POST /api/admin/trips/{id}/share`).
+    async fn admin_share_trip_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Path(id): Path<String>,
+        Json(req): Json<crate::models::ShareTripRequest>,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let Ok(trips) = db.get_trips().await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
+        };
+        let Some(mut trip) = trips.into_iter().find(|t| t.id == id) else {
+            return (StatusCode::NOT_FOUND, "Trip not found").into_response();
+        };
+        if let Some(hide) = req.hide_private_notes {
+            trip.share_hide_private_notes = hide;
+        }
+        match req.action.trim().to_ascii_lowercase().as_str() {
+            "enable" => {
+                if trip.share_token.is_empty() {
+                    trip.share_token = generate_share_token();
+                }
+            }
+            "regenerate" => {
+                trip.share_token = generate_share_token();
+            }
+            "revoke" => {
+                trip.share_token.clear();
+            }
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "action must be 'enable', 'regenerate', or 'revoke'",
+                )
+                    .into_response();
+            }
+        }
+        if let Err(e) = db.save_trip(trip.clone()).await {
+            tracing::error!("Failed to save trip share state: {e:?}");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
+        }
+        let share_path = if trip.share_token.is_empty() {
+            String::new()
+        } else {
+            format!("/trip/{}", trip.share_token)
+        };
+        Json(crate::models::ShareTripResponse {
+            trip_id: trip.id,
+            share_token: trip.share_token,
+            share_path,
+            hide_private_notes: trip.share_hide_private_notes,
+        })
+        .into_response()
+    }
+
+    /// Public capability-URL data endpoint (`GET /api/shared/{token}`): returns
+    /// ONLY the single trip matching `token` and its non-canceled scheduled
+    /// events, with zero master key required and strict privacy headers.
+    async fn shared_trip_data_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        Path(token): Path<String>,
+    ) -> axum::response::Response {
+        let no_index = [
+            (
+                header::HeaderName::from_static("x-robots-tag"),
+                header::HeaderValue::from_static("noindex, nofollow"),
+            ),
+            (
+                header::REFERRER_POLICY,
+                header::HeaderValue::from_static("no-referrer"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("private, no-store"),
+            ),
+        ];
+        if !is_valid_share_token(&token) {
+            return (StatusCode::NOT_FOUND, no_index, "Shared trip not found").into_response();
+        }
+        let Ok(trips) = db.get_trips().await else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                no_index,
+                "Database error",
+            )
+                .into_response();
+        };
+        let Some(trip) = trips
+            .into_iter()
+            .find(|t| !t.share_token.is_empty() && ct_eq(&t.share_token, &token))
+        else {
+            return (StatusCode::NOT_FOUND, no_index, "Shared trip not found").into_response();
+        };
+        let all_events = db.get_events().await.unwrap_or_default();
+        let mut scoped_events: Vec<ItineraryEvent> = all_events
+            .into_iter()
+            .filter(|e| {
+                e.trip_id == trip.id
+                    && e.status != crate::models::EventStatus::Canceled
+                    && e.start_time.is_some()
+            })
+            .map(|e| {
+                let mut clean = crate::backend::publish::sanitize_event_for_publish(&e);
+                if trip.share_hide_private_notes {
+                    clean.booking_ref.clear();
+                    clean.details.clear();
+                }
+                clean
+            })
+            .collect();
+        scoped_events.sort_by_key(|e| e.start_time);
+
+        let public_trip = Trip {
+            id: trip.id,
+            name: trip.name,
+            start_date: trip.start_date,
+            end_date: trip.end_date,
+            notes: if trip.share_hide_private_notes {
+                String::new()
+            } else {
+                crate::backend::scrub::strip_sensitive_travel_pii(trip.notes.trim())
+            },
+            ai_context: String::new(),
+            share_token: String::new(),
+            share_hide_private_notes: trip.share_hide_private_notes,
+        };
+        let traveler_name = std::env::var("TRAVELER_NAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Zach".to_owned());
+
+        let body = serde_json::json!({
+            "traveler_name": traveler_name,
+            "updated_at": chrono::Utc::now().to_rfc3339(),
+            "notes": "",
+            "trips": [public_trip],
+            "events": scoped_events,
+            "shared_mode": true,
+        });
+        (StatusCode::OK, no_index, Json(body)).into_response()
+    }
+
+    /// Serves the viewer HTML for `/trip/{token}` with strict privacy headers
+    /// and zero trip-specific metadata in the HTML `<head>` so messaging link
+    /// preview bots never see trip details.
+    async fn shared_trip_page_handler(Path(_token): Path<String>) -> axum::response::Response {
+        match tokio::fs::read("docs/index.html").await {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        header::HeaderValue::from_static("text/html; charset=utf-8"),
+                    ),
+                    (
+                        header::CACHE_CONTROL,
+                        header::HeaderValue::from_static("private, no-store"),
+                    ),
+                    (
+                        header::HeaderName::from_static("x-robots-tag"),
+                        header::HeaderValue::from_static("noindex, nofollow"),
+                    ),
+                    (
+                        header::REFERRER_POLICY,
+                        header::HeaderValue::from_static("no-referrer"),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => (StatusCode::NOT_FOUND, "Viewer page not found").into_response(),
+        }
+    }
+
     async fn family_viewer_html_handler() -> axum::response::Response {
         match tokio::fs::read("docs/index.html").await {
             Ok(bytes) => (
@@ -2123,6 +2333,8 @@ pub mod server {
             .route("/healthz", get(healthz_handler))
             .route("/", get(family_viewer_html_handler))
             .route("/index.html", get(family_viewer_html_handler))
+            .route("/trip/{token}", get(shared_trip_page_handler))
+            .route("/api/shared/{token}", get(shared_trip_data_handler))
             .route("/itinerary.enc.json", get(family_snapshot_json_handler))
             .route(
                 "/manifest.json",
@@ -2172,6 +2384,10 @@ pub mod server {
             .route(
                 "/api/trips",
                 get(get_trips_handler).post(upsert_trip_handler),
+            )
+            .route(
+                "/api/admin/trips/{id}/share",
+                post(admin_share_trip_handler),
             )
             .route(
                 "/api/notes",
@@ -3189,6 +3405,204 @@ pub mod server {
                 .unwrap();
             let ping_json: serde_json::Value = serde_json::from_slice(&ping_body).unwrap();
             assert_eq!(ping_json["transit_active"], true);
+            let _ = std::fs::remove_file(tmp);
+        }
+
+        #[tokio::test]
+        async fn share_trip_capability_url_scopes_single_trip_scrubs_notes_and_revokes() {
+            use crate::models::{CheckInStatus, EventStatus, EventType};
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_share_trip_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let now = chrono::Utc::now();
+
+            db.save_trip(Trip {
+                id: "trip-italy".to_owned(),
+                name: "Italy Trip".to_owned(),
+                start_date: "2026-12-28".to_owned(),
+                end_date: "2027-01-05".to_owned(),
+                notes: "Private trip note".to_owned(),
+                ai_context: "Secret AI context".to_owned(),
+                share_token: String::new(),
+                share_hide_private_notes: true,
+            })
+            .await
+            .unwrap();
+            db.save_trip(Trip {
+                id: "trip-secret".to_owned(),
+                name: "Other Trip".to_owned(),
+                start_date: "2027-02-01".to_owned(),
+                end_date: "2027-02-10".to_owned(),
+                notes: String::new(),
+                ai_context: String::new(),
+                share_token: String::new(),
+                share_hide_private_notes: true,
+            })
+            .await
+            .unwrap();
+
+            let mk_ev = |id: &str, trip_id: &str, title: &str| ItineraryEvent {
+                id: id.to_owned(),
+                trip_id: trip_id.to_owned(),
+                title: title.to_owned(),
+                start_time: Some(now + chrono::Duration::hours(2)),
+                end_time: Some(now + chrono::Duration::hours(5)),
+                timezone: "Europe/Rome".to_owned(),
+                end_timezone: String::new(),
+                location_name: "Rome".to_owned(),
+                address: "Via Roma 1".to_owned(),
+                city: "Rome".to_owned(),
+                provider: "Host".to_owned(),
+                who: String::new(),
+                booking_ref: "CONF-SECRET-99".to_owned(),
+                tracking_number: String::new(),
+                tracking_url: String::new(),
+                details: "Lockbox code 4491".to_owned(),
+                event_type: EventType::Accommodation,
+                source: "manual".to_owned(),
+                status: EventStatus::Scheduled,
+                status_note: String::new(),
+                check_in_status: CheckInStatus::Pending,
+                check_in_eta: None,
+                last_reminded_at: None,
+                reminder_count: 0,
+                postcard_token: String::new(),
+                postcard_image: String::new(),
+                postcard_caption: String::new(),
+                postcard_taken_at: None,
+            };
+            db.save_event(mk_ev("ev-italy-1", "trip-italy", "Stay in Rome"))
+                .await
+                .unwrap();
+            db.save_event(mk_ev(
+                "ev-other-1",
+                "trip-secret",
+                "Secret Other Trip Event",
+            ))
+            .await
+            .unwrap();
+
+            let router = build_api_router(db);
+
+            // 1. Enable share link on trip-italy (with hide_private_notes = true)
+            let enable_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/trips/trip-italy/share")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"action":"enable","hide_private_notes":true}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(enable_resp.status(), StatusCode::OK);
+            let enable_body = axum::body::to_bytes(enable_resp.into_body(), 8192)
+                .await
+                .unwrap();
+            let enable_json: serde_json::Value = serde_json::from_slice(&enable_body).unwrap();
+            let tok1 = enable_json["share_token"].as_str().unwrap().to_owned();
+            assert_eq!(tok1.len(), 64);
+
+            // 2. Fetch /api/shared/{tok1}: ONLY trip-italy returned, booking_ref/details scrubbed, privacy headers present
+            let shared_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/shared/{tok1}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(shared_resp.status(), StatusCode::OK);
+            assert_eq!(
+                shared_resp.headers().get("x-robots-tag").unwrap(),
+                "noindex, nofollow"
+            );
+            assert_eq!(
+                shared_resp.headers().get(header::REFERRER_POLICY).unwrap(),
+                "no-referrer"
+            );
+            let shared_body = axum::body::to_bytes(shared_resp.into_body(), 16384)
+                .await
+                .unwrap();
+            let shared_json: serde_json::Value = serde_json::from_slice(&shared_body).unwrap();
+            assert_eq!(shared_json["trips"].as_array().unwrap().len(), 1);
+            assert_eq!(shared_json["trips"][0]["id"], "trip-italy");
+            assert_eq!(shared_json["trips"][0]["share_token"], "");
+            assert_eq!(shared_json["events"].as_array().unwrap().len(), 1);
+            assert_eq!(shared_json["events"][0]["id"], "ev-italy-1");
+            assert_eq!(shared_json["events"][0]["booking_ref"], "");
+            assert_eq!(shared_json["events"][0]["details"], "");
+
+            // 3. Regenerate invalidates tok1 and issues tok2
+            let regen_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/trips/trip-italy/share")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(r#"{"action":"regenerate"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let regen_body = axum::body::to_bytes(regen_resp.into_body(), 8192)
+                .await
+                .unwrap();
+            let regen_json: serde_json::Value = serde_json::from_slice(&regen_body).unwrap();
+            let tok2 = regen_json["share_token"].as_str().unwrap().to_owned();
+            assert_ne!(tok1, tok2);
+
+            let old_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/shared/{tok1}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(old_resp.status(), StatusCode::NOT_FOUND);
+
+            // 4. Revoke invalidates tok2 immediately
+            let rev_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/trips/trip-italy/share")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(r#"{"action":"revoke"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rev_resp.status(), StatusCode::OK);
+
+            let after_rev = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/shared/{tok2}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(after_rev.status(), StatusCode::NOT_FOUND);
             let _ = std::fs::remove_file(tmp);
         }
     }

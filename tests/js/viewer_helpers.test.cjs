@@ -255,3 +255,13 @@ test('resolveBackgroundModeForEvent handles bus/train/drive variants and custom 
   assert.equal(customHome.label, 'Riga');
   assert.equal(customHome.lat, 56.9496);
 });
+
+test('extractShareTokenFromPath extracts valid 64-hex share tokens and rejects others', () => {
+  const tok = 'a'.repeat(64);
+  assert.equal(H.extractShareTokenFromPath('/trip/' + tok), tok);
+  assert.equal(H.extractShareTokenFromPath('/trip/' + tok + '/'), tok);
+  assert.equal(H.extractShareTokenFromPath('/'), null);
+  assert.equal(H.extractShareTokenFromPath('/admin'), null);
+  assert.equal(H.extractShareTokenFromPath('/trip/too-short'), null);
+  assert.equal(H.extractShareTokenFromPath('/trip/' + 'z'.repeat(64)), null);
+});
