@@ -336,6 +336,75 @@
     };
   }
 
+  const CHECKIN_ARRIVAL_WINDOW_MS = 18 * 3600000;
+  const CHECKOUT_DEPARTURE_WINDOW_MS = 12 * 3600000;
+  const CHECKOUT_GUARD_WINDOW_MS = 6 * 3600000;
+
+  function isTransportEvent(ev) {
+    const t = ((ev && ev.event_type) || '').toLowerCase();
+    return t === 'flight' || t === 'train' || t === 'car' || t === 'transit';
+  }
+
+  function eventEndMs(ev) {
+    const start = Date.parse(ev.start_time);
+    const baseEnd = ev.end_time ? Date.parse(ev.end_time) : (start + 7200000);
+    if (ev.check_in_eta) {
+      const eta = Date.parse(ev.check_in_eta);
+      if (Number.isFinite(eta) && eta > baseEnd) return eta;
+    }
+    return baseEnd;
+  }
+
+  /**
+   * Effective `{ start, end }` window for `ev` evaluated across `allEvents`
+   * (including events from other trips!). Mirrors `effective_window` in
+   * `src/frontend/timeline_rows.rs`.
+   */
+  function effectiveWindow(ev, allEvents) {
+    const start = Date.parse(ev.start_time);
+    const end = eventEndMs(ev);
+    if (((ev && ev.event_type) || '').toLowerCase() !== 'accommodation') {
+      return { start, end };
+    }
+    const ctx = Array.isArray(allEvents) ? allEvents : [];
+    let effStart = start;
+    for (const other of ctx) {
+      if (!other || other.id === ev.id || !isTransportEvent(other) || !other.start_time) continue;
+      const ts = Date.parse(other.start_time);
+      const te = eventEndMs(other);
+      if (te > effStart && te < end && (te - start) <= CHECKIN_ARRIVAL_WINDOW_MS && ts < (end - CHECKOUT_GUARD_WINDOW_MS)) {
+        effStart = te;
+      }
+    }
+    let effEnd = end;
+    for (const other of ctx) {
+      if (!other || other.id === ev.id || !isTransportEvent(other) || !other.start_time) continue;
+      const ts = Date.parse(other.start_time);
+      if (ts > effStart && ts < effEnd && (end - ts) <= CHECKOUT_DEPARTURE_WINDOW_MS) {
+        effEnd = ts;
+      }
+    }
+    return { start: effStart, end: effEnd };
+  }
+
+  /**
+   * Every event in `events` active at `nowMs`, using `allEvents` (all trips)
+   * to compute effective stay windows so a destination Airbnb never activates
+   * before an inbound flight/train/bus lands — even across trips!
+   */
+  function ongoingStack(events, nowMs, allEvents) {
+    const ctx = Array.isArray(allEvents) && allEvents.length ? allEvents : events;
+    return (events || [])
+      .map(e => ({ e, w: effectiveWindow(e, ctx) }))
+      .filter(({ w }) => w.start <= nowMs && nowMs <= w.end)
+      .sort((a, b) =>
+        (Number(isTransportEvent(b.e)) - Number(isTransportEvent(a.e))) ||
+        (b.w.start - a.w.start) ||
+        (a.w.end - b.w.end) ||
+        String(a.e.id).localeCompare(String(b.e.id)))
+      .map(({ e }) => e);
+  }
+
   /**
    * Extract a 64-hex-char capability share token from a `/trip/<token>` path.
    * Returns `null` for `/` or any malformed path.
@@ -353,6 +422,8 @@
     formatRelativeOffset,
     extractEventIdFromUrl,
     extractShareTokenFromPath,
+    effectiveWindow,
+    ongoingStack,
     countUnreadNotices,
     paginateNotifications,
     buildEmbeddedMapUrl,
