@@ -545,10 +545,40 @@
     body.shared-trip-mode #trip-filter {
       display: none !important;
     }
+    #bg-only-toggle {
+      position: fixed;
+      top: max(0.65rem, env(safe-area-inset-top));
+      right: 0.85rem;
+      z-index: 60;
+      padding: 0.38rem 0.78rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      background: rgba(0, 34, 38, 0.78);
+      color: #f4fbfc;
+      border: 1px solid rgba(72, 220, 230, 0.45);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      cursor: pointer;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+      transition: opacity 0.2s ease, transform 0.15s ease;
+    }
+    #bg-only-toggle:hover {
+      border-color: var(--accent-teal-bright);
+    }
+    body.bg-only-mode .container {
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.25s ease;
+    }
+    .container {
+      transition: opacity 0.25s ease;
+    }
   </style>
 </head>
 <body>
   <div id="bg-stage" aria-hidden="true"></div>
+  <button id="bg-only-toggle" class="hidden" type="button" aria-pressed="false">🌄 Background Only</button>
   <div id="toast-stack" aria-live="polite"></div>
   <div class="container">
     <!-- Passphrase Unlock Gate -->
@@ -912,47 +942,24 @@
       return true;
     }
 
-    const CHECKIN_ARRIVAL_WINDOW_MS = 12 * 3600000;
-    const CHECKOUT_DEPARTURE_WINDOW_MS = 12 * 3600000;
-    const CHECKOUT_GUARD_WINDOW_MS = 6 * 3600000;
-
     function eventEndMs(ev) {
-      return ev.end_time ? Date.parse(ev.end_time) : (Date.parse(ev.start_time) + 7200000);
-    }
-
-    // Mirrors effective_window in src/frontend/timeline_rows.rs:
-    // - Forward: a Stay whose check-in opens before an arriving transport on
-    //   check-in day effectively starts when that transport arrives.
-    // - Reverse: a Stay whose checkout is after an early departing transport on
-    //   checkout day effectively ends when that transport departs.
-    function effectiveWindow(ev, allEvents) {
       const start = Date.parse(ev.start_time);
-      const end = eventEndMs(ev);
-      if ((ev.event_type || '').toLowerCase() !== 'accommodation') {
-        return { start, end };
+      const baseEnd = ev.end_time ? Date.parse(ev.end_time) : (start + 7200000);
+      if (ev.check_in_eta) {
+        const eta = Date.parse(ev.check_in_eta);
+        if (Number.isFinite(eta) && eta > baseEnd) return eta;
       }
-      let effStart = start;
-      for (const other of allEvents) {
-        if (other.id === ev.id || !isTransport(other) || !other.start_time) continue;
-        const ts = Date.parse(other.start_time);
-        const te = eventEndMs(other);
-        if (te > effStart && te < end && (te - start) <= CHECKIN_ARRIVAL_WINDOW_MS && ts < (end - CHECKOUT_GUARD_WINDOW_MS)) {
-          effStart = te;
-        }
-      }
-      let effEnd = end;
-      for (const other of allEvents) {
-        if (other.id === ev.id || !isTransport(other) || !other.start_time) continue;
-        const ts = Date.parse(other.start_time);
-        if (ts > effStart && ts < effEnd && (end - ts) <= CHECKOUT_DEPARTURE_WINDOW_MS) {
-          effEnd = ts;
-        }
-      }
-      return { start: effStart, end: effEnd };
+      return baseEnd;
     }
 
-    function sortForTimeline(events) {
-      const wins = new Map(events.map(e => [e.id, effectiveWindow(e, events)]));
+    // Delegates to ItineraryViewerHelpers.effectiveWindow (cross-trip aware, unit-tested).
+    function effectiveWindow(ev, allEvents) {
+      return window.ItineraryViewerHelpers.effectiveWindow(ev, allEvents);
+    }
+
+    function sortForTimeline(events, contextEvents) {
+      const ctx = contextEvents || events;
+      const wins = new Map(events.map(e => [e.id, effectiveWindow(e, ctx)]));
       return events.slice().sort((a, b) => {
         const wa = wins.get(a.id);
         const wb = wins.get(b.id);
@@ -965,23 +972,9 @@
       });
     }
 
-    // Everything happening at nowMs, the most recently started first: a weekend
-    // trip sits above the long stay that contains it. Transport in progress
-    // always comes first (a hotel check-in during a flight must not push the
-    // flight and its tracking link off the top). Equal starts put the shorter
-    // event first. Mirrors ongoing_stack in src/frontend/timeline_rows.rs.
-    function ongoingStack(events, nowMs) {
-      return events
-        .filter(e => {
-          const s = Date.parse(e.start_time);
-          const w = effectiveWindow(e, events);
-          return s <= nowMs && nowMs <= w.end;
-        })
-        .sort((a, b) =>
-          (Number(isTransport(b)) - Number(isTransport(a))) ||
-          (Date.parse(b.start_time) - Date.parse(a.start_time)) ||
-          (eventEndMs(a) - eventEndMs(b)) ||
-          String(a.id).localeCompare(String(b.id)));
+    // Delegates to ItineraryViewerHelpers.ongoingStack (uses effectiveWindow.start across all trips).
+    function ongoingStack(events, nowMs, allEvents) {
+      return window.ItineraryViewerHelpers.ongoingStack(events, nowMs, allEvents);
     }
 
     // Whether trips interleave: in start order, a trip comes back after a
@@ -1189,11 +1182,11 @@
       const multipleTrips = tripsInView.size > 1;
       const overlappingTrips = multipleTrips && tripsInterleave(events);
 
-      const ongoing = ongoingStack(events, nowMs);
+      const ongoing = ongoingStack(events, nowMs, allEvents);
       const active = ongoing[0] || null;
       const alsoOngoing = ongoing.slice(1);
       const ongoingIds = new Set(ongoing.map(e => e.id));
-      const next = events.find(e => effectiveWindow(e, events).start > nowMs);
+      const next = events.find(e => effectiveWindow(e, allEvents).start > nowMs);
 
       renderLocalClock(name, active, events, nowMs);
       setupCalendarSubscribeBar(name);
@@ -1597,6 +1590,8 @@
         localStorage.setItem(STORAGE_KEY, passphrase);
         document.getElementById('gate').classList.add('hidden');
         document.getElementById('app').classList.remove('hidden');
+        const bgToggle = document.getElementById('bg-only-toggle');
+        if (bgToggle) bgToggle.classList.remove('hidden');
         if (isPreviewMode) {
           document.getElementById('preview-bar').classList.remove('hidden');
           document.getElementById('sim-dt').value = toDateTimeLocalValue(effectiveNowMs());
@@ -1622,10 +1617,26 @@
     document.getElementById('lock-btn').addEventListener('click', () => {
       localStorage.removeItem(STORAGE_KEY);
       decryptedPayload = null;
+      document.body.classList.remove('bg-only-mode');
+      const bgToggle = document.getElementById('bg-only-toggle');
+      if (bgToggle) {
+        bgToggle.classList.add('hidden');
+        bgToggle.textContent = '🌄 Background Only';
+        bgToggle.setAttribute('aria-pressed', 'false');
+      }
       document.getElementById('app').classList.add('hidden');
       document.getElementById('gate').classList.remove('hidden');
       document.getElementById('passphrase').value = '';
     });
+
+    const bgOnlyToggleBtn = document.getElementById('bg-only-toggle');
+    if (bgOnlyToggleBtn) {
+      bgOnlyToggleBtn.addEventListener('click', () => {
+        const isBgOnly = document.body.classList.toggle('bg-only-mode');
+        bgOnlyToggleBtn.textContent = isBgOnly ? '📋 Show Itinerary' : '🌄 Background Only';
+        bgOnlyToggleBtn.setAttribute('aria-pressed', isBgOnly ? 'true' : 'false');
+      });
+    }
 
     document.getElementById('filter-bar').addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-filter]');
@@ -1975,6 +1986,8 @@
         }
         document.getElementById('gate').classList.add('hidden');
         document.getElementById('app').classList.remove('hidden');
+        const bgToggle = document.getElementById('bg-only-toggle');
+        if (bgToggle) bgToggle.classList.remove('hidden');
         renderAll();
       } catch (e) {
         if (errEl) {
@@ -1985,8 +1998,9 @@
     }
 
     (function init() {
-      const shareToken = window.ViewerHelpers && typeof window.ViewerHelpers.extractShareTokenFromPath === 'function'
-        ? window.ViewerHelpers.extractShareTokenFromPath(window.location.pathname)
+      const helpers = window.ItineraryViewerHelpers;
+      const shareToken = helpers && typeof helpers.extractShareTokenFromPath === 'function'
+        ? helpers.extractShareTokenFromPath(window.location.pathname)
         : null;
       if (shareToken) {
         activeShareToken = shareToken;

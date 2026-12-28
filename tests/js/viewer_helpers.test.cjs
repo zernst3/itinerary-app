@@ -265,3 +265,59 @@ test('extractShareTokenFromPath extracts valid 64-hex share tokens and rejects o
   assert.equal(H.extractShareTokenFromPath('/trip/too-short'), null);
   assert.equal(H.extractShareTokenFromPath('/trip/' + 'z'.repeat(64)), null);
 });
+
+test('ongoingStack never activates destination stay before inbound flight lands, including across trips and delays', () => {
+  const originStay = {
+    id: 'stay-chs',
+    trip_id: 'trip-a',
+    event_type: 'accommodation',
+    start_time: '2026-12-24T20:00:00Z',
+    end_time: '2026-12-28T22:24:00Z',
+  };
+  const flight = {
+    id: 'flight-chs-lga',
+    trip_id: 'trip-a',
+    event_type: 'flight',
+    start_time: '2026-12-28T22:24:00Z',
+    end_time: '2026-12-29T00:30:00Z',
+  };
+  const destStay = {
+    id: 'stay-bk',
+    trip_id: 'trip-b',
+    event_type: 'accommodation',
+    start_time: '2026-12-28T20:00:00Z', // 3:00 PM ET check-in (before 5:24 PM ET flight!)
+    end_time: '2026-12-29T16:00:00Z',
+  };
+  const allEvents = [originStay, flight, destStay];
+
+  // 1. At 5:21 PM ET (3 min before takeoff): ONLY origin stay is active; Brooklyn Airbnb must NOT show
+  const before = H.ongoingStack(allEvents, Date.parse('2026-12-28T22:21:00Z'), allEvents).map(e => e.id);
+  assert.deepEqual(before, ['stay-chs']);
+
+  // 2. Even when viewing ONLY Trip B, cross-trip allEvents keeps Brooklyn Airbnb hidden before landing!
+  const tripBOnly = H.ongoingStack([destStay], Date.parse('2026-12-28T23:00:00Z'), allEvents).map(e => e.id);
+  assert.deepEqual(tripBOnly, []);
+
+  // 3. Mid-flight (6:02 PM ET): ONLY the flight is active
+  const mid = H.ongoingStack(allEvents, Date.parse('2026-12-28T23:02:00Z'), allEvents).map(e => e.id);
+  assert.deepEqual(mid, ['flight-chs-lga']);
+
+  // 4. Delayed flight (check_in_eta = 01:15Z): at 00:45Z flight is STILL active and Airbnb STILL waits
+  const delayedAll = [originStay, { ...flight, check_in_eta: '2026-12-29T01:15:00Z' }, destStay];
+  const delayed = H.ongoingStack(delayedAll, Date.parse('2026-12-29T00:45:00Z'), delayedAll).map(e => e.id);
+  assert.deepEqual(delayed, ['flight-chs-lga']);
+
+  // 5. After landing (01:20Z): Brooklyn Airbnb is now active
+  const after = H.ongoingStack(delayedAll, Date.parse('2026-12-29T01:20:00Z'), delayedAll).map(e => e.id);
+  assert.deepEqual(after, ['stay-bk']);
+});
+
+test('docs/index.html uses window.ItineraryViewerHelpers (never broken window.ViewerHelpers) and wires Background Only toggle', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const html = fs.readFileSync(path.join(__dirname, '../../docs/index.html'), 'utf8');
+  assert.ok(!html.includes('window.ViewerHelpers'), 'docs/index.html must reference window.ItineraryViewerHelpers, never window.ViewerHelpers');
+  assert.ok(html.includes('extractShareTokenFromPath'), 'docs/index.html must extract share tokens on /trip/{token}');
+  assert.ok(html.includes('ItineraryViewerHelpers.ongoingStack'), 'docs/index.html must delegate ongoingStack to ItineraryViewerHelpers');
+  assert.ok(html.includes('Background Only') && html.includes('Show Itinerary'), 'docs/index.html must include Background Only / Show Itinerary toggle');
+});
