@@ -432,6 +432,7 @@ pub fn Admin() -> Element {
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
+            passes: Vec::new(),
         };
 
         let tok = get_token();
@@ -547,6 +548,13 @@ pub fn Admin() -> Element {
             h1 { "Itinerary Admin Console" }
             p { class: "muted-line", style: "margin-bottom: 1rem;",
                 "Forward booking emails or paste them below for Gemini to parse, add manual stays and plans, and check in while traveling. Changes publish to the family viewer automatically."
+            }
+
+            crate::frontend::pass_vault::PassShareBridge {
+                on_attached: move |msg: String| {
+                    status_msg.set(Some(msg));
+                    spawn(fetch_admin_events());
+                },
             }
 
             TripBar {
@@ -1287,6 +1295,7 @@ mod tests {
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
+            passes: Vec::new(),
         };
         let flight = ItineraryEvent {
             id: "flt-home".to_owned(),

@@ -454,6 +454,12 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                 }
             }
 
+            // Private admin-only Boarding Passes & Tickets (never published to family/shared views)
+            crate::frontend::pass_vault::EventPassBar {
+                event: ev.clone(),
+                on_changed: move |()| on_updated.call("Updated private boarding pass.".to_owned()),
+            }
+
             // Live Postcard attachment strip (1 optional 4K candid photo per event, stored on /data/postcards/)
             {
                 let has_pc = !ev.postcard_token.is_empty() || !ev.postcard_image.is_empty();
@@ -649,6 +655,7 @@ mod tests {
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
+            passes: Vec::new(),
         }
     }
 

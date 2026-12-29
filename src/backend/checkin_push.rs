@@ -492,6 +492,7 @@ mod tests {
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
+            passes: Vec::new(),
         }
     }
 
