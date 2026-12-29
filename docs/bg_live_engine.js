@@ -954,6 +954,11 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
         legacyCtrl.flightConfig.lockProgress = true;
       }
     },
+    setFlightLiveTelemetry(telemetry) {
+      if (legacyCtrl && typeof legacyCtrl.setFlightLiveTelemetry === 'function') {
+        legacyCtrl.setFlightLiveTelemetry(telemetry);
+      }
+    },
     setTransitProgress(p) {
       transitArrowProgress = Math.max(0.02, Math.min(0.98, p));
       if (activeMode === 'transit') scheduleTransitTownLookup();

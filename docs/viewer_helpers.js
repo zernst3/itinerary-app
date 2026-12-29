@@ -223,8 +223,129 @@
     return AIRPORT_COORDS[String(code).trim().toUpperCase()] || null;
   }
 
+  function haversineKm(lat1, lon1, lat2, lon2) {
+    const toRad = d => (d * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+  }
+
+  // Compute the aircraft's live position and progress from FlightAware telemetry,
+  // smoothly drifting forward from the latest ADS-B ping toward the destination
+  // using live ETA so the 3D globe and map never lag behind the real flight.
+  function computeLiveFlightPosition(from, to, ev, liveSnap, nowMs) {
+    const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const schedStartMs = ev && ev.start_time ? Date.parse(ev.start_time) : NaN;
+    const schedEndMs = ev && ev.end_time ? Date.parse(ev.end_time) : NaN;
+    const actualDepMs = liveSnap && liveSnap.actual_departure ? Date.parse(liveSnap.actual_departure) : NaN;
+    const estArrMs = liveSnap && (liveSnap.actual_arrival || liveSnap.estimated_arrival)
+      ? Date.parse(liveSnap.actual_arrival || liveSnap.estimated_arrival)
+      : NaN;
+    const startMs = Number.isFinite(actualDepMs) ? actualDepMs : schedStartMs;
+    const endMs = Number.isFinite(estArrMs) ? estArrMs : schedEndMs;
+
+    let schedProgress = 0.45;
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+      schedProgress = Math.max(0.02, Math.min(0.98, (now - startMs) / (endMs - startMs)));
+    }
+
+    const trackPoints = liveSnap && Array.isArray(liveSnap.track_points)
+      ? liveSnap.track_points.filter(p => p && Number.isFinite(p.lat) && Number.isFinite(p.lon))
+      : [];
+
+    if (liveSnap && Number.isFinite(liveSnap.latitude) && Number.isFinite(liveSnap.longitude)) {
+      let curLat = liveSnap.latitude;
+      let curLon = liveSnap.longitude;
+      const status = String(liveSnap.status || '').toLowerCase();
+      const posMs = Date.parse(liveSnap.position_timestamp || liveSnap.fetched_at || '');
+      const ageMs = Number.isFinite(posMs) ? Math.max(0, now - posMs) : 0;
+
+      // Gently drift forward toward destination between 2-min tracker polls (never overshoot, cap at 25 min stale).
+      if (status !== 'landed' && status !== 'arrived' && ageMs > 0 && ageMs <= 25 * 60000 && Number.isFinite(endMs) && Number.isFinite(posMs) && endMs > posMs && to) {
+        const driftFrac = Math.max(0, Math.min(0.85, (now - posMs) / (endMs - posMs)));
+        curLat = curLat + (to.lat - curLat) * driftFrac;
+        curLon = curLon + (to.lon - curLon) * driftFrac;
+      }
+
+      let progress = schedProgress;
+      if (from && to) {
+        const totalKm = haversineKm(from.lat, from.lon, to.lat, to.lon);
+        const remKm = haversineKm(curLat, curLon, to.lat, to.lon);
+        if (totalKm > 10) {
+          progress = Math.max(0.02, Math.min(0.98, 1 - remKm / totalKm));
+        }
+      }
+      if (Number.isFinite(liveSnap.progress_percent)) {
+        const pct = Math.max(0.02, Math.min(0.98, liveSnap.progress_percent / 100));
+        // If live distance calculation is available, prefer the further-along of live-coords vs drifted progress_percent.
+        progress = Math.max(progress, pct);
+      }
+
+      return {
+        source: 'live_coords',
+        progress,
+        liveLat: curLat,
+        liveLon: curLon,
+        heading: Number.isFinite(liveSnap.heading) ? liveSnap.heading : null,
+        trackPoints,
+        etaMs: Number.isFinite(endMs) ? endMs : null,
+      };
+    }
+
+    if (liveSnap && (Number.isFinite(liveSnap.progress_percent) || Number.isFinite(estArrMs) || Number.isFinite(actualDepMs))) {
+      const pct = Number.isFinite(liveSnap.progress_percent)
+        ? Math.max(0.02, Math.min(0.98, liveSnap.progress_percent / 100))
+        : schedProgress;
+      const progress = Number.isFinite(estArrMs) ? Math.max(pct, schedProgress) : pct;
+      return {
+        source: 'live_eta',
+        progress,
+        liveLat: null,
+        liveLon: null,
+        heading: null,
+        trackPoints,
+        etaMs: Number.isFinite(endMs) ? endMs : null,
+      };
+    }
+
+    return {
+      source: 'schedule',
+      progress: schedProgress,
+      liveLat: null,
+      liveLon: null,
+      heading: null,
+      trackPoints: [],
+      etaMs: Number.isFinite(schedEndMs) ? schedEndMs : null,
+    };
+  }
+
+  // Format a human-readable early / on-time / delayed status badge from a LiveFlightSnapshot.
+  function formatLiveFlightTimingBadge(liveSnap) {
+    if (!liveSnap) return '';
+    const status = String(liveSnap.status || '').toLowerCase();
+    const statusLabel = status === 'en_route'
+      ? 'En Route'
+      : status === 'landed' || status === 'arrived'
+        ? 'Landed'
+        : status === 'diverted'
+          ? (liveSnap.diverted_to ? `Diverted to ${liveSnap.diverted_to}` : 'Diverted')
+          : status === 'canceled' || status === 'cancelled'
+            ? 'Canceled'
+            : 'Scheduled';
+    if (Number.isFinite(liveSnap.arrival_delay_secs)) {
+      const mins = Math.round(liveSnap.arrival_delay_secs / 60);
+      if (mins <= -3) return `${statusLabel} · ${Math.abs(mins)} min early`;
+      if (mins >= 3) return `${statusLabel} · ${mins} min delayed`;
+      return `${statusLabel} · On time`;
+    }
+    return statusLabel;
+  }
+
   // Map the active itinerary event to the Three.js 3D background mode & parameters.
-  function resolveBackgroundModeForEvent(activeEvent, nowMs, homeConfig) {
+  function resolveBackgroundModeForEvent(activeEvent, nowMs, homeConfig, liveFlightSnap) {
     const home = homeConfig || { lat: 40.7128, lon: -74.006, label: 'NYC' };
     if (!activeEvent) {
       return { mode: 'idle', lat: home.lat, lon: home.lon, label: home.label };
@@ -236,13 +357,15 @@
       const m = title.match(/\b([A-Z]{3})\s*(?:->|→|to|-)\s*([A-Z]{3})\b/i);
       const from = (m && lookupAirportCoords(m[1])) || home;
       const to = (m && lookupAirportCoords(m[2])) || { lat: 41.8003, lon: 12.2389, label: 'Destination' };
-      const sMs = activeEvent.start_time ? Date.parse(activeEvent.start_time) : NaN;
-      const eMs = activeEvent.end_time ? Date.parse(activeEvent.end_time) : NaN;
-      let progress = 0.45;
-      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs > sMs) {
-        progress = Math.max(0.02, Math.min(0.98, ((nowMs || Date.now()) - sMs) / (eMs - sMs)));
-      }
-      return { mode: 'flight', from, to, progress, lockProgress: true };
+      const livePos = computeLiveFlightPosition(from, to, activeEvent, liveFlightSnap, nowMs);
+      return {
+        mode: 'flight',
+        from,
+        to,
+        progress: livePos.progress,
+        lockProgress: true,
+        liveTelemetry: livePos,
+      };
     }
 
     if (kind === 'train' || kind === 'rail' || kind === 'transit' || kind === 'bus' || kind === 'car' || kind === 'drive' || kind === 'ferry') {
@@ -429,6 +552,8 @@
     buildEmbeddedMapUrl,
     formatStatusNoteForViewer,
     lookupAirportCoords,
+    computeLiveFlightPosition,
+    formatLiveFlightTimingBadge,
     resolveBackgroundModeForEvent,
     computeAnchoredTransitProgress
   };

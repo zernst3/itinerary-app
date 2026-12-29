@@ -698,7 +698,8 @@
     let simulatedNowMs = null;
     let showHeroNotes = false;
     let showHeroMap = true;
-    let liveHeroFlightCoords = null;
+    let liveHeroFlightStatus = null;
+    let liveHeroFlightEventId = null;
     let lastHeroEventId = null;
     let revealedPastCount = 0;
     // Only enable the Preview Time Simulator on localhost / 127.0.0.1 so family
@@ -1190,8 +1191,11 @@
 
       renderLocalClock(name, active, events, nowMs);
       setupCalendarSubscribeBar(name);
+      const activeLiveFlight = (active && (active.event_type || '').toLowerCase() === 'flight' && liveHeroFlightEventId === active.id)
+        ? liveHeroFlightStatus
+        : null;
       if (typeof window.syncItineraryBg === 'function') {
-        window.syncItineraryBg(active, nowMs);
+        window.syncItineraryBg(active, nowMs, activeLiveFlight);
       }
 
       const heroEl = document.getElementById('hero-slot');
@@ -1203,21 +1207,60 @@
         const url = mapsUrl(active);
         const tracker = liveTrackerLink(active);
         const hasNotes = Boolean((active.details || '').trim());
-        const embedMapUrl = window.ItineraryViewerHelpers
-          ? window.ItineraryViewerHelpers.buildEmbeddedMapUrl(active, liveHeroFlightCoords)
+        const liveFlightPos = (activeLiveFlight && window.ItineraryViewerHelpers)
+          ? window.ItineraryViewerHelpers.computeLiveFlightPosition(null, null, active, activeLiveFlight, nowMs)
           : null;
+        const liveMapCoords = (liveFlightPos && Number.isFinite(liveFlightPos.liveLat) && Number.isFinite(liveFlightPos.liveLon))
+          ? { lat: liveFlightPos.liveLat, lon: liveFlightPos.liveLon }
+          : null;
+        const embedMapUrl = window.ItineraryViewerHelpers
+          ? window.ItineraryViewerHelpers.buildEmbeddedMapUrl(active, liveMapCoords)
+          : null;
+        const liveFlightBadge = (activeLiveFlight && window.ItineraryViewerHelpers)
+          ? window.ItineraryViewerHelpers.formatLiveFlightTimingBadge(activeLiveFlight)
+          : '';
+        const liveEtaIso = activeLiveFlight && (activeLiveFlight.actual_arrival || activeLiveFlight.estimated_arrival);
+        const depGateParts = [];
+        if (activeLiveFlight && activeLiveFlight.departure_terminal) depGateParts.push(`Term ${activeLiveFlight.departure_terminal}`);
+        if (activeLiveFlight && activeLiveFlight.departure_gate) depGateParts.push(`Gate ${activeLiveFlight.departure_gate}`);
+        const arrGateParts = [];
+        if (activeLiveFlight && activeLiveFlight.arrival_terminal) arrGateParts.push(`Term ${activeLiveFlight.arrival_terminal}`);
+        if (activeLiveFlight && activeLiveFlight.arrival_gate) arrGateParts.push(`Gate ${activeLiveFlight.arrival_gate}`);
+        const telemetryParts = [];
+        if (activeLiveFlight && Number.isFinite(activeLiveFlight.altitude_ft) && activeLiveFlight.altitude_ft > 0) {
+          telemetryParts.push(`${activeLiveFlight.altitude_ft.toLocaleString()} ft`);
+        }
+        if (activeLiveFlight && Number.isFinite(activeLiveFlight.groundspeed_kts) && activeLiveFlight.groundspeed_kts > 0) {
+          telemetryParts.push(`${activeLiveFlight.groundspeed_kts} kts`);
+        }
+        if (activeLiveFlight && activeLiveFlight.aircraft_type) {
+          telemetryParts.push(activeLiveFlight.aircraft_type);
+        }
+        if (activeLiveFlight && activeLiveFlight.operating_callsign) {
+          telemetryParts.push(`Op. ${activeLiveFlight.operating_callsign}`);
+        }
+        if (activeLiveFlight && Number.isFinite(activeLiveFlight.progress_percent)) {
+          telemetryParts.push(`${activeLiveFlight.progress_percent}% flown`);
+        }
         heroEl.innerHTML = `
           <div class="card live">
             <div class="eyebrow"><span class="pulse"></span> Right Now</div>
             ${multipleTrips ? tripChip(tripLabelOf(active)) : ''}
             <div class="title">${escapeHtml(heroHeadline(name, active))}</div>
+            ${liveFlightBadge ? `<div class="status-note-pill" style="background:rgba(15,164,175,0.22);border-color:rgba(94,234,212,0.45);color:#ccfbf1;">✈️ ${escapeHtml(liveFlightBadge)}</div>` : ''}
             ${active.status_note ? `<div class="status-note-pill">${escapeHtml(window.ItineraryViewerHelpers ? window.ItineraryViewerHelpers.formatStatusNoteForViewer(active.status_note, active) : active.status_note)}</div>` : ''}
             <div class="muted" style="margin-bottom:0.4rem;">${escapeHtml(active.title)}</div>
             <div class="meta-grid">
               ${active.provider ? `<div><span class="meta-label">Provider:</span>${escapeHtml(active.provider)}</div>` : ''}
               ${active.who ? `<div><span class="meta-label">With:</span>${escapeHtml(active.who)}</div>` : ''}
               ${active.tracking_number ? `<div><span class="meta-label">Tracking #:</span><span class="mono">${escapeHtml(active.tracking_number)}</span></div>` : ''}
-              ${active.end_time ? `<div><span class="meta-label">Until:</span>${formatTimeHtml(active.end_time, arrivalTimezone(active))}</div>` : ''}
+              ${liveEtaIso
+                ? `<div><span class="meta-label">Live ETA:</span>${formatTimeHtml(liveEtaIso, arrivalTimezone(active))}</div>`
+                : (active.end_time ? `<div><span class="meta-label">Until:</span>${formatTimeHtml(active.end_time, arrivalTimezone(active))}</div>` : '')}
+              ${depGateParts.length ? `<div><span class="meta-label">Departed:</span>${escapeHtml(depGateParts.join(' · '))}</div>` : ''}
+              ${arrGateParts.length ? `<div><span class="meta-label">Arriving:</span>${escapeHtml(arrGateParts.join(' · '))}</div>` : ''}
+              ${activeLiveFlight && activeLiveFlight.baggage_claim ? `<div><span class="meta-label">Baggage:</span>${escapeHtml(activeLiveFlight.baggage_claim)}</div>` : ''}
+              ${telemetryParts.length ? `<div><span class="meta-label">Live Flight:</span><span class="mono">${escapeHtml(telemetryParts.join(' · '))}</span></div>` : ''}
               ${active.address ? `<div><span class="meta-label">Address:</span>${escapeHtml(active.address)}</div>` : ''}
             </div>
             ${postcardHtml(active)}
@@ -1266,20 +1309,24 @@
           });
         }
         if ((active.event_type || '').toLowerCase() === 'flight') {
-          fetch('/api/flight-status/' + encodeURIComponent(active.id), { cache: 'no-store' })
+          const activeId = active.id;
+          fetch('/api/flight-status/' + encodeURIComponent(activeId), { cache: 'no-store' })
             .then(r => (r.ok ? r.json() : null))
             .then(st => {
-              if (st && typeof st.latitude === 'number' && typeof st.longitude === 'number') {
-                const changed = !liveHeroFlightCoords ||
-                  liveHeroFlightCoords.lat !== st.latitude ||
-                  liveHeroFlightCoords.lon !== st.longitude;
-                liveHeroFlightCoords = { lat: st.latitude, lon: st.longitude };
-                if (changed) renderAll();
+              if (!st) return;
+              const prevJson = liveHeroFlightEventId === activeId ? JSON.stringify(liveHeroFlightStatus) : '';
+              const nextJson = JSON.stringify(st);
+              liveHeroFlightEventId = activeId;
+              liveHeroFlightStatus = st;
+              if (typeof window.syncItineraryBg === 'function') {
+                window.syncItineraryBg(active, Date.now(), st);
               }
+              if (prevJson !== nextJson) renderAll();
             })
             .catch(() => {});
         } else {
-          liveHeroFlightCoords = null;
+          liveHeroFlightStatus = null;
+          liveHeroFlightEventId = null;
         }
       } else {
         lastHeroEventId = null;
@@ -2271,18 +2318,26 @@
       return null;
     }
 
-    async function applyBgForEvent(active, nowMs) {
+    async function applyBgForEvent(active, nowMs, liveFlightSnap) {
       if (!bgCtrl || !window.ItineraryViewerHelpers) {
-        pendingArgs = [active, nowMs];
+        pendingArgs = [active, nowMs, liveFlightSnap];
         return;
       }
-      const spec = window.ItineraryViewerHelpers.resolveBackgroundModeForEvent(active, nowMs, bgCtrl.homeCity);
+      const spec = window.ItineraryViewerHelpers.resolveBackgroundModeForEvent(active, nowMs, bgCtrl.homeCity, liveFlightSnap);
       bgCtrl.setDateTime(new Date(nowMs || Date.now()));
       if (spec.mode === 'flight') {
         const key = `flight:${spec.from.label}:${spec.to.label}`;
         if (key !== lastBgKey) {
           lastBgKey = key;
-          await bgCtrl.setMode('flight', { from: spec.from, to: spec.to, progress: spec.progress, lockProgress: true });
+          await bgCtrl.setMode('flight', {
+            from: spec.from,
+            to: spec.to,
+            progress: spec.progress,
+            lockProgress: true,
+            liveTelemetry: spec.liveTelemetry || null,
+          });
+        } else if (spec.liveTelemetry && typeof bgCtrl.setFlightLiveTelemetry === 'function') {
+          bgCtrl.setFlightLiveTelemetry(spec.liveTelemetry);
         } else {
           bgCtrl.setFlightProgress(spec.progress);
         }
@@ -2341,8 +2396,8 @@
       }
     }
 
-    window.syncItineraryBg = (active, nowMs) => {
-      applyBgForEvent(active, nowMs).catch(() => {});
+    window.syncItineraryBg = (active, nowMs, liveFlightSnap) => {
+      applyBgForEvent(active, nowMs, liveFlightSnap).catch(() => {});
     };
 
     (async function bootBg() {
@@ -2372,7 +2427,7 @@
           },
         });
         if (pendingArgs) {
-          await applyBgForEvent(pendingArgs[0], pendingArgs[1]);
+          await applyBgForEvent(pendingArgs[0], pendingArgs[1], pendingArgs[2]);
         } else {
           await applyBgForEvent(null, Date.now());
         }

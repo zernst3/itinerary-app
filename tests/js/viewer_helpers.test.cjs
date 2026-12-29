@@ -320,4 +320,86 @@ test('docs/index.html uses window.ItineraryViewerHelpers (never broken window.Vi
   assert.ok(html.includes('extractShareTokenFromPath'), 'docs/index.html must extract share tokens on /trip/{token}');
   assert.ok(html.includes('ItineraryViewerHelpers.ongoingStack'), 'docs/index.html must delegate ongoingStack to ItineraryViewerHelpers');
   assert.ok(html.includes('Background Only') && html.includes('Show Itinerary'), 'docs/index.html must include Background Only / Show Itinerary toggle');
+  assert.ok(html.includes('setFlightLiveTelemetry'), 'docs/index.html must wire live flight telemetry into the 3D globe');
+});
+
+test('computeLiveFlightPosition anchors 3D globe to real FlightAware coordinates & early ETA instead of lagging on schedule', () => {
+  const chs = H.lookupAirportCoords('CHS');
+  const lga = H.lookupAirportCoords('LGA');
+  // Scheduled 5:26 PM - 7:30 PM EST (22:26Z - 00:30Z), but flight is 20 min early (ETA 00:10Z)!
+  const flightEv = {
+    event_type: 'flight',
+    title: 'Flight CHS -> LGA',
+    start_time: '2026-12-28T22:26:00Z',
+    end_time: '2026-12-29T00:30:00Z',
+  };
+  const nowMs = Date.parse('2026-12-28T23:45:00Z'); // 4 min after last ADS-B ping
+
+  // Without live telemetry: schedule-only progress lags at ~63%.
+  const schedOnly = H.resolveBackgroundModeForEvent(flightEv, nowMs, null, null);
+  assert.equal(schedOnly.liveTelemetry.source, 'schedule');
+  assert.ok(schedOnly.progress < 0.66, `expected schedule-only progress < 0.66, got ${schedOnly.progress}`);
+
+  // With live FlightAware snapshot: anchors directly to real lat/lon over DE/NJ and drifts forward cleanly!
+  const liveSnap = {
+    status: 'en_route',
+    actual_departure: '2026-12-28T22:26:00Z',
+    estimated_arrival: '2026-12-29T00:10:00Z',
+    arrival_delay_secs: -1200,
+    progress_percent: 83,
+    latitude: 39.25,
+    longitude: -75.40,
+    heading: 32.0,
+    position_timestamp: '2026-12-28T23:41:00Z',
+    track_points: [
+      { lat: 35.8, lon: -78.7, timestamp: '2026-12-28T23:05:00Z' },
+      { lat: 37.5, lon: -77.3, timestamp: '2026-12-28T23:25:00Z' },
+      { lat: 39.25, lon: -75.4, timestamp: '2026-12-28T23:41:00Z' },
+    ],
+  };
+  const liveSpec = H.resolveBackgroundModeForEvent(flightEv, nowMs, null, liveSnap);
+  assert.equal(liveSpec.liveTelemetry.source, 'live_coords');
+  assert.ok(liveSpec.progress >= 0.83, `expected live progress >= 0.83, got ${liveSpec.progress}`);
+  assert.ok(liveSpec.liveTelemetry.liveLat > 39.25 && liveSpec.liveTelemetry.liveLat < lga.lat, 'drifts smoothly toward LGA between polls');
+  assert.ok(liveSpec.liveTelemetry.liveLon > -75.40 && liveSpec.liveTelemetry.liveLon < lga.lon, 'drifts smoothly toward LGA longitude');
+  assert.equal(liveSpec.liveTelemetry.heading, 32.0);
+  assert.equal(liveSpec.liveTelemetry.trackPoints.length, 3);
+
+  // When landed, stops drifting forward.
+  const landedPos = H.computeLiveFlightPosition(chs, lga, flightEv, { ...liveSnap, status: 'landed' }, nowMs);
+  assert.equal(landedPos.liveLat, 39.25);
+  assert.equal(landedPos.liveLon, -75.40);
+
+  // Even without lat/lon, live ETA / progress_percent still beats stale scheduled progress.
+  const etaOnly = H.computeLiveFlightPosition(chs, lga, flightEv, {
+    status: 'en_route',
+    actual_departure: '2026-12-28T22:26:00Z',
+    estimated_arrival: '2026-12-29T00:10:00Z',
+    progress_percent: 83,
+  }, nowMs);
+  assert.equal(etaOnly.source, 'live_eta');
+  assert.ok(etaOnly.progress >= 0.83);
+});
+
+test('formatLiveFlightTimingBadge renders early, on-time, delayed, landed, and diverted badges clearly', () => {
+  assert.equal(
+    H.formatLiveFlightTimingBadge({ status: 'en_route', arrival_delay_secs: -1200 }),
+    'En Route · 20 min early'
+  );
+  assert.equal(
+    H.formatLiveFlightTimingBadge({ status: 'en_route', arrival_delay_secs: 60 }),
+    'En Route · On time'
+  );
+  assert.equal(
+    H.formatLiveFlightTimingBadge({ status: 'en_route', arrival_delay_secs: 1080 }),
+    'En Route · 18 min delayed'
+  );
+  assert.equal(
+    H.formatLiveFlightTimingBadge({ status: 'diverted', diverted_to: 'SAV' }),
+    'Diverted to SAV'
+  );
+  assert.equal(
+    H.formatLiveFlightTimingBadge({ status: 'landed' }),
+    'Landed'
+  );
 });
