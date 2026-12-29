@@ -20,6 +20,9 @@ pub struct IncomingEvent {
     /// When `true` on an `"update"`, resets check-in / boarded / arrived / delayed
     /// flags back to `Pending` and clears `status_note` / `check_in_eta`.
     pub reset_check_in: bool,
+    /// When `true` on an `"update"`, preserves original scheduled times for strikethrough
+    /// display and emits a subscriber delay push notification.
+    pub is_delay_or_reschedule: bool,
     pub event: ItineraryEvent,
 }
 
@@ -31,6 +34,7 @@ impl IncomingEvent {
             updates_event_id: draft.updates_event_id,
             cancel_reason: draft.cancel_reason,
             reset_check_in: draft.reset_check_in,
+            is_delay_or_reschedule: draft.is_delay_or_reschedule,
             event: draft.event,
         }
     }
@@ -42,6 +46,7 @@ impl IncomingEvent {
             updates_event_id: self.updates_event_id,
             cancel_reason: self.cancel_reason,
             reset_check_in: self.reset_check_in,
+            is_delay_or_reschedule: self.is_delay_or_reschedule,
             event: self.event,
         }
     }
@@ -64,6 +69,9 @@ pub struct MergeReport {
     pub canceled: usize,
     pub duplicates_skipped: usize,
     pub saved_events: Vec<ItineraryEvent>,
+    /// Subset of `saved_events` whose schedule changed due to a real delay/reschedule
+    /// (`is_delay_or_reschedule == true`), used to notify subscribers.
+    pub delayed_events: Vec<ItineraryEvent>,
     pub flagged_critical: Vec<String>,
     pub overwrite_conflicts: Vec<String>,
 }
@@ -185,6 +193,28 @@ pub fn apply_incoming_events_with_policy(
             } else {
                 merge_two(&working[idx], &item.event)
             };
+            let time_changed = merged.start_time != working[idx].start_time
+                || merged.end_time != working[idx].end_time;
+            let mut is_real_delay = false;
+            if allow_edit_cancel && time_changed {
+                if item.is_delay_or_reschedule {
+                    if merged.start_time != working[idx].start_time {
+                        if let Some(old_start) = working[idx].start_time {
+                            merged.original_start_time.get_or_insert(old_start);
+                        }
+                    }
+                    if merged.end_time != working[idx].end_time {
+                        if let Some(old_end) = working[idx].end_time {
+                            merged.original_end_time.get_or_insert(old_end);
+                        }
+                    }
+                    is_real_delay = true;
+                } else {
+                    // Silent user correction (typo / wrong initial time): never show crossed-out original time.
+                    merged.original_start_time = None;
+                    merged.original_end_time = None;
+                }
+            }
             if item.reset_check_in {
                 if allow_edit_cancel {
                     merged.check_in_status = crate::models::CheckInStatus::Pending;
@@ -206,6 +236,9 @@ pub fn apply_incoming_events_with_policy(
             }
             working[idx] = merged.clone();
             report.updated += 1;
+            if is_real_delay {
+                report.delayed_events.push(merged.clone());
+            }
             merged
         } else {
             let new_ev = item.event;
@@ -525,6 +558,8 @@ mod tests {
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
+            original_start_time: None,
+            original_end_time: None,
             passes: Vec::new(),
         }
     }
@@ -555,6 +590,7 @@ mod tests {
             updates_event_id: None,
             cancel_reason: String::new(),
             reset_check_in: false,
+            is_delay_or_reschedule: false,
             event: follow_ev,
         };
 
@@ -592,6 +628,7 @@ mod tests {
             updates_event_id: None,
             cancel_reason: String::new(),
             reset_check_in: false,
+            is_delay_or_reschedule: false,
             event: ev,
         };
 
@@ -630,6 +667,7 @@ mod tests {
             updates_event_id: None,
             cancel_reason: String::new(),
             reset_check_in: false,
+            is_delay_or_reschedule: false,
             event: leg2_ev,
         };
 
@@ -651,6 +689,7 @@ mod tests {
             updates_event_id: Some("bus-1".to_owned()),
             cancel_reason: "Strike canceled bus".to_owned(),
             reset_check_in: false,
+            is_delay_or_reschedule: false,
             event: cancel_ev,
         };
 
@@ -690,6 +729,7 @@ mod tests {
             updates_event_id: Some("bus-1".to_owned()),
             cancel_reason: String::new(),
             reset_check_in: false,
+            is_delay_or_reschedule: false,
             event: revised,
         };
         assert_eq!(
@@ -731,6 +771,7 @@ mod tests {
             updates_event_id: None,
             cancel_reason: String::new(),
             reset_check_in: false,
+            is_delay_or_reschedule: false,
             event: dup,
         };
         let report =
@@ -751,6 +792,7 @@ mod tests {
             updates_event_id: Some("flt-jfk-fco".to_owned()),
             cancel_reason: String::new(),
             reset_check_in: true,
+            is_delay_or_reschedule: false,
             event: blank_event("tmp", "Flight JFK -> FCO", EventType::Flight),
         };
         let report =
@@ -760,5 +802,92 @@ mod tests {
         assert_eq!(saved.check_in_status, crate::models::CheckInStatus::Pending);
         assert!(saved.status_note.is_empty());
         assert_eq!(saved.status, EventStatus::Scheduled);
+    }
+
+    #[test]
+    fn ai_delay_preserves_original_times_across_cascading_delays_while_correction_clears_them() {
+        let orig_dep = Utc.with_ymd_and_hms(2026, 12, 29, 22, 25, 0).unwrap();
+        let orig_arr = Utc.with_ymd_and_hms(2026, 12, 30, 6, 45, 0).unwrap();
+        let delay1_dep = Utc.with_ymd_and_hms(2026, 12, 29, 23, 39, 0).unwrap();
+        let delay1_arr = Utc.with_ymd_and_hms(2026, 12, 30, 7, 59, 0).unwrap();
+        let delay2_dep = Utc.with_ymd_and_hms(2026, 12, 30, 0, 15, 0).unwrap();
+        let delay2_arr = Utc.with_ymd_and_hms(2026, 12, 30, 8, 35, 0).unwrap();
+
+        let mut existing = blank_event("flt-dl182", "Flight JFK -> FCO", EventType::Flight);
+        existing.start_time = Some(orig_dep);
+        existing.end_time = Some(orig_arr);
+
+        // 1. First real airline delay: preserves original times and flags delayed_events for push.
+        let mut patch1 = blank_event("tmp1", "Flight JFK -> FCO", EventType::Flight);
+        patch1.start_time = Some(delay1_dep);
+        patch1.end_time = Some(delay1_arr);
+        patch1.status_note = "Delayed by 1 hour 14 minutes".to_owned();
+        let r1 = apply_incoming_events_with_policy(
+            &[existing],
+            vec![IncomingEvent {
+                action: "update".to_owned(),
+                updates_event_id: Some("flt-dl182".to_owned()),
+                cancel_reason: String::new(),
+                reset_check_in: false,
+                is_delay_or_reschedule: true,
+                event: patch1,
+            }],
+            "trip-eu",
+            true,
+        );
+        assert_eq!(r1.delayed_events.len(), 1);
+        let after1 = r1.saved_events[0].clone();
+        assert_eq!(after1.start_time, Some(delay1_dep));
+        assert_eq!(after1.end_time, Some(delay1_arr));
+        assert_eq!(after1.original_start_time, Some(orig_dep));
+        assert_eq!(after1.original_end_time, Some(orig_arr));
+
+        // 2. Second cascading delay: keeps the TRUE original scheduled times (orig_dep / orig_arr).
+        let mut patch2 = blank_event("tmp2", "Flight JFK -> FCO", EventType::Flight);
+        patch2.start_time = Some(delay2_dep);
+        patch2.end_time = Some(delay2_arr);
+        let r2 = apply_incoming_events_with_policy(
+            &[after1],
+            vec![IncomingEvent {
+                action: "update".to_owned(),
+                updates_event_id: Some("flt-dl182".to_owned()),
+                cancel_reason: String::new(),
+                reset_check_in: false,
+                is_delay_or_reschedule: true,
+                event: patch2,
+            }],
+            "trip-eu",
+            true,
+        );
+        assert_eq!(r2.delayed_events.len(), 1);
+        let after2 = r2.saved_events[0].clone();
+        assert_eq!(after2.start_time, Some(delay2_dep));
+        assert_eq!(after2.original_start_time, Some(orig_dep));
+        assert_eq!(after2.original_end_time, Some(orig_arr));
+
+        // 3. Silent user correction (is_delay_or_reschedule = false): clears strikethrough times and sends NO delay push.
+        let mut fix = blank_event("tmp3", "Flight JFK -> FCO", EventType::Flight);
+        fix.start_time = Some(orig_dep);
+        fix.end_time = Some(orig_arr);
+        let r3 = apply_incoming_events_with_policy(
+            &[after2],
+            vec![IncomingEvent {
+                action: "update".to_owned(),
+                updates_event_id: Some("flt-dl182".to_owned()),
+                cancel_reason: String::new(),
+                reset_check_in: false,
+                is_delay_or_reschedule: false,
+                event: fix,
+            }],
+            "trip-eu",
+            true,
+        );
+        assert!(
+            r3.delayed_events.is_empty(),
+            "silent correction must not emit delay push"
+        );
+        let after3 = &r3.saved_events[0];
+        assert_eq!(after3.original_start_time, None);
+        assert_eq!(after3.original_end_time, None);
     }
 }

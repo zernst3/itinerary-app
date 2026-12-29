@@ -497,6 +497,8 @@ pub mod vault {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                original_start_time: None,
+                original_end_time: None,
                 passes: Vec::new(),
             }
         }

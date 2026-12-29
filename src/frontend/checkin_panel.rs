@@ -79,7 +79,9 @@ fn pick_and_upload_postcard_js(
     )
 }
 
-fn parse_eta_input(raw: &str) -> Option<DateTime<Utc>> {
+fn parse_eta_input(raw: &str, tz: chrono_tz::Tz) -> Option<DateTime<Utc>> {
+    use chrono::TimeZone;
+
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -88,7 +90,10 @@ fn parse_eta_input(raw: &str) -> Option<DateTime<Utc>> {
         return Some(dt.with_timezone(&Utc));
     }
     if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M") {
-        return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
+        return tz
+            .from_local_datetime(&naive)
+            .earliest()
+            .map(|dt| dt.with_timezone(&Utc));
     }
     None
 }
@@ -180,17 +185,31 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
         return rsx! {};
     };
     let ev_id_for_submit = ev.id.clone();
+    let ev_eta_tz_str = if ev.end_timezone.trim().is_empty() {
+        ev.timezone.as_str()
+    } else {
+        ev.end_timezone.as_str()
+    };
+    let ev_eta_tz: chrono_tz::Tz = ev_eta_tz_str
+        .trim()
+        .parse()
+        .unwrap_or(chrono_tz::America::New_York);
+    let ev_eta_tz_display = if ev_eta_tz_str.trim().is_empty() {
+        "America/New_York".to_owned()
+    } else {
+        ev_eta_tz_str.trim().to_owned()
+    };
 
     let submit_checkin = move |(action, event_id): (CheckInAction, String)| async move {
         let eta_raw = eta_input.read().trim().to_owned();
         let parsed_eta = if eta_raw.is_empty() {
             None
         } else {
-            match parse_eta_input(&eta_raw) {
+            match parse_eta_input(&eta_raw, ev_eta_tz) {
                 Some(dt) => Some(dt),
                 None => {
                     local_err.set(Some(
-                        "Invalid ETA format. Use YYYY-MM-DDTHH:MM (UTC).".to_owned(),
+                        "Invalid ETA format. Use YYYY-MM-DDTHH:MM (event local time).".to_owned(),
                     ));
                     return;
                 }
@@ -384,7 +403,7 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                 div { class: "checkin-drawer",
                     if action == CheckInAction::Delayed {
                         div { class: "input-group",
-                            label { class: "input-label", "New Expected Date/Time (UTC, optional — leave blank for indefinite delay & 30-min reminders)" }
+                            label { class: "input-label", "New Expected Date/Time ({ev_eta_tz_display}, optional — leave blank for indefinite delay & 30-min reminders)" }
                             input {
                                 class: "input-field mono",
                                 r#type: "datetime-local",
@@ -655,6 +674,8 @@ mod tests {
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
+            original_start_time: None,
+            original_end_time: None,
             passes: Vec::new(),
         }
     }

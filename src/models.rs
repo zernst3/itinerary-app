@@ -241,6 +241,13 @@ pub struct ItineraryEvent {
     pub start_time: Option<DateTime<Utc>>,
     #[serde(default)]
     pub end_time: Option<DateTime<Utc>>,
+    /// Original scheduled start time preserved ONLY when an event is delayed/rescheduled
+    /// (cleared on silent user corrections so family sees strikethrough only for true delays).
+    #[serde(default)]
+    pub original_start_time: Option<DateTime<Utc>>,
+    /// Original scheduled end/arrival time preserved ONLY when delayed/rescheduled.
+    #[serde(default)]
+    pub original_end_time: Option<DateTime<Utc>>,
     /// Optional IANA timezone where the event starts / departs
     /// (e.g. `"America/New_York"` for a JFK departure).
     #[serde(default)]
@@ -588,6 +595,11 @@ pub struct PendingDraftItem {
     /// clears `status_note` / `check_in_eta` (e.g. "Remove boarded/arrived flags").
     #[serde(default)]
     pub reset_check_in: bool,
+    /// When `true` on an `"update"`, indicates a real carrier/event delay or reschedule
+    /// (preserves original times for strikethrough and triggers delay push notifications),
+    /// vs. `false` for a silent user correction/typo fix.
+    #[serde(default)]
+    pub is_delay_or_reschedule: bool,
     pub event: ItineraryEvent,
 }
 
@@ -948,6 +960,8 @@ mod tests {
             title: "Train to Boston".to_owned(),
             start_time: Some(Utc.with_ymd_and_hms(2026, 9, 10, 14, 0, 0).unwrap()),
             end_time: Some(Utc.with_ymd_and_hms(2026, 9, 10, 18, 0, 0).unwrap()),
+            original_start_time: None,
+            original_end_time: None,
             timezone: "America/New_York".to_owned(),
             end_timezone: String::new(),
             location_name: "Penn Station".to_owned(),

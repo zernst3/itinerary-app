@@ -968,6 +968,42 @@ pub mod server {
             let first_tid = report.saved_events.first().map(|e| e.trip_id.as_str());
             let _ = notify_family_subscribers(&db, notice, "event:added_ai", first_tid).await;
         }
+        for delayed_ev in &report.delayed_events {
+            let mut body = format!("{} has been delayed", delayed_ev.title);
+            if !delayed_ev.status_note.trim().is_empty() {
+                body.push_str(&format!(" — {}", delayed_ev.status_note.trim()));
+            } else if let Some(st) = delayed_ev.start_time {
+                let tz = delayed_ev
+                    .timezone
+                    .trim()
+                    .parse::<chrono_tz::Tz>()
+                    .unwrap_or(chrono_tz::America::New_York);
+                body.push_str(&format!(
+                    " — new time {}",
+                    st.with_timezone(&tz).format("%a, %b %-d, %-I:%M %p %Z")
+                ));
+            }
+            let notice = PushNotice {
+                id: uuid::Uuid::new_v4().to_string(),
+                title: if delayed_ev.event_type == crate::models::EventType::Flight {
+                    "Flight Delayed".to_owned()
+                } else {
+                    "Schedule Delayed".to_owned()
+                },
+                body,
+                url: format!("/?event={}", delayed_ev.id),
+                tag: "itinerary-delay".to_owned(),
+                image: None,
+                created_at: chrono::Utc::now(),
+            };
+            let _ = notify_family_subscribers(
+                &db,
+                notice,
+                "event:delayed_ai",
+                Some(delayed_ev.trip_id.as_str()),
+            )
+            .await;
+        }
 
         let mut reply = if !saved_ok {
             "Parsed the events, but encountered a database error saving some of them.".to_owned()
@@ -3341,6 +3377,8 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                original_start_time: None,
+                original_end_time: None,
                 passes: Vec::new(),
             };
             db.save_event(ev).await.unwrap();
@@ -3658,6 +3696,8 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                original_start_time: None,
+                original_end_time: None,
                 passes: Vec::new(),
             };
             db.save_event(ev.clone()).await.unwrap();
@@ -3795,6 +3835,8 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                original_start_time: None,
+                original_end_time: None,
                 passes: Vec::new(),
             };
 
@@ -3958,6 +4000,8 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                original_start_time: None,
+                original_end_time: None,
                 passes: Vec::new(),
             };
             db.save_event(mk_ev("ev-italy-1", "trip-italy", "Stay in Rome"))
@@ -4189,6 +4233,8 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                original_start_time: None,
+                original_end_time: None,
                 passes: Vec::new(),
             };
             db.save_event(mk_ev("ev-eu", "trip-europe", "Rome Stay"))
@@ -4399,6 +4445,8 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                original_start_time: None,
+                original_end_time: None,
                 passes: Vec::new(),
             };
             db.save_event(ev).await.unwrap();
@@ -4486,6 +4534,8 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                original_start_time: None,
+                original_end_time: None,
                 passes: Vec::new(),
             };
             db.save_event(ev.clone()).await.unwrap();
