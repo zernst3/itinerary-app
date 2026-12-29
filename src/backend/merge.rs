@@ -17,6 +17,9 @@ pub struct IncomingEvent {
     pub action: String,
     pub updates_event_id: Option<String>,
     pub cancel_reason: String,
+    /// When `true` on an `"update"`, resets check-in / boarded / arrived / delayed
+    /// flags back to `Pending` and clears `status_note` / `check_in_eta`.
+    pub reset_check_in: bool,
     pub event: ItineraryEvent,
 }
 
@@ -27,6 +30,7 @@ impl IncomingEvent {
             action: draft.action,
             updates_event_id: draft.updates_event_id,
             cancel_reason: draft.cancel_reason,
+            reset_check_in: draft.reset_check_in,
             event: draft.event,
         }
     }
@@ -37,6 +41,7 @@ impl IncomingEvent {
             action: self.action,
             updates_event_id: self.updates_event_id,
             cancel_reason: self.cancel_reason,
+            reset_check_in: self.reset_check_in,
             event: self.event,
         }
     }
@@ -175,11 +180,26 @@ pub fn apply_incoming_events_with_policy(
                     working[idx].title
                 ));
             }
-            let merged = if allow_edit_cancel {
+            let mut merged = if allow_edit_cancel {
                 merge_two_allowing_overwrite(&working[idx], &item.event)
             } else {
                 merge_two(&working[idx], &item.event)
             };
+            if item.reset_check_in {
+                if allow_edit_cancel {
+                    merged.check_in_status = crate::models::CheckInStatus::Pending;
+                    merged.check_in_eta = None;
+                    merged.status = EventStatus::Scheduled;
+                    merged.status_note.clear();
+                    merged.reminder_count = 0;
+                    merged.last_reminded_at = None;
+                } else {
+                    report.overwrite_conflicts.push(format!(
+                        "Blocked resetting check-in flags on '{}' because edit/cancel permission is off.",
+                        working[idx].title
+                    ));
+                }
+            }
             if merged == working[idx] {
                 report.duplicates_skipped += 1;
                 continue;
@@ -533,6 +553,7 @@ mod tests {
             action: "update".to_owned(),
             updates_event_id: None,
             cancel_reason: String::new(),
+            reset_check_in: false,
             event: follow_ev,
         };
 
@@ -569,6 +590,7 @@ mod tests {
             action: "add".to_owned(),
             updates_event_id: None,
             cancel_reason: String::new(),
+            reset_check_in: false,
             event: ev,
         };
 
@@ -606,6 +628,7 @@ mod tests {
             action: "add".to_owned(),
             updates_event_id: None,
             cancel_reason: String::new(),
+            reset_check_in: false,
             event: leg2_ev,
         };
 
@@ -626,6 +649,7 @@ mod tests {
             action: "cancel".to_owned(),
             updates_event_id: Some("bus-1".to_owned()),
             cancel_reason: "Strike canceled bus".to_owned(),
+            reset_check_in: false,
             event: cancel_ev,
         };
 
@@ -664,6 +688,7 @@ mod tests {
             action: "update".to_owned(),
             updates_event_id: Some("bus-1".to_owned()),
             cancel_reason: String::new(),
+            reset_check_in: false,
             event: revised,
         };
         assert_eq!(
@@ -704,6 +729,7 @@ mod tests {
             action: "add".to_owned(),
             updates_event_id: None,
             cancel_reason: String::new(),
+            reset_check_in: false,
             event: dup,
         };
         let report =
@@ -712,5 +738,26 @@ mod tests {
         assert_eq!(report.updated, 0);
         assert_eq!(report.duplicates_skipped, 1);
         assert!(report.saved_events.is_empty());
+    }
+
+    #[test]
+    fn ai_reset_check_in_clears_boarded_and_arrived_flags_when_edit_allowed() {
+        let mut existing = blank_event("flt-jfk-fco", "Flight JFK -> FCO", EventType::Flight);
+        existing.check_in_status = crate::models::CheckInStatus::Arrived;
+        existing.status_note = "Arrived (12:42 AM CET)".to_owned();
+        let req = IncomingEvent {
+            action: "update".to_owned(),
+            updates_event_id: Some("flt-jfk-fco".to_owned()),
+            cancel_reason: String::new(),
+            reset_check_in: true,
+            event: blank_event("tmp", "Flight JFK -> FCO", EventType::Flight),
+        };
+        let report =
+            apply_incoming_events_with_policy(&[existing], vec![req], "default-trip", true);
+        assert_eq!(report.updated, 1);
+        let saved = &report.saved_events[0];
+        assert_eq!(saved.check_in_status, crate::models::CheckInStatus::Pending);
+        assert!(saved.status_note.is_empty());
+        assert_eq!(saved.status, EventStatus::Scheduled);
     }
 }

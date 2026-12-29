@@ -363,6 +363,21 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                     },
                     "✕ Canceled"
                 }
+                if ev.check_in_status != CheckInStatus::Pending || ev.status == EventStatus::Canceled {
+                    {
+                        let id_undo = ev_id_for_submit.clone();
+                        rsx! {
+                            button {
+                                class: "btn btn-secondary checkin-btn",
+                                disabled: *busy.read(),
+                                onclick: move |_| {
+                                    spawn(submit_checkin((CheckInAction::Undo, id_undo.clone())));
+                                },
+                                "↩ Undo Check-In"
+                            }
+                        }
+                    }
+                }
             }
 
             if let Some(action) = active_drawer {
@@ -386,7 +401,8 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                                 CheckInAction::Canceled => "Cancellation reason (optional)",
                                 CheckInAction::CheckedIn
                                 | CheckInAction::Arrived
-                                | CheckInAction::CheckedOut => "Optional note",
+                                | CheckInAction::CheckedOut
+                                | CheckInAction::Undo => "Optional note",
                             }
                         }
                         textarea {
@@ -416,6 +432,7 @@ pub fn CheckInPanel(events: Vec<ItineraryEvent>, on_updated: EventHandler<String
                                 CheckInAction::CheckedIn => "Confirm At Terminal / Boarded",
                                 CheckInAction::Arrived => "Confirm Arrived",
                                 CheckInAction::CheckedOut => "Confirm Checked Out",
+                                CheckInAction::Undo => "Undo Check-In",
                             };
                             rsx! {
                                 button {
