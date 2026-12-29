@@ -121,13 +121,16 @@
       this.nightLights = [];
       this.waterMeshes = [];
       this.terrainMaterials = [];
+      this._flightTelemetryUpdater = null;
 
       this.flightConfig = {
         from: { lat: 40.6413, lon: -73.7781, label: 'NYC' },
         to: { lat: 41.8003, lon: 12.2389, label: 'Rome' },
         progress: 0.45,
+        liveTelemetry: null,
         visitedIso: DEFAULT_VISITED_ISO.slice(),
       };
+      this._flightTelemetryUpdater = null;
       this.transitConfig = {
         vehicle: 'train', // 'train' | 'road'
         biome: 'countryside', // 'urban' | 'suburban' | 'countryside' | 'coastal'
@@ -370,6 +373,7 @@
       this.waterMeshes = [];
       this.waterMaterials = [];
       this.terrainMaterials = [];
+      this._flightTelemetryUpdater = null;
       while (this.rootGroup.children.length) {
         const obj = this.rootGroup.children[0];
         this.rootGroup.remove(obj);
@@ -390,6 +394,17 @@
       this.currentDate = date instanceof Date ? new Date(date.getTime()) : new Date(date);
       this.applySolarLighting();
       return this.getSolarInfo();
+    }
+
+    setFlightLiveTelemetry(telemetry) {
+      this.flightConfig.liveTelemetry = telemetry || null;
+      if (telemetry && Number.isFinite(telemetry.progress)) {
+        this.flightConfig.progress = Math.max(0.02, Math.min(0.98, telemetry.progress));
+        this.flightConfig.lockProgress = true;
+      }
+      if (typeof this._flightTelemetryUpdater === 'function') {
+        this._flightTelemetryUpdater(this.flightConfig.liveTelemetry);
+      }
     }
 
     async setMode(mode, config) {
@@ -596,10 +611,124 @@
       };
 
       const mid = sampleFlightArc(0.5);
-      const arcPts = [];
-      for (let i = 0; i <= 96; i++) arcPts.push(sampleFlightArc(i / 96));
-      const arcGeo = new THREE.BufferGeometry().setFromPoints(arcPts);
-      globeGroup.add(new THREE.Line(arcGeo, new THREE.LineBasicMaterial({ color: 0xf2a93b, transparent: true, opacity: 0.95 })));
+
+      const slerpUnits = (uA, uB, steps, altFn) => {
+        const dot = Math.max(-1, Math.min(1, uA.dot(uB)));
+        const ang = Math.acos(dot);
+        const pts = [];
+        const n = Math.max(2, steps);
+        for (let i = 0; i <= n; i++) {
+          const f = i / n;
+          let dir;
+          if (ang < 1e-4) {
+            dir = uA.clone();
+          } else {
+            const sinA = Math.sin(ang);
+            const w1 = Math.sin((1 - f) * ang) / sinA;
+            const w2 = Math.sin(f * ang) / sinA;
+            dir = uA.clone().multiplyScalar(w1).add(uB.clone().multiplyScalar(w2)).normalize();
+          }
+          pts.push(dir.multiplyScalar(altFn(f)));
+        }
+        return pts;
+      };
+
+      const flownLine = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([vStart, vEnd]),
+        new THREE.LineBasicMaterial({ color: 0xf2a93b, transparent: true, opacity: 0.98 })
+      );
+      const remainingLine = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([vStart, vEnd]),
+        new THREE.LineBasicMaterial({ color: 0x5eead4, transparent: true, opacity: 0.56 })
+      );
+      globeGroup.add(flownLine, remainingLine);
+
+      let livePlanePos = null;
+      let livePlaneAhead = null;
+
+      const rebuildFlightPaths = (telemetry) => {
+        const useT = Math.max(0.01, Math.min(0.99,
+          (telemetry && Number.isFinite(telemetry.progress))
+            ? telemetry.progress
+            : (typeof this.flightConfig.progress === 'number' ? this.flightConfig.progress : 0.45)
+        ));
+
+        let flownPts;
+        let remPts;
+        if (telemetry && Number.isFinite(telemetry.liveLat) && Number.isFinite(telemetry.liveLon)) {
+          const liveUnit = latLonToVec3(telemetry.liveLat, telemetry.liveLon, 1).normalize();
+          const liveAlt = R + baseAlt + Math.sin(Math.PI * useT) * arcLift;
+          livePlanePos = liveUnit.clone().multiplyScalar(liveAlt);
+
+          // Orient nose along live ADS-B heading when available, else toward destination.
+          if (Number.isFinite(telemetry.heading)) {
+            const hdgRad = (telemetry.heading * Math.PI) / 180;
+            const latRad = (telemetry.liveLat * Math.PI) / 180;
+            const stepDeg = 0.45;
+            const dLat = stepDeg * Math.cos(hdgRad);
+            const dLon = (stepDeg * Math.sin(hdgRad)) / Math.max(0.15, Math.cos(latRad));
+            livePlaneAhead = latLonToVec3(
+              Math.max(-89.5, Math.min(89.5, telemetry.liveLat + dLat)),
+              telemetry.liveLon + dLon,
+              liveAlt
+            );
+          } else {
+            const aheadSeg = slerpUnits(liveUnit, toUnit, 20, () => liveAlt);
+            livePlaneAhead = aheadSeg[1] || vEnd.clone();
+          }
+
+          // Flown path: origin -> observed track breadcrumbs -> live aircraft position.
+          const waypoints = [fromUnit];
+          if (Array.isArray(telemetry.trackPoints)) {
+            for (const tp of telemetry.trackPoints) {
+              if (tp && Number.isFinite(tp.lat) && Number.isFinite(tp.lon)) {
+                const u = latLonToVec3(tp.lat, tp.lon, 1).normalize();
+                if (u.distanceTo(waypoints[waypoints.length - 1]) > 0.002) {
+                  waypoints.push(u);
+                }
+              }
+            }
+          }
+          if (liveUnit.distanceTo(waypoints[waypoints.length - 1]) > 0.001) {
+            waypoints.push(liveUnit);
+          }
+
+          flownPts = [];
+          const segCount = Math.max(1, waypoints.length - 1);
+          const stepsPerSeg = Math.max(8, Math.round(56 / segCount));
+          for (let s = 0; s < segCount; s++) {
+            const f0 = (s / segCount) * useT;
+            const f1 = ((s + 1) / segCount) * useT;
+            const seg = slerpUnits(waypoints[s], waypoints[s + 1], stepsPerSeg, (k) => {
+              const g = f0 + (f1 - f0) * k;
+              return R + baseAlt + Math.sin(Math.PI * g) * arcLift;
+            });
+            for (let j = s === 0 ? 0 : 1; j < seg.length; j++) flownPts.push(seg[j]);
+          }
+
+          // Remaining path: live aircraft position -> destination airport.
+          remPts = slerpUnits(liveUnit, toUnit, 48, (k) => {
+            const g = useT + (1 - useT) * k;
+            return R + baseAlt + Math.sin(Math.PI * g) * arcLift;
+          });
+        } else {
+          livePlanePos = null;
+          livePlaneAhead = null;
+          flownPts = [];
+          remPts = [];
+          const splitIdx = Math.max(1, Math.min(95, Math.round(useT * 96)));
+          for (let i = 0; i <= splitIdx; i++) flownPts.push(sampleFlightArc(i / 96));
+          for (let i = splitIdx; i <= 96; i++) remPts.push(sampleFlightArc(i / 96));
+        }
+
+        flownLine.geometry.dispose();
+        flownLine.geometry = new THREE.BufferGeometry().setFromPoints(flownPts);
+        remainingLine.geometry.dispose();
+        remainingLine.geometry = new THREE.BufferGeometry().setFromPoints(remPts);
+      };
+
+      this._flightTelemetryUpdater = rebuildFlightPaths;
+      rebuildFlightPaths(this.flightConfig.liveTelemetry);
 
       // Scale origin/destination pins and airplane tightly with camera altitude
       // so the plane icon is crisp and accurately pinpoints the state/city underneath.
@@ -696,8 +825,8 @@
       const checkPts = [vStart, null, vEnd];
       this.animFn = (dt) => {
         const useT = this.flightConfig.lockProgress ? this.flightConfig.progress : t;
-        const pos = sampleFlightArc(Math.max(0.01, Math.min(0.99, useT)));
-        const ahead = sampleFlightArc(Math.min(1, useT + 0.02));
+        const pos = livePlanePos ? livePlanePos : sampleFlightArc(Math.max(0.01, Math.min(0.99, useT)));
+        const ahead = livePlaneAhead ? livePlaneAhead : sampleFlightArc(Math.min(1, useT + 0.02));
         planeMesh.position.copy(pos);
         checkPts[1] = pos;
 
