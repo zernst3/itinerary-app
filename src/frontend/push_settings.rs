@@ -19,6 +19,11 @@ use crate::models::VapidKeyResponse;
 
 const STATUS_JS: &str = r#"return await (async () => {
     try {
+        const nativeRem = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.ItineraryReminder;
+        if (nativeRem && typeof nativeRem.getStatus === 'function') {
+            const st = await nativeRem.getStatus();
+            return !!(st && st.enabled);
+        }
         if (!('serviceWorker' in navigator) || !('PushManager' in window)) return false;
         const reg = await navigator.serviceWorker.getRegistration('/');
         if (!reg) return false;
@@ -39,6 +44,11 @@ const STATUS_JS: &str = r#"return await (async () => {
 
 const UNSUBSCRIBE_JS: &str = r#"return await (async () => {
     try {
+        const nativeRem = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.ItineraryReminder;
+        if (nativeRem && typeof nativeRem.disable === 'function') {
+            await nativeRem.disable();
+            return 'UNSUB:Native Android check-in reminders turned off on this device.';
+        }
         const reg = await navigator.serviceWorker.getRegistration('/');
         const sub = reg ? await reg.pushManager.getSubscription() : null;
         if (!sub) return 'UNSUB:Check-in reminders are off on this device.';
@@ -78,8 +88,19 @@ fn subscribe_js(pub_key: &str, token: &str) -> String {
         return 'ERR:' + msg;
     }};
     try {{
+        const nativeRem = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.ItineraryReminder;
+        if (nativeRem && typeof nativeRem.enable === 'function') {{
+            await nativeRem.enable({{
+                apiBase: window.location.origin,
+                token: '{token}'
+            }});
+            return 'OK:Native Android check-in reminders enabled (checks every 5 min).';
+        }}
         if (!('serviceWorker' in navigator) || !('PushManager' in window)) {{
-            return await reportErr('Web Push needs a push-capable browser (on iOS: Safari, installed to the Home Screen).');
+            return await reportErr('Web Push needs a push-capable browser (or update your Android app for native reminders).');
+        }}
+        if (!'{pub_key}') {{
+            return await reportErr('Push is not configured on the server (VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY).');
         }}
         const perm = await Notification.requestPermission();
         if (perm !== 'granted') return await reportErr('Notification permission denied.');
@@ -167,24 +188,13 @@ pub fn AdminPushSettings() -> Element {
             return;
         }
 
-        let Some(v) = vapid.read().clone() else {
-            msg.set(Some((
-                true,
-                "Push configuration not loaded yet. Try again.".to_owned(),
-            )));
-            busy.set(false);
-            return;
-        };
-        if !v.configured || v.public_key.is_empty() {
-            msg.set(Some((
-                true,
-                "Push is not configured on the server (VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY)."
-                    .to_owned(),
-            )));
-            busy.set(false);
-            return;
-        }
-        let js = subscribe_js(&v.public_key, &get_token().unwrap_or_default());
+        let pub_key = vapid
+            .read()
+            .as_ref()
+            .filter(|v| v.configured && !v.public_key.is_empty())
+            .map(|v| v.public_key.clone())
+            .unwrap_or_default();
+        let js = subscribe_js(&pub_key, &get_token().unwrap_or_default());
         match dioxus::document::eval(&js).await {
             Ok(val) => {
                 let s = val.as_str().unwrap_or("ERR:Could not enable push.");

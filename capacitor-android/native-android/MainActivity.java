@@ -18,6 +18,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(ItineraryPassPlugin.class);
+        registerPlugin(ItineraryReminderPlugin.class);
         super.onCreate(savedInstanceState);
         handleShareIntent(getIntent());
     }
