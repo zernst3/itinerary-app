@@ -1727,6 +1727,13 @@ pub mod server {
                     trimmed_note.clone()
                 };
             }
+            CheckInAction::Undo => {
+                ev.check_in_status = CheckInStatus::Pending;
+                ev.check_in_eta = None;
+                ev.status = EventStatus::Scheduled;
+                ev.status_note.clear();
+                ev.last_reminded_at = None;
+            }
         }
 
         if let Err(e) = db.save_event(ev.clone()).await {
@@ -1778,17 +1785,35 @@ pub mod server {
 
         // Notify subscribed family devices via Web Push (deep-linked to this event,
         // automatically carrying the event's Live Postcard image banner if attached!).
+        let (notice_title, notice_body) = if req.action == CheckInAction::Undo {
+            (
+                "Check-In Correction".to_owned(),
+                if trimmed_note.is_empty() {
+                    format!(
+                        "Accidental check-in on {} was undone — still scheduled as normal.",
+                        ev.title
+                    )
+                } else {
+                    format!("{}: {}", ev.title, trimmed_note)
+                },
+            )
+        } else {
+            (
+                "Travel Update".to_owned(),
+                if ev.status_note.trim().is_empty() {
+                    format!("Update on {}", ev.title)
+                } else {
+                    format!("{}: {}", ev.title, ev.status_note)
+                },
+            )
+        };
         let notice = PushNotice {
             id: uuid::Uuid::new_v4().to_string(),
-            title: "Travel Update".to_owned(),
-            body: if ev.status_note.trim().is_empty() {
-                format!("Update on {}", ev.title)
-            } else {
-                format!("{}: {}", ev.title, ev.status_note)
-            },
+            title: notice_title,
+            body: notice_body,
             url: format!("/?event={}", ev.id),
             tag: "itinerary-family-update".to_owned(),
-            image: if !ev.postcard_token.is_empty() {
+            image: if req.action != CheckInAction::Undo && !ev.postcard_token.is_empty() {
                 Some(format!("/api/postcard/{}.jpg", ev.postcard_token))
             } else {
                 None
@@ -3972,6 +3997,70 @@ pub mod server {
             assert!(!should_deliver_push(&parent_sub, None, &all_trips));
             assert!(!should_deliver_push(&saved_sub, None, &all_trips));
 
+            let _ = std::fs::remove_file(tmp);
+        }
+
+        #[tokio::test]
+        async fn checkin_undo_resets_arrived_status_and_sends_correction_notification() {
+            use crate::models::{CheckInStatus, EventStatus, EventType};
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir()
+                .join(format!("itinerary_undo_ci_{}.json", uuid::Uuid::new_v4()));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let ev = ItineraryEvent {
+                id: "ev-jfk-fco".to_owned(),
+                trip_id: "t-eu".to_owned(),
+                title: "Flight JFK -> FCO".to_owned(),
+                start_time: Some(chrono::Utc::now() + chrono::Duration::hours(24)),
+                end_time: Some(chrono::Utc::now() + chrono::Duration::hours(32)),
+                timezone: "America/New_York".to_owned(),
+                end_timezone: "Europe/Rome".to_owned(),
+                location_name: "FCO".to_owned(),
+                address: String::new(),
+                city: "Rome".to_owned(),
+                provider: "Delta".to_owned(),
+                who: String::new(),
+                booking_ref: String::new(),
+                tracking_number: String::new(),
+                tracking_url: String::new(),
+                details: String::new(),
+                event_type: EventType::Flight,
+                source: "manual".to_owned(),
+                status: EventStatus::Scheduled,
+                status_note: "Arrived (12:42 AM CET)".to_owned(),
+                check_in_status: CheckInStatus::Arrived,
+                check_in_eta: None,
+                last_reminded_at: Some(chrono::Utc::now()),
+                reminder_count: 1,
+                postcard_token: String::new(),
+                postcard_image: String::new(),
+                postcard_caption: String::new(),
+                postcard_taken_at: None,
+            };
+            db.save_event(ev).await.unwrap();
+            let router = build_api_router(Arc::clone(&db));
+
+            let resp = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/checkin/ev-jfk-fco")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(r#"{"action":"undo","note":""}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let after = db.get_events().await.unwrap();
+            assert_eq!(after[0].check_in_status, CheckInStatus::Pending);
+            assert!(after[0].status_note.is_empty());
+            assert_eq!(after[0].status, EventStatus::Scheduled);
+
+            let notice = db.get_latest_push_notice().await.unwrap().unwrap();
+            assert_eq!(notice.title, "Check-In Correction");
+            assert!(notice.body.contains("Flight JFK -> FCO"));
             let _ = std::fs::remove_file(tmp);
         }
     }

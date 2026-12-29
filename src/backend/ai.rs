@@ -149,6 +149,8 @@ pub mod ai_client {
         #[serde(default)]
         cancel_reason: String,
         #[serde(default)]
+        reset_check_in: bool,
+        #[serde(default)]
         status_note: String,
         #[serde(default)]
         title: String,
@@ -274,6 +276,10 @@ pub mod ai_client {
                             "cancel_reason": {
                                 "type": "STRING",
                                 "description": "Short reason if action is 'cancel' (e.g. 'Flight rebooked', 'Bus canceled due to strike'). Empty string otherwise."
+                            },
+                            "reset_check_in": {
+                                "type": "BOOLEAN",
+                                "description": "Set true ONLY when the traveler explicitly asks to undo, clear, or remove check-in / boarded / arrived / delayed / canceled status flags on an existing event (e.g. 'Remove the boarded and arrived flags on my JFK to FCO flight'). Set action='update' and updates_event_id to that event's id."
                             },
                             "status_note": {
                                 "type": "STRING",
@@ -637,6 +643,7 @@ pub mod ai_client {
                 action: raw.action.trim().to_ascii_lowercase(),
                 updates_event_id,
                 cancel_reason: raw.cancel_reason.trim().to_owned(),
+                reset_check_in: raw.reset_check_in,
                 event,
             });
         }
@@ -988,6 +995,7 @@ pub mod ai_client {
                     action: "cancel".to_owned(),
                     updates_event_id: matched.map(|e| e.id.clone()),
                     cancel_reason: "Canceled via traveler update".to_owned(),
+                    reset_check_in: false,
                     event: ItineraryEvent {
                         id: uuid::Uuid::new_v4().to_string(),
                         trip_id: String::new(),
@@ -1041,6 +1049,7 @@ pub mod ai_client {
                 action: "add".to_owned(),
                 updates_event_id: None,
                 cancel_reason: String::new(),
+                reset_check_in: false,
                 event: ItineraryEvent {
                     id: uuid::Uuid::new_v4().to_string(),
                     trip_id: String::new(),

@@ -504,6 +504,10 @@ pub struct PendingDraftItem {
     pub updates_event_id: Option<String>,
     #[serde(default)]
     pub cancel_reason: String,
+    /// When `true` on an `"update"`, resets `check_in_status` to `Pending` and
+    /// clears `status_note` / `check_in_eta` (e.g. "Remove boarded/arrived flags").
+    #[serde(default)]
+    pub reset_check_in: bool,
     pub event: ItineraryEvent,
 }
 
@@ -681,6 +685,7 @@ pub enum CheckInAction {
     Delayed,
     Changed,
     Canceled,
+    Undo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
