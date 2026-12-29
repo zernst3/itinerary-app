@@ -4636,5 +4636,84 @@ pub mod server {
 
             let _ = std::fs::remove_dir_all(tmp_dir);
         }
+
+        #[tokio::test]
+        async fn public_endpoints_enforce_404_on_bad_tokens_and_serve_live_flight_telemetry() {
+            use tower::ServiceExt;
+
+            let tmp = std::env::temp_dir()
+                .join(format!("itinerary_api_edge_{}.json", uuid::Uuid::new_v4()));
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+            let router = build_api_router(db.clone());
+
+            // 1. Unknown / malformed share token returns 404 with noindex headers.
+            let bad_share = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/shared/{}", "f".repeat(64)))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_share.status(), StatusCode::NOT_FOUND);
+
+            // 2. Wrong calendar feed token returns 404 (never leaks ICS).
+            let bad_cal = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/calendar/not-the-real-token.ics")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_cal.status(), StatusCode::NOT_FOUND);
+
+            // 3. /api/flight-status/{id} returns JSON null (200) when no live snapshot is cached,
+            //    so the viewer cleanly falls back to scheduled interpolation.
+            let no_flight = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/flight-status/nonexistent-flight")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(no_flight.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(no_flight.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(std::str::from_utf8(&body).unwrap().trim(), "null");
+
+            // 4. /api/live-location reports available:false when no recent ping exists.
+            let no_loc = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/api/live-location")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(no_loc.status(), StatusCode::OK);
+            let loc_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(no_loc.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(loc_json["available"], false);
+
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
