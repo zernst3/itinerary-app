@@ -748,5 +748,71 @@ pub mod server_db {
 
             let _ = std::fs::remove_file(&tmp);
         }
+
+        #[tokio::test]
+        async fn persists_calendar_token_whitelist_processed_emails_and_push_history_across_reloads(
+        ) {
+            let tmp = std::env::temp_dir().join(format!(
+                "itinerary_db_persist_{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            let db = LocalJsonDb::new(&tmp);
+
+            // Calendar feed token is generated once and stays stable across restarts.
+            let tok1 = db.get_or_create_calendar_feed_token().await.unwrap();
+            assert_eq!(tok1.len(), 64);
+            let tok2 = db.get_or_create_calendar_feed_token().await.unwrap();
+            assert_eq!(tok1, tok2);
+
+            // Whitelist lookup is case-insensitive & trims whitespace.
+            db.add_whitelist("  Zach@Example.COM ", "admin")
+                .await
+                .unwrap();
+            assert_eq!(
+                db.is_whitelisted("zach@example.com")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("admin")
+            );
+            assert!(db
+                .is_whitelisted("stranger@example.com")
+                .await
+                .unwrap()
+                .is_none());
+
+            // Processed email IDs prevent duplicate Mailgun webhook ingestion.
+            assert!(!db.has_processed_email("<msg-1@mail>").await.unwrap());
+            db.mark_email_processed("<msg-1@mail>").await.unwrap();
+            assert!(db.has_processed_email("<msg-1@mail>").await.unwrap());
+
+            // Push history retains newest-first order and persists to disk.
+            for i in 0..3 {
+                db.set_latest_push_notice(PushNotice {
+                    id: format!("n-{i}"),
+                    title: format!("Notice {i}"),
+                    body: format!("Body {i}"),
+                    url: "/".to_owned(),
+                    tag: "test".to_owned(),
+                    image: None,
+                    created_at: chrono::Utc::now(),
+                })
+                .await
+                .unwrap();
+            }
+
+            // Reload from disk into a fresh LocalJsonDb instance.
+            let reloaded = LocalJsonDb::new(&tmp);
+            assert_eq!(
+                reloaded.get_or_create_calendar_feed_token().await.unwrap(),
+                tok1
+            );
+            assert!(reloaded.has_processed_email("<msg-1@mail>").await.unwrap());
+            let history = reloaded.get_push_history().await.unwrap();
+            assert_eq!(history.len(), 3);
+            assert_eq!(history[0].id, "n-2");
+
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }

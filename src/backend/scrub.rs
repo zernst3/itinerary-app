@@ -216,10 +216,16 @@ fn scrub_single_token(tok: &str) -> String {
         "password:",
         "passwd=",
         "passwd:",
+        "passphrase=",
+        "passphrase:",
         "api_key=",
+        "api_key:",
         "apikey=",
+        "apikey:",
         "token=",
+        "token:",
         "secret=",
+        "secret:",
     ] {
         if lower.starts_with(prefix) && stripped.len() > prefix.len() {
             return format!("{}[REDACTED]", &stripped[..prefix.len()]);
@@ -335,10 +341,16 @@ fn is_us_dashed_phone(s: &str) -> bool {
         && s[8..12].chars().all(|c| c.is_ascii_digit())
 }
 
-/// Match `(NNN)` or `(NNN)NNN-NNNN` phone tokens without ever matching `(4532-1234-5678-9012)`.
+/// Match `(NNN)` or `(NNN)NNN-NNNN` phone tokens without ever matching `(4532-1234-5678-9012)`
+/// or `(123)4567890123456`.
 fn is_parenthesized_area_phone(tok: &str) -> bool {
     let b = tok.as_bytes();
-    b.len() >= 5 && b[0] == b'(' && b[4] == b')' && tok[1..4].chars().all(|c| c.is_ascii_digit())
+    let digits = tok.chars().filter(char::is_ascii_digit).count();
+    b.len() >= 5
+        && b[0] == b'('
+        && b[4] == b')'
+        && tok[1..4].chars().all(|c| c.is_ascii_digit())
+        && (digits == 3 || digits == 10)
 }
 
 #[cfg(test)]
@@ -375,5 +387,27 @@ Host phone: +39-06-555-0199 or 212-555-0199, ZIP 11430";
         assert!(!scrubbed.contains("882"));
         assert!(!scrubbed.contains("MySecretPassword"));
         assert!(!scrubbed.contains("AIzaSyDummySecretKeyValue1234567890"));
+    }
+
+    #[test]
+    fn redacts_glued_colon_secrets_spaced_amex_and_fake_parenthesized_cards() {
+        let text = "\
+secret:TopSecretValue token:eyJhbGciOiJIUzI1NiJ9 passphrase:my-family-key
+Amex 3782 822463 10005 | Visa 4532 1234 5678 9012 | Masked ****9988
+Fake phone-card (123)4567890123456 vs real phone (212)555-0199
+SSN 123-45-6789 | GitHub ghp_1234567890abcdefghij123456";
+
+        let scrubbed = strip_sensitive_travel_pii(text);
+        assert!(!scrubbed.contains("TopSecretValue"));
+        assert!(!scrubbed.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!scrubbed.contains("my-family-key"));
+        assert!(!scrubbed.contains("822463"));
+        assert!(!scrubbed.contains("5678"));
+        assert!(!scrubbed.contains("9988"));
+        assert!(!scrubbed.contains("4567890123456"));
+        assert!(!scrubbed.contains("123-45-6789"));
+        assert!(!scrubbed.contains("ghp_1234567890abcdefghij123456"));
+        // Real US area-code phone is preserved.
+        assert!(scrubbed.contains("(212)555-0199"));
     }
 }

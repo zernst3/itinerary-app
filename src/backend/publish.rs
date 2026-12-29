@@ -382,4 +382,131 @@ mod tests {
         // Wrong passphrase fails.
         assert!(decrypt_envelope(&env, "wrong-pass").is_err());
     }
+
+    #[test]
+    fn sanitize_and_publish_strip_passes_share_tokens_and_reject_weak_passphrases() {
+        use crate::models::TicketPass;
+
+        let mut ev = ItineraryEvent {
+            id: "flt-pass".to_owned(),
+            trip_id: "trip-eu".to_owned(),
+            title: "Flight JFK -> FCO".to_owned(),
+            start_time: Some(Utc.with_ymd_and_hms(2026, 12, 29, 22, 0, 0).unwrap()),
+            end_time: Some(Utc.with_ymd_and_hms(2026, 12, 30, 6, 0, 0).unwrap()),
+            timezone: "America/New_York".to_owned(),
+            end_timezone: "Europe/Rome".to_owned(),
+            location_name: "JFK Airport".to_owned(),
+            address: String::new(),
+            city: "Rome, Italy".to_owned(),
+            provider: "ITA Airways".to_owned(),
+            who: String::new(),
+            booking_ref: "PNR777".to_owned(),
+            tracking_number: "AZ 609".to_owned(),
+            tracking_url: "https://flightaware.com/live/flight/AZ609".to_owned(),
+            details: "Seat 14A".to_owned(),
+            event_type: EventType::Flight,
+            source: "ai".to_owned(),
+            status: EventStatus::Scheduled,
+            status_note: String::new(),
+            check_in_status: CheckInStatus::Pending,
+            check_in_eta: None,
+            last_reminded_at: None,
+            reminder_count: 0,
+            postcard_token: String::new(),
+            postcard_image: String::new(),
+            postcard_caption: "Passport # P12345678".to_owned(),
+            postcard_taken_at: None,
+            passes: vec![TicketPass {
+                id: "pass-1".to_owned(),
+                label: "JFK -> FCO Boarding Pass".to_owned(),
+                barcode_format: "aztec".to_owned(),
+                barcode_data: "M1ERNST/ZACH          EPNR777 JFKFCOAZ 0609 363Y014A0001 100"
+                    .to_owned(),
+                image_token: "a".repeat(48),
+                image_ext: "png".to_owned(),
+                carrier: "AZ".to_owned(),
+                flight_or_route: "AZ 609".to_owned(),
+                origin: "JFK".to_owned(),
+                destination: "FCO".to_owned(),
+                seat: "14A".to_owned(),
+                gate: "B22".to_owned(),
+                boarding_group: "2".to_owned(),
+                pnr: "PNR777".to_owned(),
+                added_at: Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap(),
+            }],
+        };
+
+        let clean = sanitize_event_for_publish(&ev);
+        assert!(
+            clean.passes.is_empty(),
+            "private boarding passes must NEVER be published"
+        );
+        assert!(clean.booking_ref.is_empty());
+        assert!(!clean.postcard_caption.contains("P12345678"));
+        assert_eq!(
+            clean.tracking_url,
+            "https://flightaware.com/live/flight/AZ609"
+        );
+
+        // Undated event is skipped and counted.
+        let mut undated = ev.clone();
+        undated.id = "undated-1".to_owned();
+        undated.start_time = None;
+        ev.passes.clear();
+
+        let trip = Trip {
+            id: "trip-eu".to_owned(),
+            name: "Europe".to_owned(),
+            start_date: "2026-12-29".to_owned(),
+            end_date: "2027-01-15".to_owned(),
+            notes: "api_key:AIzaSySecretKey123456789012345".to_owned(),
+            ai_context: "Do not leak".to_owned(),
+            share_token: "a".repeat(64),
+            share_hide_private_notes: false,
+            parent_trip_id: String::new(),
+        };
+
+        let out_path = std::env::temp_dir().join(format!(
+            "itinerary_publish_sec_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        // Short passphrase (< 6 chars) must be rejected.
+        assert!(publish_encrypted_snapshot(
+            std::slice::from_ref(&ev),
+            std::slice::from_ref(&trip),
+            "",
+            &out_path,
+            "12345",
+            "Zach",
+            None,
+            None
+        )
+        .is_err());
+
+        let res = publish_encrypted_snapshot(
+            &[ev, undated],
+            &[trip],
+            "",
+            &out_path,
+            "strong-passphrase",
+            "Zach",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.event_count, 1);
+        assert_eq!(res.undated_skipped_count, 1);
+
+        let serialized = std::fs::read_to_string(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+        let env: EncryptedEnvelope = serde_json::from_str(&serialized).unwrap();
+        let decoded = decrypt_envelope(&env, "strong-passphrase").unwrap();
+        assert!(
+            decoded.trips[0].share_token.is_empty(),
+            "share_token must never leak into family snapshot"
+        );
+        assert!(!decoded.trips[0]
+            .notes
+            .contains("AIzaSySecretKey123456789012345"));
+    }
 }

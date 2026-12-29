@@ -13,9 +13,27 @@ pub mod auth_service {
     type HmacSha256 = Hmac<Sha256>;
 
     const DEV_FALLBACK_SECRET: &str = "itinerary-local-dev-only-secret";
+    const MAX_OTP_ATTEMPTS: u8 = 5;
 
-    static OTP_STORE: LazyLock<Mutex<HashMap<String, (String, Instant)>>> =
+    struct OtpEntry {
+        code: String,
+        expiry: Instant,
+        attempts: u8,
+    }
+
+    static OTP_STORE: LazyLock<Mutex<HashMap<String, OtpEntry>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (x, y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
 
     /// True when running in local-only dev mode (`LOCAL_DEV=true`, default true
     /// when unset so running locally with zero config works seamlessly).
@@ -47,13 +65,20 @@ pub mod auth_service {
 
     pub fn generate_otp(email: &str) -> String {
         let mut rng = rand::thread_rng();
-        let code: u32 = rng.gen_range(100_000..999_999);
+        let code: u32 = rng.gen_range(100_000..=999_999);
         let code_str = code.to_string();
 
         if let Ok(mut store) = OTP_STORE.lock() {
             let ttl_secs = AppConfig::from_env().otp_ttl_secs;
             let expiry = Instant::now() + Duration::from_secs(ttl_secs);
-            store.insert(email.trim().to_lowercase(), (code_str.clone(), expiry));
+            store.insert(
+                email.trim().to_lowercase(),
+                OtpEntry {
+                    code: code_str.clone(),
+                    expiry,
+                    attempts: 0,
+                },
+            );
         }
 
         code_str
@@ -64,12 +89,22 @@ pub mod auth_service {
             return false;
         };
         let email_key = email.trim().to_lowercase();
+        let trimmed_input = input_code.trim();
 
-        if let Some((code, expiry)) = store.get(&email_key) {
-            if Instant::now() < *expiry && code == input_code {
-                store.remove(&email_key);
-                return true;
-            }
+        let Some(entry) = store.get_mut(&email_key) else {
+            return false;
+        };
+        if Instant::now() >= entry.expiry {
+            store.remove(&email_key);
+            return false;
+        }
+        if ct_eq_bytes(entry.code.as_bytes(), trimmed_input.as_bytes()) {
+            store.remove(&email_key);
+            return true;
+        }
+        entry.attempts = entry.attempts.saturating_add(1);
+        if entry.attempts >= MAX_OTP_ATTEMPTS {
+            store.remove(&email_key);
         }
         false
     }
@@ -206,5 +241,81 @@ pub mod auth_service {
         let session: UserSession = serde_json::from_slice(&bytes).ok()?;
         let now = usize::try_from(chrono::Utc::now().timestamp()).ok()?;
         (session.exp > now).then_some(session)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+        use super::*;
+
+        #[test]
+        fn otp_verifies_once_trims_whitespace_and_locks_out_after_failed_attempts() {
+            let email = format!("otp-test-{}@example.com", uuid::Uuid::new_v4());
+            let code = generate_otp(&email);
+            assert_eq!(code.len(), 6);
+            assert!(code.chars().all(|c| c.is_ascii_digit()));
+
+            // Trimmed input & case-insensitive email succeed once.
+            assert!(verify_otp(&email.to_uppercase(), &format!(" {code} ")));
+            // Replay of the same OTP is rejected.
+            assert!(!verify_otp(&email, &code));
+
+            // Brute-force lockout: 5 wrong guesses invalidate the active OTP.
+            let email2 = format!("otp-lockout-{}@example.com", uuid::Uuid::new_v4());
+            let code2 = generate_otp(&email2);
+            let wrong = if code2 == "000000" {
+                "111111"
+            } else {
+                "000000"
+            };
+            for _ in 0..MAX_OTP_ATTEMPTS {
+                assert!(!verify_otp(&email2, wrong));
+            }
+            assert!(
+                !verify_otp(&email2, &code2),
+                "OTP must be invalidated after MAX_OTP_ATTEMPTS failed guesses"
+            );
+        }
+
+        #[test]
+        fn jwt_round_trips_and_rejects_tampered_or_expired_tokens() {
+            let token = generate_jwt("  Zach@Example.COM ", "admin").unwrap();
+            let session = verify_jwt(&token).expect("fresh token must verify");
+            assert_eq!(session.email, "zach@example.com");
+            assert_eq!(session.role, "admin");
+
+            // Tampered signature rejected.
+            let (payload, sig) = token.split_once('.').unwrap();
+            let bad_sig = format!("{sig}A");
+            assert!(verify_jwt(&format!("{payload}.{bad_sig}")).is_none());
+
+            // Tampered payload rejected.
+            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            let forged_claims = UserSession {
+                email: "attacker@example.com".to_owned(),
+                role: "admin".to_owned(),
+                exp: session.exp,
+            };
+            let forged_payload = b64.encode(serde_json::to_vec(&forged_claims).unwrap());
+            assert!(verify_jwt(&format!("{forged_payload}.{sig}")).is_none());
+
+            // Malformed token rejected.
+            assert!(verify_jwt("not-a-jwt").is_none());
+            assert!(verify_jwt("").is_none());
+
+            // Expired token signed with the real secret is still rejected.
+            let secret = jwt_secret().unwrap();
+            let expired_claims = UserSession {
+                email: "zach@example.com".to_owned(),
+                role: "admin".to_owned(),
+                exp: 1_000_000, // 1970
+            };
+            let exp_payload = b64.encode(serde_json::to_vec(&expired_claims).unwrap());
+            let mut mac = HmacSha256::new_from_slice(&secret).unwrap();
+            mac.update(exp_payload.as_bytes());
+            let exp_sig = b64.encode(mac.finalize().into_bytes());
+            assert!(verify_jwt(&format!("{exp_payload}.{exp_sig}")).is_none());
+        }
     }
 }
