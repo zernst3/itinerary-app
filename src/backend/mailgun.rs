@@ -53,32 +53,202 @@ pub mod mailgun_webhook {
     /// Extract key/value form fields from EITHER `multipart/form-data` (emails
     /// with attachments) OR `application/x-www-form-urlencoded` (Mailgun's
     /// default for emails without attachments).
+    #[derive(Debug, Clone)]
+    struct MailgunAttachment {
+        filename: String,
+        content_type: String,
+        bytes: Vec<u8>,
+    }
+
+    struct ExtractedMailgun {
+        fields: Vec<(String, String)>,
+        attachments: Vec<MailgunAttachment>,
+    }
+
     async fn extract_mailgun_fields(
         req: Request,
         content_type: &str,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<ExtractedMailgun, String> {
         let lower_ct = content_type.to_ascii_lowercase();
         if lower_ct.starts_with("multipart/form-data") {
             let mut multipart = Multipart::from_request(req, &())
                 .await
                 .map_err(|e| format!("multipart extraction failed: {e}"))?;
             let mut fields = Vec::new();
+            let mut attachments = Vec::new();
             while let Ok(Some(field)) = multipart.next_field().await {
                 let name = field.name().unwrap_or("").to_owned();
                 if name.is_empty() {
                     continue;
                 }
-                if let Ok(text) = field.text().await {
+                let fname = field.file_name().unwrap_or("").to_owned();
+                let f_ct = field.content_type().unwrap_or("").to_ascii_lowercase();
+                let is_file = !fname.is_empty()
+                    || name.starts_with("attachment-")
+                    || f_ct.starts_with("image/")
+                    || f_ct.contains("pdf")
+                    || f_ct.contains("pkpass");
+                if is_file {
+                    if attachments.len() < 4 {
+                        if let Ok(bytes) = field.bytes().await {
+                            if !bytes.is_empty() && bytes.len() <= 6 * 1024 * 1024 {
+                                attachments.push(MailgunAttachment {
+                                    filename: if fname.is_empty() { name } else { fname },
+                                    content_type: f_ct,
+                                    bytes: bytes.to_vec(),
+                                });
+                            }
+                        }
+                    }
+                } else if let Ok(text) = field.text().await {
                     fields.push((name, text));
                 }
             }
-            Ok(fields)
+            Ok(ExtractedMailgun {
+                fields,
+                attachments,
+            })
         } else {
             let Form(fields) = Form::<Vec<(String, String)>>::from_request(req, &())
                 .await
                 .map_err(|e| format!("form extraction failed: {e}"))?;
-            Ok(fields)
+            Ok(ExtractedMailgun {
+                fields,
+                attachments: Vec::new(),
+            })
         }
+    }
+
+    /// Decode any boarding pass / QR / `.pkpass` / PDF attachments from an
+    /// inbound Mailgun email and auto-attach them privately (admin-only) to the
+    /// matching itinerary event (default-attach + notify; only reports ambiguity
+    /// when genuinely unclear).
+    async fn attach_email_pass_attachments(
+        db: &Arc<dyn ItineraryDb>,
+        attachments: &[MailgunAttachment],
+        just_saved_event_ids: &[String],
+    ) -> Vec<String> {
+        use crate::backend::pass_vault::vault::{
+            decode_barcode_from_image_bytes, enrich_from_bcbp, extract_pkpass, into_ticket_pass,
+            match_pass_to_event, ExtractedPass, PassMatchResult,
+        };
+        use ring::rand::{SecureRandom, SystemRandom};
+
+        if attachments.is_empty() {
+            return Vec::new();
+        }
+        let mut notes = Vec::new();
+        let pass_dir = db
+            .local_file_path()
+            .and_then(|p| p.parent().map(std::path::PathBuf::from))
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("passes");
+
+        for att in attachments {
+            let lower = att.filename.to_ascii_lowercase();
+            let is_pkpass = lower.ends_with(".pkpass")
+                || att.content_type.contains("pkpass")
+                || (att.bytes.len() >= 4 && &att.bytes[0..4] == b"PK\x03\x04");
+            let is_pdf = lower.ends_with(".pdf")
+                || att.content_type.contains("pdf")
+                || att.bytes.starts_with(b"%PDF");
+            let is_image = lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || att.content_type.starts_with("image/");
+            if !is_pkpass && !is_pdf && !is_image {
+                continue;
+            }
+
+            let mut extracted = ExtractedPass::default();
+            let mut image_token = String::new();
+            let mut image_ext = String::new();
+
+            if is_pkpass {
+                match extract_pkpass(&att.bytes) {
+                    Ok(pk) => extracted = pk,
+                    Err(_) => continue,
+                }
+            } else {
+                if is_image {
+                    if let Some((fmt, text)) = decode_barcode_from_image_bytes(&att.bytes) {
+                        extracted.barcode_format = fmt;
+                        extracted.barcode_data = text;
+                    } else {
+                        // Skip decorative email logos / signatures that carry no barcode
+                        continue;
+                    }
+                }
+                let ext = if is_pdf {
+                    "pdf"
+                } else if lower.ends_with(".png")
+                    || att.bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+                {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                let mut tok_bytes = [0u8; 24];
+                let _ = SystemRandom::new().fill(&mut tok_bytes);
+                let tok: String = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();
+                if tokio::fs::create_dir_all(&pass_dir).await.is_ok()
+                    && tokio::fs::write(pass_dir.join(format!("{tok}.{ext}")), &att.bytes)
+                        .await
+                        .is_ok()
+                {
+                    image_token = tok;
+                    image_ext = ext.to_owned();
+                }
+            }
+            enrich_from_bcbp(&mut extracted);
+            if extracted.label.is_empty() && !att.filename.trim().is_empty() {
+                extracted.label = att.filename.trim().to_owned();
+            }
+            let ticket = into_ticket_pass(
+                extracted.clone(),
+                image_token,
+                image_ext,
+                chrono::Utc::now(),
+            );
+            let all_events = db.get_events().await.unwrap_or_default();
+            let target_id = match match_pass_to_event(&extracted, &all_events) {
+                PassMatchResult::Matched(id) => Some(id),
+                PassMatchResult::Ambiguous(ids) => {
+                    let names: Vec<String> = ids
+                        .iter()
+                        .filter_map(|id| all_events.iter().find(|e| e.id == *id))
+                        .map(|e| format!("'{}'", e.title))
+                        .collect();
+                    notes.push(format!(
+                        "🎫 Decoded pass ({}) from '{}' but multiple events matched ({}) — reply with which event to attach it to.",
+                        ticket.label,
+                        att.filename,
+                        names.join(", ")
+                    ));
+                    None
+                }
+                PassMatchResult::None => {
+                    if just_saved_event_ids.len() == 1 {
+                        Some(just_saved_event_ids[0].clone())
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(ev_id) = target_id {
+                if let Some(mut ev) = all_events.into_iter().find(|e| e.id == ev_id) {
+                    let ev_title = ev.title.clone();
+                    ev.passes.push(ticket.clone());
+                    if db.save_event(ev).await.is_ok() {
+                        notes.push(format!(
+                            "🎫 Attached private pass ({}) to '{}' (admin-only — reply if you'd like it moved).",
+                            ticket.label, ev_title
+                        ));
+                    }
+                }
+            }
+        }
+        notes
     }
 
     /// Convert HTML-only airline/hotel emails to readable plain text when
@@ -725,6 +895,7 @@ pub mod mailgun_webhook {
         prior_msg_ids: &'a [String],
         active_thread_id: Option<&'a str>,
         allow_edit_cancel: bool,
+        attachments: &'a [MailgunAttachment],
     }
 
     async fn publish_and_reply_updated(
@@ -823,6 +994,14 @@ pub mod mailgun_webhook {
             }
         };
 
+        let saved_ids: Vec<String> = report.saved_events.iter().map(|e| e.id.clone()).collect();
+        let pass_notes = attach_email_pass_attachments(db, ctx.attachments, &saved_ids).await;
+        let summary = if pass_notes.is_empty() {
+            summary
+        } else {
+            format!("{summary}\n\n{}", pass_notes.join("\n"))
+        };
+
         // Keep a lightweight thread anchor so replying directly to "Itinerary Updated"
         // lets the traveler rename the trip or add private trip planning context!
         let thread_id = ctx.active_thread_id.map_or_else(
@@ -908,13 +1087,15 @@ pub mod mailgun_webhook {
 
         tracing::info!(content_type = %content_type, "Received /api/ingest Mailgun webhook");
 
-        let fields = match extract_mailgun_fields(req, &content_type).await {
+        let extracted_mg = match extract_mailgun_fields(req, &content_type).await {
             Ok(f) => f,
             Err(err) => {
                 tracing::warn!(content_type = %content_type, error = %err, "Failed to parse Mailgun webhook payload");
                 return (StatusCode::BAD_REQUEST, "Malformed webhook payload").into_response();
             }
         };
+        let fields = extracted_mg.fields;
+        let email_attachments = extracted_mg.attachments;
 
         let mut body_plain = String::new();
         let mut stripped_text = String::new();
@@ -1052,6 +1233,7 @@ pub mod mailgun_webhook {
             incoming_msg_id,
             in_reply_to,
             references,
+            email_attachments,
         };
         let db_bg = Arc::clone(&db);
         tokio::spawn(async move {
@@ -1072,6 +1254,7 @@ pub mod mailgun_webhook {
         incoming_msg_id: String,
         in_reply_to: String,
         references: String,
+        email_attachments: Vec<MailgunAttachment>,
     }
 
     async fn process_inbound_email(db: Arc<dyn ItineraryDb>, job: ValidatedInboundEmail) {
@@ -1085,6 +1268,7 @@ pub mod mailgun_webhook {
             incoming_msg_id,
             in_reply_to,
             references,
+            email_attachments,
         } = job;
 
         let ref_id = extract_thread_ref(&subject);
@@ -1185,6 +1369,7 @@ pub mod mailgun_webhook {
                         prior_msg_ids: &thread.message_ids,
                         active_thread_id: Some(&thread.id),
                         allow_edit_cancel: accepted_review,
+                        attachments: &email_attachments,
                     };
                     let _ = publish_and_reply_updated(&db, incoming, &ctx).await;
                     return;
@@ -1394,6 +1579,7 @@ pub mod mailgun_webhook {
                     prior_msg_ids: &prior_ids,
                     active_thread_id: active_thread.as_ref().map(|t| t.id.as_str()),
                     allow_edit_cancel: false,
+                    attachments: &email_attachments,
                 };
                 let _ = publish_and_reply_updated(&db, outcome.items, &ctx).await;
             }

@@ -66,3 +66,6 @@ base64 = "0.22"
 rand = "0.8"
 uuid = { version = "1", features = ["v4", "serde"] }
 async-trait = "0.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rxing = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }

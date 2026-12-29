@@ -54,8 +54,30 @@ jobs:
           inject = "\n".join(line for line in perms if line.strip() not in txt)
           if inject:
               txt = txt.replace("<application", inject + "\n    <application", 1)
-              p.write_text(txt, encoding="utf-8")
+          # Add Android Share Sheet (ACTION_SEND) intent filters for boarding pass screenshots, PDFs, and .pkpass
+          share_filters = """
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/vnd.apple.pkpass" />
+            </intent-filter>"""
+          if "android.intent.action.SEND" not in txt and "</activity>" in txt:
+              txt = txt.replace("</activity>", share_filters + "\n        </activity>", 1)
+          p.write_text(txt, encoding="utf-8")
           PY
+          # Install native Java plugin (max brightness + Share Sheet receiver)
+          cp capacitor-android/native-android/ItineraryPassPlugin.java capacitor-android/android/app/src/main/java/dev/zacharyernst/itinerary/ItineraryPassPlugin.java
+          cp capacitor-android/native-android/MainActivity.java capacitor-android/android/app/src/main/java/dev/zacharyernst/itinerary/MainActivity.java
           # Copy PWA icon into density-specific mipmap launcher folders (skip mipmap-anydpi-v26 which holds adaptive XML!)
           for dir in capacitor-android/android/app/src/main/res/mipmap-*; do
             case "$dir" in *anydpi*) continue ;; esac

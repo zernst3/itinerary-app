@@ -310,6 +310,86 @@ pub struct ItineraryEvent {
     /// Timestamp when the Live Postcard was attached.
     #[serde(default)]
     pub postcard_taken_at: Option<DateTime<Utc>>,
+    /// Private, admin-only boarding passes / train / bus / museum tickets
+    /// attached to this event. STRIPPED from `itinerary.enc.json` and
+    /// `/api/shared/{token}` so barcodes/PNRs are NEVER exposed to family or guests.
+    #[serde(default)]
+    pub passes: Vec<TicketPass>,
+}
+
+/// A private, admin-only boarding pass or ticket attached to an itinerary event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TicketPass {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    /// `"aztec" | "qr" | "pdf417" | "code128" | "image" | "pdf"`
+    #[serde(default)]
+    pub barcode_format: String,
+    /// Raw decoded barcode string (e.g., IATA BCBP string or QR ticket payload).
+    #[serde(default)]
+    pub barcode_data: String,
+    /// Optional 48-hex-char file token for the original uploaded image or PDF
+    /// stored under `/data/passes/{image_token}.{image_ext}` and served ONLY
+    /// through admin-authenticated `GET /api/admin/passes/{image_token}`.
+    #[serde(default)]
+    pub image_token: String,
+    /// `"png" | "jpg" | "pdf"` (empty when no file backup is stored).
+    #[serde(default)]
+    pub image_ext: String,
+    #[serde(default)]
+    pub carrier: String,
+    #[serde(default)]
+    pub flight_or_route: String,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub destination: String,
+    #[serde(default)]
+    pub seat: String,
+    #[serde(default)]
+    pub gate: String,
+    #[serde(default)]
+    pub boarding_group: String,
+    #[serde(default)]
+    pub pnr: String,
+    pub added_at: DateTime<Utc>,
+}
+
+/// Request body for `POST /api/admin/events/{id}/pass` and `POST /api/admin/passes/auto-attach`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AttachPassRequest {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub barcode_format: String,
+    #[serde(default)]
+    pub barcode_data: String,
+    /// Base64-encoded PNG/JPEG/PDF/`.pkpass` file (with or without `data:...;base64,` prefix).
+    #[serde(default)]
+    pub file_base64: String,
+    /// Original filename (used to detect `.pkpass`, `.pdf`, `.png`, `.jpg`).
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub seat: String,
+    #[serde(default)]
+    pub gate: String,
+    #[serde(default)]
+    pub boarding_group: String,
+    #[serde(default)]
+    pub pnr: String,
+}
+
+/// Response body for `POST /api/admin/passes/auto-attach`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoAttachPassResponse {
+    pub attached: bool,
+    pub ambiguous: bool,
+    pub matched_event_id: Option<String>,
+    pub matched_event_title: Option<String>,
+    pub pass: TicketPass,
+    pub message: String,
 }
 
 /// Request payload for `POST /api/events/{id}/postcard`.
@@ -891,6 +971,7 @@ mod tests {
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
+            passes: Vec::new(),
         }
     }
 

@@ -11,6 +11,7 @@ pub mod github_sync;
 pub mod inbox;
 pub mod mailgun;
 pub mod merge;
+pub mod pass_vault;
 pub mod publish;
 pub mod scrub;
 

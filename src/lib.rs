@@ -588,6 +588,10 @@ pub mod server {
                     event.postcard_taken_at = old.postcard_taken_at;
                 }
             }
+            // Preserve private admin-only boarding passes / tickets when editing other fields
+            if event.passes.is_empty() && !old.passes.is_empty() {
+                event.passes = old.passes;
+            }
         }
         if event.source.trim().is_empty() {
             event.source = "manual".to_owned();
@@ -1433,6 +1437,341 @@ pub mod server {
             .and_then(|p| p.parent().map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("postcards")
+    }
+
+    fn passes_dir_for_db(db: &Arc<dyn ItineraryDb>) -> PathBuf {
+        let base = db
+            .local_file_path()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("passes")
+    }
+
+    /// Decode and persist an uploaded boarding pass / ticket (`.pkpass`, PNG/JPG
+    /// screenshot with QR/Aztec/PDF417 barcode, PDF, or raw barcode string).
+    async fn build_ticket_pass_from_request(
+        db: &Arc<dyn ItineraryDb>,
+        req: &crate::models::AttachPassRequest,
+    ) -> Result<
+        (
+            crate::backend::pass_vault::vault::ExtractedPass,
+            crate::models::TicketPass,
+        ),
+        (StatusCode, String),
+    > {
+        use crate::backend::pass_vault::vault::{
+            decode_barcode_from_image_bytes, enrich_from_bcbp, extract_pkpass, into_ticket_pass,
+            ExtractedPass,
+        };
+        use base64::Engine as _;
+
+        let mut extracted = ExtractedPass {
+            label: req.label.trim().to_owned(),
+            barcode_format: req.barcode_format.trim().to_ascii_lowercase(),
+            barcode_data: req.barcode_data.trim().to_owned(),
+            seat: req.seat.trim().to_owned(),
+            gate: req.gate.trim().to_owned(),
+            boarding_group: req.boarding_group.trim().to_owned(),
+            pnr: req.pnr.trim().to_ascii_uppercase(),
+            ..Default::default()
+        };
+
+        let mut image_token = String::new();
+        let mut image_ext = String::new();
+        let raw_b64 = req.file_base64.trim();
+        if !raw_b64.is_empty() {
+            let (mime_hint, b64_payload) = if let Some((hdr, body)) = raw_b64.split_once(";base64,")
+            {
+                (hdr.to_ascii_lowercase(), body)
+            } else {
+                (String::new(), raw_b64)
+            };
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64_payload.trim())
+                .map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "Invalid base64 file payload".to_owned(),
+                    )
+                })?;
+            if bytes.len() > 6 * 1024 * 1024 {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Pass file exceeds 6 MB limit".to_owned(),
+                ));
+            }
+            let lower_name = req.filename.trim().to_ascii_lowercase();
+            let is_pkpass = lower_name.ends_with(".pkpass")
+                || mime_hint.contains("vnd.apple.pkpass")
+                || (bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04");
+            let is_pdf = lower_name.ends_with(".pdf")
+                || mime_hint.contains("application/pdf")
+                || bytes.starts_with(b"%PDF");
+            let is_png = lower_name.ends_with(".png")
+                || mime_hint.contains("image/png")
+                || bytes.starts_with(&[0x89, b'P', b'N', b'G']);
+
+            if is_pkpass {
+                let pk = extract_pkpass(&bytes).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                if extracted.barcode_data.is_empty() {
+                    extracted.barcode_data = pk.barcode_data;
+                }
+                if extracted.barcode_format.is_empty() {
+                    extracted.barcode_format = pk.barcode_format;
+                }
+                if extracted.label.is_empty() {
+                    extracted.label = pk.label;
+                }
+                if extracted.carrier.is_empty() {
+                    extracted.carrier = pk.carrier;
+                }
+                if extracted.flight_or_route.is_empty() {
+                    extracted.flight_or_route = pk.flight_or_route;
+                }
+                if extracted.origin.is_empty() {
+                    extracted.origin = pk.origin;
+                }
+                if extracted.destination.is_empty() {
+                    extracted.destination = pk.destination;
+                }
+                if extracted.seat.is_empty() {
+                    extracted.seat = pk.seat;
+                }
+                if extracted.gate.is_empty() {
+                    extracted.gate = pk.gate;
+                }
+                if extracted.boarding_group.is_empty() {
+                    extracted.boarding_group = pk.boarding_group;
+                }
+                if extracted.pnr.is_empty() {
+                    extracted.pnr = pk.pnr;
+                }
+            } else {
+                // Save file backup (PNG, JPG, or PDF) to admin-only /data/passes/
+                let ext = if is_pdf {
+                    "pdf"
+                } else if is_png {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                if !is_pdf && extracted.barcode_data.is_empty() {
+                    if let Some((fmt, text)) = decode_barcode_from_image_bytes(&bytes) {
+                        extracted.barcode_format = fmt;
+                        extracted.barcode_data = text;
+                    }
+                }
+                let tok = generate_postcard_token();
+                let dir = passes_dir_for_db(db);
+                tokio::fs::create_dir_all(&dir)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Dir error: {e}")))?;
+                let path = dir.join(format!("{tok}.{ext}"));
+                tokio::fs::write(&path, &bytes).await.map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Write error: {e}"),
+                    )
+                })?;
+                image_token = tok;
+                image_ext = ext.to_owned();
+            }
+        }
+
+        enrich_from_bcbp(&mut extracted);
+        if extracted.barcode_data.is_empty() && image_token.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Provide a boarding pass file (screenshot, PDF, .pkpass) or barcode data"
+                    .to_owned(),
+            ));
+        }
+
+        let ticket = into_ticket_pass(
+            extracted.clone(),
+            image_token,
+            image_ext,
+            chrono::Utc::now(),
+        );
+        Ok((extracted, ticket))
+    }
+
+    async fn admin_attach_pass_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Path(id): Path<String>,
+        Json(req): Json<crate::models::AttachPassRequest>,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let all_events = db.get_events().await.unwrap_or_default();
+        let Some(mut ev) = all_events.into_iter().find(|e| e.id == id) else {
+            return (StatusCode::NOT_FOUND, "Event not found").into_response();
+        };
+        let (_, ticket) = match build_ticket_pass_from_request(&db, &req).await {
+            Ok(res) => res,
+            Err((code, msg)) => return (code, msg).into_response(),
+        };
+        ev.passes.push(ticket.clone());
+        if let Err(e) = db.save_event(ev).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to save pass: {e}"),
+            )
+                .into_response();
+        }
+        // Intentionally do NOT publish passes to itinerary.enc.json (strictly admin-only).
+        (StatusCode::OK, Json(ticket)).into_response()
+    }
+
+    async fn admin_auto_attach_pass_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Json(req): Json<crate::models::AttachPassRequest>,
+    ) -> axum::response::Response {
+        use crate::backend::pass_vault::vault::{match_pass_to_event, PassMatchResult};
+
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let (extracted, ticket) = match build_ticket_pass_from_request(&db, &req).await {
+            Ok(res) => res,
+            Err((code, msg)) => return (code, msg).into_response(),
+        };
+        let all_events = db.get_events().await.unwrap_or_default();
+        match match_pass_to_event(&extracted, &all_events) {
+            PassMatchResult::Matched(ev_id) => {
+                if let Some(mut ev) = all_events.into_iter().find(|e| e.id == ev_id) {
+                    let title = ev.title.clone();
+                    ev.passes.push(ticket.clone());
+                    if let Err(e) = db.save_event(ev).await {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed to save pass: {e}"),
+                        )
+                            .into_response();
+                    }
+                    return (
+                        StatusCode::OK,
+                        Json(crate::models::AutoAttachPassResponse {
+                            attached: true,
+                            ambiguous: false,
+                            matched_event_id: Some(ev_id),
+                            matched_event_title: Some(title.clone()),
+                            pass: ticket,
+                            message: format!("Auto-attached private pass to '{title}'."),
+                        }),
+                    )
+                        .into_response();
+                }
+            }
+            PassMatchResult::Ambiguous(_) => {
+                return (
+                    StatusCode::OK,
+                    Json(crate::models::AutoAttachPassResponse {
+                        attached: false,
+                        ambiguous: true,
+                        matched_event_id: None,
+                        matched_event_title: None,
+                        pass: ticket,
+                        message:
+                            "Multiple events matched this pass — pick the event to attach it to."
+                                .to_owned(),
+                    }),
+                )
+                    .into_response();
+            }
+            PassMatchResult::None => {}
+        }
+        (
+            StatusCode::OK,
+            Json(crate::models::AutoAttachPassResponse {
+                attached: false,
+                ambiguous: false,
+                matched_event_id: None,
+                matched_event_title: None,
+                pass: ticket,
+                message: "Decoded pass — pick the event in Admin to attach it to.".to_owned(),
+            }),
+        )
+            .into_response()
+    }
+
+    async fn admin_delete_pass_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Path((event_id, pass_id)): Path<(String, String)>,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let all_events = db.get_events().await.unwrap_or_default();
+        let Some(mut ev) = all_events.into_iter().find(|e| e.id == event_id) else {
+            return (StatusCode::NOT_FOUND, "Event not found").into_response();
+        };
+        let mut removed_file: Option<(String, String)> = None;
+        let before = ev.passes.len();
+        ev.passes.retain(|p| {
+            if p.id == pass_id {
+                if !p.image_token.is_empty() && !p.image_ext.is_empty() {
+                    removed_file = Some((p.image_token.clone(), p.image_ext.clone()));
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if ev.passes.len() == before {
+            return (StatusCode::NOT_FOUND, "Pass not found").into_response();
+        }
+        if let Some((tok, ext)) = removed_file {
+            let _ =
+                tokio::fs::remove_file(passes_dir_for_db(&db).join(format!("{tok}.{ext}"))).await;
+        }
+        if let Err(e) = db.save_event(ev).await {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to delete pass: {e}"),
+            )
+                .into_response();
+        }
+        StatusCode::NO_CONTENT.into_response()
+    }
+
+    async fn admin_serve_pass_file_handler(
+        State(db): State<Arc<dyn ItineraryDb>>,
+        headers: axum::http::HeaderMap,
+        Path(filename): Path<String>,
+    ) -> axum::response::Response {
+        if let Err(status) = authorize_admin(&headers) {
+            return status.into_response();
+        }
+        let Some((stem, ext)) = filename.rsplit_once('.') else {
+            return (StatusCode::NOT_FOUND, "Pass file not found").into_response();
+        };
+        let content_type = match ext {
+            "png" => "image/png",
+            "jpg" => "image/jpeg",
+            "pdf" => "application/pdf",
+            _ => return (StatusCode::NOT_FOUND, "Pass file not found").into_response(),
+        };
+        if stem.len() != 48 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return (StatusCode::NOT_FOUND, "Pass file not found").into_response();
+        }
+        let path = passes_dir_for_db(&db).join(format!("{stem}.{ext}"));
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, "private, no-store"),
+                ],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => (StatusCode::NOT_FOUND, "Pass file not found").into_response(),
+        }
     }
 
     fn generate_postcard_token() -> String {
@@ -2526,6 +2865,24 @@ pub mod server {
             )
             .route("/api/postcard/{filename}", get(serve_postcard_handler))
             .route(
+                "/api/admin/events/{id}/pass",
+                post(admin_attach_pass_handler)
+                    .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+            )
+            .route(
+                "/api/admin/events/{id}/pass/{pass_id}",
+                delete(admin_delete_pass_handler),
+            )
+            .route(
+                "/api/admin/passes/auto-attach",
+                post(admin_auto_attach_pass_handler)
+                    .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+            )
+            .route(
+                "/api/admin/passes/{filename}",
+                get(admin_serve_pass_file_handler),
+            )
+            .route(
                 "/api/auth/login",
                 post(crate::backend::handlers::login_handler),
             )
@@ -2984,6 +3341,7 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                passes: Vec::new(),
             };
             db.save_event(ev).await.unwrap();
             let router = build_api_router(Arc::clone(&db));
@@ -3300,6 +3658,7 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                passes: Vec::new(),
             };
             db.save_event(ev.clone()).await.unwrap();
             let router = build_api_router(Arc::clone(&db));
@@ -3436,6 +3795,7 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                passes: Vec::new(),
             };
 
             // 1. Flight or Accommodation active right now -> GPS stays OFF (active = false)
@@ -3598,6 +3958,7 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                passes: Vec::new(),
             };
             db.save_event(mk_ev("ev-italy-1", "trip-italy", "Stay in Rome"))
                 .await
@@ -3828,6 +4189,7 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                passes: Vec::new(),
             };
             db.save_event(mk_ev("ev-eu", "trip-europe", "Rome Stay"))
                 .await
@@ -4037,6 +4399,7 @@ pub mod server {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                passes: Vec::new(),
             };
             db.save_event(ev).await.unwrap();
             let router = build_api_router(Arc::clone(&db));
@@ -4062,6 +4425,216 @@ pub mod server {
             assert_eq!(notice.title, "Check-In Correction");
             assert!(notice.body.contains("Flight JFK -> FCO"));
             let _ = std::fs::remove_file(tmp);
+        }
+
+        #[tokio::test]
+        async fn boarding_pass_vault_auto_attaches_qr_png_prevents_public_leakage_and_deletes_cleanly(
+        ) {
+            use crate::models::{CheckInStatus, EventStatus, EventType};
+            use base64::Engine as _;
+            use rxing::Writer as _;
+            use tower::ServiceExt;
+
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "itinerary_pass_vault_test_{}",
+                uuid::Uuid::new_v4()
+            ));
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let tmp = tmp_dir.join("local_db.json");
+            let db: Arc<dyn ItineraryDb> = Arc::new(LocalJsonDb::new(&tmp));
+
+            db.save_trip(Trip {
+                id: "t-eu".to_owned(),
+                name: "Europe Trip".to_owned(),
+                start_date: "2026-12-28".to_owned(),
+                end_date: "2027-01-10".to_owned(),
+                notes: String::new(),
+                ai_context: String::new(),
+                share_token: "b".repeat(64),
+                share_hide_private_notes: false,
+                parent_trip_id: String::new(),
+            })
+            .await
+            .unwrap();
+
+            let ev = ItineraryEvent {
+                id: "ev-jfk-fco".to_owned(),
+                trip_id: "t-eu".to_owned(),
+                title: "Flight JFK -> FCO".to_owned(),
+                start_time: Some(chrono::Utc::now() + chrono::Duration::hours(6)),
+                end_time: Some(chrono::Utc::now() + chrono::Duration::hours(14)),
+                timezone: "America/New_York".to_owned(),
+                end_timezone: "Europe/Rome".to_owned(),
+                location_name: "FCO".to_owned(),
+                address: String::new(),
+                city: "Rome".to_owned(),
+                provider: "Delta".to_owned(),
+                who: String::new(),
+                booking_ref: "ABC123".to_owned(),
+                tracking_number: "DL 182".to_owned(),
+                tracking_url: String::new(),
+                details: String::new(),
+                event_type: EventType::Flight,
+                source: "manual".to_owned(),
+                status: EventStatus::Scheduled,
+                status_note: String::new(),
+                check_in_status: CheckInStatus::Pending,
+                check_in_eta: None,
+                last_reminded_at: None,
+                reminder_count: 0,
+                postcard_token: String::new(),
+                postcard_image: String::new(),
+                postcard_caption: String::new(),
+                postcard_taken_at: None,
+                passes: Vec::new(),
+            };
+            db.save_event(ev.clone()).await.unwrap();
+            let router = build_api_router(Arc::clone(&db));
+
+            // 1. Synthesize a real QR PNG containing a Delta JFK->FCO IATA BCBP boarding pass
+            let bcbp = "M1TRAVELER/SAMPLE     EABC123 JFKFCODL 0182 362Y017C0042 100";
+            let matrix = rxing::qrcode::QRCodeWriter
+                .encode(bcbp, &rxing::BarcodeFormat::QR_CODE, 240, 240)
+                .unwrap();
+            let mut img = image::RgbImage::new(matrix.getWidth(), matrix.getHeight());
+            for y in 0..matrix.getHeight() {
+                for x in 0..matrix.getWidth() {
+                    let v = if matrix.get(x, y) { 0u8 } else { 255u8 };
+                    img.put_pixel(x, y, image::Rgb([v, v, v]));
+                }
+            }
+            let mut png_bytes = Vec::new();
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_bytes),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+            let b64 = format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+            );
+
+            // 2. POST /api/admin/passes/auto-attach decodes QR + BCBP and auto-attaches to Flight JFK -> FCO
+            let attach_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/admin/passes/auto-attach")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({
+                                "file_base64": b64,
+                                "filename": "delta-pass.png"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(attach_resp.status(), StatusCode::OK);
+            let attach_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(attach_resp.into_body(), 16384)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(attach_json["attached"], true);
+            assert_eq!(attach_json["matched_event_id"], "ev-jfk-fco");
+            assert_eq!(attach_json["pass"]["seat"], "17C");
+            assert_eq!(attach_json["pass"]["pnr"], "ABC123");
+            assert_eq!(attach_json["pass"]["barcode_format"], "qr");
+            let pass_id = attach_json["pass"]["id"].as_str().unwrap().to_owned();
+            let img_tok = attach_json["pass"]["image_token"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(img_tok.len(), 48);
+
+            // 3. Admin file endpoint serves the stored PNG with private, no-store cache headers
+            let file_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/admin/passes/{img_tok}.png"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(file_resp.status(), StatusCode::OK);
+            assert_eq!(
+                file_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+                "private, no-store"
+            );
+
+            // 4. SECURITY: Public shared trip endpoint & sanitize_event_for_publish NEVER leak passes!
+            let shared_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/shared/{}", "b".repeat(64)))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(shared_resp.status(), StatusCode::OK);
+            let shared_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(shared_resp.into_body(), 16384)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                shared_json["events"][0]["passes"].as_array().unwrap().len(),
+                0
+            );
+
+            // 5. Editing the event via POST /api/events preserves attached passes
+            let mut edited = ev;
+            edited.details = "Updated terminal".to_owned();
+            let edit_resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/events")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::to_string(&edited).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(edit_resp.status(), StatusCode::OK);
+            let after_edit = db.get_events().await.unwrap();
+            assert_eq!(after_edit[0].passes.len(), 1);
+
+            // 6. DELETE removes pass and deletes file from disk
+            let del_resp = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/api/admin/events/ev-jfk-fco/pass/{pass_id}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+            assert!(db.get_events().await.unwrap()[0].passes.is_empty());
+            assert!(!tmp_dir
+                .join("passes")
+                .join(format!("{img_tok}.png"))
+                .exists());
+
+            let _ = std::fs::remove_dir_all(tmp_dir);
         }
     }
 }

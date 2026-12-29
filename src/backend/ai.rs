@@ -637,6 +637,7 @@ pub mod ai_client {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                passes: Vec::new(),
             };
 
             parsed.push(IncomingEvent {
@@ -1027,6 +1028,7 @@ pub mod ai_client {
                         postcard_image: String::new(),
                         postcard_caption: String::new(),
                         postcard_taken_at: None,
+                        passes: Vec::new(),
                     },
                 }],
             };
@@ -1079,6 +1081,7 @@ pub mod ai_client {
                     postcard_image: String::new(),
                     postcard_caption: String::new(),
                     postcard_taken_at: None,
+                    passes: Vec::new(),
                 },
             }],
         }
@@ -1297,6 +1300,7 @@ pub mod ai_client {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                passes: Vec::new(),
             };
 
             let events = vec![

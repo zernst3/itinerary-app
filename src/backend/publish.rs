@@ -151,6 +151,7 @@ pub fn decrypt_envelope(
 pub fn sanitize_event_for_publish(event: &ItineraryEvent) -> ItineraryEvent {
     let mut clean = event.clone();
     clean.booking_ref.clear();
+    clean.passes.clear();
     clean.details = strip_sensitive_travel_pii(&clean.details);
     clean.who = strip_sensitive_travel_pii(&clean.who);
     clean.provider = strip_sensitive_travel_pii(&clean.provider);
@@ -305,6 +306,7 @@ mod tests {
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
+            passes: Vec::new(),
         };
         let mut canceled_ev = ev.clone();
         canceled_ev.id = "2".to_owned();
