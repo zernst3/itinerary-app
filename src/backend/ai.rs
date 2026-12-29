@@ -151,6 +151,8 @@ pub mod ai_client {
         #[serde(default)]
         reset_check_in: bool,
         #[serde(default)]
+        is_delay_or_reschedule: bool,
+        #[serde(default)]
         status_note: String,
         #[serde(default)]
         title: String,
@@ -280,6 +282,10 @@ pub mod ai_client {
                             "reset_check_in": {
                                 "type": "BOOLEAN",
                                 "description": "Set true ONLY when the traveler explicitly asks to undo, clear, or remove check-in / boarded / arrived / delayed / canceled status flags on an existing event (e.g. 'Remove the boarded and arrived flags on my JFK to FCO flight'). Set action='update' and updates_event_id to that event's id."
+                            },
+                            "is_delay_or_reschedule": {
+                                "type": "BOOLEAN",
+                                "description": "Set true ONLY when the message reports an actual airline/carrier/host delay, schedule change, or rebooking (e.g. 'delayed by 1 hour 14 minutes', 'new departure time', 'flight rescheduled'). Set false when the traveler is merely correcting a typo, wrong timezone, or mistaken initial entry (a correction, not a delay)."
                             },
                             "status_note": {
                                 "type": "STRING",
@@ -614,6 +620,8 @@ pub mod ai_client {
                 title: raw.title.trim().to_owned(),
                 start_time,
                 end_time,
+                original_start_time: None,
+                original_end_time: None,
                 timezone: raw.timezone.trim().to_owned(),
                 end_timezone: raw.end_timezone.trim().to_owned(),
                 location_name: raw.location_name.trim().to_owned(),
@@ -645,6 +653,7 @@ pub mod ai_client {
                 updates_event_id,
                 cancel_reason: raw.cancel_reason.trim().to_owned(),
                 reset_check_in: raw.reset_check_in,
+                is_delay_or_reschedule: raw.is_delay_or_reschedule,
                 event,
             });
         }
@@ -997,6 +1006,7 @@ pub mod ai_client {
                     updates_event_id: matched.map(|e| e.id.clone()),
                     cancel_reason: "Canceled via traveler update".to_owned(),
                     reset_check_in: false,
+                    is_delay_or_reschedule: false,
                     event: ItineraryEvent {
                         id: uuid::Uuid::new_v4().to_string(),
                         trip_id: String::new(),
@@ -1028,6 +1038,8 @@ pub mod ai_client {
                         postcard_image: String::new(),
                         postcard_caption: String::new(),
                         postcard_taken_at: None,
+                        original_start_time: None,
+                        original_end_time: None,
                         passes: Vec::new(),
                     },
                 }],
@@ -1052,6 +1064,7 @@ pub mod ai_client {
                 updates_event_id: None,
                 cancel_reason: String::new(),
                 reset_check_in: false,
+                is_delay_or_reschedule: false,
                 event: ItineraryEvent {
                     id: uuid::Uuid::new_v4().to_string(),
                     trip_id: String::new(),
@@ -1081,6 +1094,8 @@ pub mod ai_client {
                     postcard_image: String::new(),
                     postcard_caption: String::new(),
                     postcard_taken_at: None,
+                    original_start_time: None,
+                    original_end_time: None,
                     passes: Vec::new(),
                 },
             }],
@@ -1300,6 +1315,8 @@ pub mod ai_client {
                 postcard_image: String::new(),
                 postcard_caption: String::new(),
                 postcard_taken_at: None,
+                original_start_time: None,
+                original_end_time: None,
                 passes: Vec::new(),
             };
 

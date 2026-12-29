@@ -254,6 +254,7 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
         const mapped = mapOpenMeteoWmo(Number(cur.weather_code || 0), Number(cur.cloud_cover || 0));
         weatherLabel = `${mapped.label} (Live)`;
         rebuildWeatherParticles(mapped.kind);
+        applyG3dTimeGrade();
       }
     } catch (_) {}
   }
@@ -321,18 +322,78 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
     }
   }
 
+  let g3dSkyTex = null;
+  let g3dSkyKey = '';
+
+  function computeG3dSolarElevDeg(date, lat, lon) {
+    const d = date instanceof Date ? date : new Date();
+    const startOfYear = Date.UTC(d.getUTCFullYear(), 0, 1);
+    const dayOfYear = Math.floor((d.getTime() - startOfYear) / 86400000) + 1;
+    const sunLat = -23.44 * Math.cos(((2 * Math.PI) / 365) * (dayOfYear + 10));
+    const utcHours = d.getUTCHours() + d.getUTCMinutes() / 60 + d.getUTCSeconds() / 3600;
+    const sunLon = ((((12 - utcHours) * 15) + 540) % 360) - 180;
+    const phi = (lat * Math.PI) / 180;
+    const delta = (sunLat * Math.PI) / 180;
+    const H = ((lon - sunLon) * Math.PI) / 180;
+    const sinElev = Math.max(-1, Math.min(1, Math.sin(phi) * Math.sin(delta) + Math.cos(phi) * Math.cos(delta) * Math.cos(H)));
+    return (Math.asin(sinElev) * 180) / Math.PI;
+  }
+
+  function makeSkyGradientTexture(topHex, midHex, horizonHex) {
+    const c = document.createElement('canvas');
+    c.width = 2;
+    c.height = 256;
+    const ctx = c.getContext('2d');
+    const grad = ctx.createLinearGradient(0, 0, 0, 256);
+    grad.addColorStop(0.0, topHex);
+    grad.addColorStop(0.42, midHex);
+    grad.addColorStop(0.68, horizonHex);
+    grad.addColorStop(1.0, horizonHex);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 2, 256);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
   function applyG3dTimeGrade() {
     if (!g3dCanvas) return;
-    // Approximate local solar hour from UTC + longitude/15
-    const utcHours = currentDate.getUTCHours() + currentDate.getUTCMinutes() / 60;
-    const localHour = ((utcHours + g3dTargetLon / 15) % 24 + 24) % 24;
-    let grade = 'brightness(0.95) saturate(1.04)';
-    if (localHour < 5.5 || localHour > 20.5) {
+    const elevDeg = computeG3dSolarElevDeg(currentDate, g3dTargetLat, g3dTargetLon);
+    const cloudy = weatherKind === 'overcast' || weatherKind === 'total-cloud' || weatherKind === 'rain' || weatherKind === 'heavy-rain';
+
+    let grade = 'brightness(1.02) saturate(1.06)';
+    let topHex = cloudy ? '#6b879e' : '#4a94d4';
+    let midHex = cloudy ? '#92abbe' : '#7ebce8';
+    let horizonHex = cloudy ? '#bccbd6' : '#c6e3f5';
+
+    if (elevDeg <= -8) {
+      // Deep moonlit night
       grade = 'brightness(0.76) contrast(1.06) saturate(0.90) hue-rotate(6deg)';
-    } else if ((localHour >= 5.5 && localHour < 7.5) || (localHour >= 18.0 && localHour <= 20.5)) {
-      grade = 'brightness(0.88) sepia(0.14) saturate(1.14)';
+      topHex = '#071726';
+      midHex = '#0e283b';
+      horizonHex = '#173a50';
+    } else if (elevDeg < 10) {
+      // Sunrise / sunset / golden hour
+      grade = 'brightness(0.92) sepia(0.12) saturate(1.14)';
+      topHex = cloudy ? '#4c5f78' : '#2f5f94';
+      midHex = cloudy ? '#858899' : '#7b91b0';
+      horizonHex = cloudy ? '#b9b5ba' : '#e0a97e';
     }
     g3dCanvas.style.filter = `blur(2.5px) ${grade}`;
+
+    if (g3dScene) {
+      const fogNear = Math.round(g3dActiveFar * 0.28);
+      const fogFar = Math.round(g3dActiveFar * 0.88);
+      const skyKey = `${topHex}|${midHex}|${horizonHex}|${fogNear}|${fogFar}`;
+      if (skyKey !== g3dSkyKey) {
+        g3dSkyKey = skyKey;
+        if (g3dSkyTex) g3dSkyTex.dispose();
+        g3dSkyTex = makeSkyGradientTexture(topHex, midHex, horizonHex);
+        g3dScene.background = g3dSkyTex;
+        g3dScene.fog = new THREE.Fog(new THREE.Color(horizonHex), fogNear, fogFar);
+      }
+    }
   }
 
   function runRooftopClearanceProbe() {
@@ -382,8 +443,7 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
       g3dRenderer.toneMappingExposure = 1.05;
 
       g3dScene = new THREE.Scene();
-      g3dScene.background = new THREE.Color(0x0a252d);
-      g3dScene.fog = new THREE.FogExp2(0x0a252d, 0.00048);
+      g3dSkyKey = '';
 
       g3dCamera = new THREE.PerspectiveCamera(48, w / h, 2, g3dActiveFar);
       g3dCamera.up.set(0, 1, 0);
@@ -391,6 +451,7 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
       g3dCamera.far = g3dActiveFar;
       g3dCamera.updateProjectionMatrix();
     }
+    applyG3dTimeGrade();
 
     const sessionAgeMs = Date.now() - g3dSessionStartedAt;
     const needNewSession = !g3dTiles || sessionAgeMs > 2.8 * 3600 * 1000;
@@ -419,6 +480,21 @@ export async function createLiveBackgroundEngine(container, opts = {}) {
         height: 30,
       });
       g3dTiles.registerPlugin(g3dReorient);
+
+      g3dTiles.addEventListener('load-model', ({ scene }) => {
+        if (!scene) return;
+        scene.traverse((obj) => {
+          if (obj.isMesh && obj.material) {
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            for (const m of mats) {
+              if (m.fog !== true) {
+                m.fog = true;
+                m.needsUpdate = true;
+              }
+            }
+          }
+        });
+      });
 
       g3dTiles.addEventListener('load-tile-set', () => {
         g3dTiles.errorTarget = g3dActiveLod;

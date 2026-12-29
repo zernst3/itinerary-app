@@ -73,3 +73,15 @@ test('docs/sw.js is valid JavaScript, caches all core viewer modules, and suppre
     'sw.js should detect foreground clients to show in-app toast instead of duplicate OS push'
   );
 });
+
+test('docs/index.html renders crossed-out original times for delayed events and bg_live_engine.js enables 3D sky & fog', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../../docs/index.html'), 'utf8');
+  assert.ok(html.includes('orig-time-strike'), 'index.html must style crossed-out original times');
+  assert.ok(html.includes('ev.original_start_time'), 'index.html must show crossed-out original departure time');
+  assert.ok(html.includes('ev.original_end_time'), 'index.html must show crossed-out original arrival time');
+
+  const engine = fs.readFileSync(path.join(__dirname, '../../docs/bg_live_engine.js'), 'utf8');
+  assert.ok(engine.includes('makeSkyGradientTexture'), 'bg_live_engine.js must render solar sky gradient for Google 3D tiles');
+  assert.ok(engine.includes('new THREE.Fog('), 'bg_live_engine.js must apply horizon distance fog to prevent hard tile cutoff');
+  assert.ok(engine.includes("addEventListener('load-model'"), 'bg_live_engine.js must enable fog on loaded 3D tile meshes');
+});

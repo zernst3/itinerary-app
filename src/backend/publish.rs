@@ -306,6 +306,8 @@ mod tests {
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
+            original_start_time: None,
+            original_end_time: None,
             passes: Vec::new(),
         };
         let mut canceled_ev = ev.clone();
@@ -416,6 +418,8 @@ mod tests {
             postcard_image: String::new(),
             postcard_caption: "Passport # P12345678".to_owned(),
             postcard_taken_at: None,
+            original_start_time: None,
+            original_end_time: None,
             passes: vec![TicketPass {
                 id: "pass-1".to_owned(),
                 label: "JFK -> FCO Boarding Pass".to_owned(),

@@ -74,7 +74,7 @@ impl EventTableRow {
         let type_label = ev.event_type.label().to_owned();
         let when_label = ev
             .start_time
-            .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+            .map(|dt| format_event_local_time(dt, &ev.timezone))
             .unwrap_or_else(|| "MISSING DATE".to_owned());
         let where_label = ev.display_place();
         Self {
@@ -104,11 +104,11 @@ fn event_columns() -> Vec<ColumnDef<EventTableRow>> {
         })
         .sortable()
         .initial_width(210.0),
-        ColumnDef::new(ColumnId("when"), "When (UTC)", |r: &EventTableRow| {
+        ColumnDef::new(ColumnId("when"), "When (Local)", |r: &EventTableRow| {
             CellValue::Text(r.when_label.clone())
         })
         .sortable()
-        .initial_width(155.0),
+        .initial_width(185.0),
         ColumnDef::new(ColumnId("where"), "Where", |r: &EventTableRow| {
             CellValue::Text(r.where_label.clone())
         })
@@ -129,7 +129,26 @@ fn event_columns() -> Vec<ColumnDef<EventTableRow>> {
     ]
 }
 
-fn parse_utc_input(raw: &str) -> Option<DateTime<Utc>> {
+fn resolve_event_tz(tz_name: &str) -> chrono_tz::Tz {
+    let trimmed = tz_name.trim();
+    if trimmed.is_empty() {
+        return chrono_tz::America::New_York;
+    }
+    trimmed
+        .parse::<chrono_tz::Tz>()
+        .unwrap_or(chrono_tz::America::New_York)
+}
+
+pub(crate) fn format_event_local_time(dt: DateTime<Utc>, tz_name: &str) -> String {
+    let tz = resolve_event_tz(tz_name);
+    dt.with_timezone(&tz)
+        .format("%a, %b %-d, %-I:%M %p %Z")
+        .to_string()
+}
+
+pub(crate) fn parse_local_input(raw: &str, tz_name: &str) -> Option<DateTime<Utc>> {
+    use chrono::TimeZone;
+
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -137,17 +156,18 @@ fn parse_utc_input(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.with_timezone(&Utc));
     }
-    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M") {
-        return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
-    }
-    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M") {
-        return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
-    }
-    None
+    let tz = resolve_event_tz(tz_name);
+    let naive = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M")
+        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M"))
+        .ok()?;
+    tz.from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn format_utc_for_input(dt: Option<DateTime<Utc>>) -> String {
-    dt.map(|d| d.format("%Y-%m-%dT%H:%M").to_string())
+pub(crate) fn format_local_for_input(dt: Option<DateTime<Utc>>, tz_name: &str) -> String {
+    let tz = resolve_event_tz(tz_name);
+    dt.map(|d| d.with_timezone(&tz).format("%Y-%m-%dT%H:%M").to_string())
         .unwrap_or_default()
 }
 
@@ -260,8 +280,13 @@ pub fn Admin() -> Element {
         form_status_note.set(ev.status_note);
         form_title.set(ev.title);
         form_type.set(ev.event_type.to_string());
-        form_start.set(format_utc_for_input(ev.start_time));
-        form_end.set(format_utc_for_input(ev.end_time));
+        let end_tz_eff = if ev.end_timezone.trim().is_empty() {
+            ev.timezone.as_str()
+        } else {
+            ev.end_timezone.as_str()
+        };
+        form_start.set(format_local_for_input(ev.start_time, &ev.timezone));
+        form_end.set(format_local_for_input(ev.end_time, end_tz_eff));
         form_tz.set(ev.timezone);
         form_end_tz.set(ev.end_timezone);
         form_location.set(ev.location_name);
@@ -361,15 +386,22 @@ pub fn Admin() -> Element {
             error_msg.set(Some("Please enter a title for the event.".to_owned()));
             return;
         }
+        let start_tz_val = form_tz.read().trim().to_owned();
+        let end_tz_raw = form_end_tz.read().trim().to_owned();
+        let end_tz_val = if end_tz_raw.is_empty() {
+            start_tz_val.clone()
+        } else {
+            end_tz_raw
+        };
         let start_raw = form_start.read().trim().to_owned();
         let start_time = if start_raw.is_empty() {
             None
         } else {
-            match parse_utc_input(&start_raw) {
+            match parse_local_input(&start_raw, &start_tz_val) {
                 Some(dt) => Some(dt),
                 None => {
                     error_msg.set(Some(
-                        "Invalid start time format. Use YYYY-MM-DDTHH:MM (UTC) or RFC3339."
+                        "Invalid start time format. Use YYYY-MM-DDTHH:MM (event local time) or RFC3339."
                             .to_owned(),
                     ));
                     return;
@@ -380,11 +412,11 @@ pub fn Admin() -> Element {
         let end_time = if end_raw.is_empty() {
             None
         } else {
-            match parse_utc_input(&end_raw) {
+            match parse_local_input(&end_raw, &end_tz_val) {
                 Some(dt) => Some(dt),
                 None => {
                     error_msg.set(Some(
-                        "Invalid end time format. Use YYYY-MM-DDTHH:MM (UTC) or RFC3339."
+                        "Invalid end time format. Use YYYY-MM-DDTHH:MM (event local time) or RFC3339."
                             .to_owned(),
                     ));
                     return;
@@ -432,6 +464,8 @@ pub fn Admin() -> Element {
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
+            original_start_time: None,
+            original_end_time: None,
             passes: Vec::new(),
         };
 
@@ -732,7 +766,7 @@ pub fn Admin() -> Element {
                             }
                         }
                         div { class: "input-group",
-                            label { class: "input-label", "Start Time (UTC: YYYY-MM-DDTHH:MM) *" }
+                            label { class: "input-label", "Start Time (Event Local: YYYY-MM-DDTHH:MM) *" }
                             input {
                                 class: "input-field mono",
                                 placeholder: "2026-10-12T15:00",
@@ -741,7 +775,7 @@ pub fn Admin() -> Element {
                             }
                         }
                         div { class: "input-group",
-                            label { class: "input-label", "End Time (UTC: YYYY-MM-DDTHH:MM)" }
+                            label { class: "input-label", "End Time (Event Local: YYYY-MM-DDTHH:MM)" }
                             input {
                                 class: "input-field mono",
                                 placeholder: "2026-10-15T11:00",
@@ -928,7 +962,7 @@ pub fn Admin() -> Element {
                                         let when = draft
                                             .event
                                             .start_time
-                                            .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+                                            .map(|dt| format_event_local_time(dt, &draft.event.timezone))
                                             .unwrap_or_else(|| "Date TBD".to_owned());
                                         rsx! {
                                             div { key: "draft-{di}", class: "attention-row",
@@ -1295,6 +1329,8 @@ mod tests {
             postcard_image: String::new(),
             postcard_caption: String::new(),
             postcard_taken_at: None,
+            original_start_time: None,
+            original_end_time: None,
             passes: Vec::new(),
         };
         let flight = ItineraryEvent {
@@ -1312,5 +1348,22 @@ mod tests {
         sort_events_chronologically(&mut sorted, &all);
         assert_eq!(sorted[0].id, "flt-home");
         assert_eq!(sorted[1].id, "stay-bk");
+    }
+
+    #[test]
+    fn admin_local_time_helpers_display_and_round_trip_event_timezone() {
+        use chrono::TimeZone;
+
+        // 2026-12-29 23:39 UTC == Tue, Dec 29, 6:39 PM EST in America/New_York
+        let dt = Utc.with_ymd_and_hms(2026, 12, 29, 23, 39, 0).unwrap();
+        let display = format_event_local_time(dt, "America/New_York");
+        assert_eq!(display, "Tue, Dec 29, 6:39 PM EST");
+        assert!(!display.contains("UTC"));
+
+        let input_str = format_local_for_input(Some(dt), "America/New_York");
+        assert_eq!(input_str, "2026-12-29T18:39");
+
+        let parsed = parse_local_input(&input_str, "America/New_York").unwrap();
+        assert_eq!(parsed, dt);
     }
 }

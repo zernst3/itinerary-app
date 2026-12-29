@@ -259,6 +259,7 @@
       font-size: 0.9rem;
       color: #fff4ef;
     }
+    .orig-time-strike { text-decoration: line-through; opacity: 0.62; margin-right: 0.4rem; font-weight: 400; }
     .status-note-pill {
       display: inline-block;
       max-width: 100%;
@@ -1059,13 +1060,13 @@
       return `
         <div id="event-${escapeHtml(ev.id)}" class="card ${isLive ? 'live' : (isOngoing ? 'ongoing' : '')}" style="${pastStyle}">
           <div class="row-top">
-            <div class="muted">${isStay ? 'Check-in from ' : ''}${formatTimeHtml(ev.start_time, ev.timezone)}${isPast ? ' · Completed' : ''}</div>
+            <div class="muted">${isStay ? 'Check-in from ' : ''}${(ev.original_start_time && ev.original_start_time !== ev.start_time) ? `<span class="orig-time-strike">${formatTimeHtml(ev.original_start_time, ev.timezone)}</span>` : ''}${formatTimeHtml(ev.start_time, ev.timezone)}${isPast ? ' · Completed' : ''}</div>
             <span class="${b.cls}">${escapeHtml(b.label)}</span>
           </div>
           ${tripChip(tripLabel)}
           <div class="title">${escapeHtml(ev.title)}</div>
           ${ev.status_note ? `<div class="status-note-pill">${escapeHtml(window.ItineraryViewerHelpers ? window.ItineraryViewerHelpers.formatStatusNoteForViewer(ev.status_note, ev) : ev.status_note)}</div>` : ''}
-          ${ev.end_time ? `<div class="muted" style="margin-bottom:0.35rem;">${isStay ? 'Check-out by ' : 'Ends: '}${formatTimeHtml(ev.end_time, arrivalTimezone(ev))}</div>` : ''}
+          ${ev.end_time ? `<div class="muted" style="margin-bottom:0.35rem;">${isStay ? 'Check-out by ' : 'Ends: '}${(ev.original_end_time && ev.original_end_time !== ev.end_time) ? `<span class="orig-time-strike">${formatTimeHtml(ev.original_end_time, arrivalTimezone(ev))}</span>` : ''}${formatTimeHtml(ev.end_time, arrivalTimezone(ev))}</div>` : ''}
           <div class="meta-grid">
             <div><span class="meta-label">Where:</span>${escapeHtml(place)}</div>
             ${ev.provider ? `<div><span class="meta-label">Provider:</span>${escapeHtml(ev.provider)}</div>` : ''}
@@ -1255,8 +1256,8 @@
               ${active.who ? `<div><span class="meta-label">With:</span>${escapeHtml(active.who)}</div>` : ''}
               ${active.tracking_number ? `<div><span class="meta-label">Tracking #:</span><span class="mono">${escapeHtml(active.tracking_number)}</span></div>` : ''}
               ${liveEtaIso
-                ? `<div><span class="meta-label">Live ETA:</span>${formatTimeHtml(liveEtaIso, arrivalTimezone(active))}</div>`
-                : (active.end_time ? `<div><span class="meta-label">Until:</span>${formatTimeHtml(active.end_time, arrivalTimezone(active))}</div>` : '')}
+                ? `<div><span class="meta-label">Live ETA:</span>${(active.original_end_time && active.original_end_time !== liveEtaIso) ? `<span class="orig-time-strike">${formatTimeHtml(active.original_end_time, arrivalTimezone(active))}</span>` : ''}${formatTimeHtml(liveEtaIso, arrivalTimezone(active))}</div>`
+                : (active.end_time ? `<div><span class="meta-label">Until:</span>${(active.original_end_time && active.original_end_time !== active.end_time) ? `<span class="orig-time-strike">${formatTimeHtml(active.original_end_time, arrivalTimezone(active))}</span>` : ''}${formatTimeHtml(active.end_time, arrivalTimezone(active))}</div>` : '')}
               ${depGateParts.length ? `<div><span class="meta-label">Departed:</span>${escapeHtml(depGateParts.join(' · '))}</div>` : ''}
               ${arrGateParts.length ? `<div><span class="meta-label">Arriving:</span>${escapeHtml(arrGateParts.join(' · '))}</div>` : ''}
               ${activeLiveFlight && activeLiveFlight.baggage_claim ? `<div><span class="meta-label">Baggage:</span>${escapeHtml(activeLiveFlight.baggage_claim)}</div>` : ''}

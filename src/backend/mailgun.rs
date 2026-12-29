@@ -948,6 +948,63 @@ pub mod mailgun_webhook {
             }
         }
 
+        // Notify trip-scoped family subscribers whenever an emailed update reports a real delay.
+        if !report.delayed_events.is_empty() {
+            let subs = db.get_push_subscriptions().await.unwrap_or_default();
+            for delayed_ev in &report.delayed_events {
+                let mut body = format!("{} has been delayed", delayed_ev.title);
+                if !delayed_ev.status_note.trim().is_empty() {
+                    body.push_str(&format!(" — {}", delayed_ev.status_note.trim()));
+                } else if let Some(st) = delayed_ev.start_time {
+                    let tz = delayed_ev
+                        .timezone
+                        .trim()
+                        .parse::<chrono_tz::Tz>()
+                        .unwrap_or(chrono_tz::America::New_York);
+                    body.push_str(&format!(
+                        " — new time {}",
+                        st.with_timezone(&tz).format("%a, %b %-d, %-I:%M %p %Z")
+                    ));
+                }
+                let notice = crate::models::PushNotice {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    title: if delayed_ev.event_type == crate::models::EventType::Flight {
+                        "Flight Delayed".to_owned()
+                    } else {
+                        "Schedule Delayed".to_owned()
+                    },
+                    body,
+                    url: format!("/?event={}", delayed_ev.id),
+                    tag: "itinerary-delay".to_owned(),
+                    image: None,
+                    created_at: chrono::Utc::now(),
+                };
+                let _ = db.set_latest_push_notice(notice).await;
+                let targets: Vec<crate::models::PushSubscriptionRecord> = subs
+                    .iter()
+                    .filter(|s| {
+                        s.role == crate::models::PushSubscriptionRole::Family
+                            && crate::server::should_deliver_push(
+                                s,
+                                Some(delayed_ev.trip_id.as_str()),
+                                &ctx.resolved.trips,
+                            )
+                    })
+                    .cloned()
+                    .collect();
+                if !targets.is_empty() {
+                    let (_, expired) = crate::backend::checkin_push::dispatch_web_pushes(
+                        &targets,
+                        "event:delayed_email",
+                    )
+                    .await;
+                    for dead in expired {
+                        let _ = db.remove_push_subscription(&dead).await;
+                    }
+                }
+            }
+        }
+
         let summary = if !changed_anything && report.duplicates_skipped > 0 {
             format!(
                 "Duplicate detected — skipped {} event(s) already on trip \"{}\" (nothing changed).",
