@@ -73,10 +73,15 @@ jobs:
             </intent-filter>"""
           if "android.intent.action.SEND" not in txt and "</activity>" in txt:
               txt = txt.replace("</activity>", share_filters + "\n        </activity>", 1)
+          receiver_xml = '        <receiver android:name=".ItineraryReminderReceiver" android:exported="false" />'
+          if "ItineraryReminderReceiver" not in txt and "</application>" in txt:
+              txt = txt.replace("</application>", receiver_xml + "\n    </application>", 1)
           p.write_text(txt, encoding="utf-8")
           PY
-          # Install native Java plugin (max brightness + Share Sheet receiver)
+          # Install native Java plugins (max brightness, Share Sheet receiver, native Check-In Reminders)
           cp capacitor-android/native-android/ItineraryPassPlugin.java capacitor-android/android/app/src/main/java/dev/zacharyernst/itinerary/ItineraryPassPlugin.java
+          cp capacitor-android/native-android/ItineraryReminderPlugin.java capacitor-android/android/app/src/main/java/dev/zacharyernst/itinerary/ItineraryReminderPlugin.java
+          cp capacitor-android/native-android/ItineraryReminderReceiver.java capacitor-android/android/app/src/main/java/dev/zacharyernst/itinerary/ItineraryReminderReceiver.java
           cp capacitor-android/native-android/MainActivity.java capacitor-android/android/app/src/main/java/dev/zacharyernst/itinerary/MainActivity.java
           # Copy PWA icon into density-specific mipmap launcher folders (skip mipmap-anydpi-v26 which holds adaptive XML!)
           for dir in capacitor-android/android/app/src/main/res/mipmap-*; do
